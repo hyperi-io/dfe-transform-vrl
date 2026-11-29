@@ -33,6 +33,7 @@
       - json
       - yaml
       - auto
+      schema_path: enrichment_tables[].source.format
   - kind: service
     name: mmdb
     description: MaxMind DB (e.g. GeoIP) lookups.

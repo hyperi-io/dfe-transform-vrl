@@ -78,8 +78,6 @@ pub fn build_producer_config(sink: &config::SinkConfig, pipeline_name: &str) -> 
         ..KafkaConfig::production()
     };
 
-    apply_sasl_tls(&mut kafka_config, &sink.sasl, &sink.tls);
-
     let mut overrides = HashMap::new();
     overrides.insert("compression.type".to_string(), sink.compression.clone());
     overrides.insert(
@@ -96,6 +94,8 @@ pub fn build_producer_config(sink: &config::SinkConfig, pipeline_name: &str) -> 
     }
 
     kafka_config.librdkafka_overrides = overrides;
+    // After the overrides are set, so skip_verify's certificate override survives.
+    apply_sasl_tls(&mut kafka_config, &sink.sasl, &sink.tls);
     kafka_config
 }
 
@@ -184,9 +184,18 @@ fn apply_sasl_tls(
 
     if tls.enabled {
         kafka_config.tls.clone_from(&tls.client);
-        kafka_config.ssl_skip_verify = tls.skip_verify;
+        // scalo's validate refuses this override in production.
+        if tls.skip_verify {
+            kafka_config.librdkafka_overrides.insert(
+                CERTIFICATE_VERIFICATION_KEY.to_string(),
+                "false".to_string(),
+            );
+        }
     }
 }
+
+/// librdkafka's broker certificate check, off when set to `false`.
+const CERTIFICATE_VERIFICATION_KEY: &str = "enable.ssl.certificate.verification";
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -274,7 +283,32 @@ mod tests {
         let config = build_consumer_config(&source);
         assert_eq!(config.security_protocol, "ssl");
         assert_eq!(config.tls, source.tls.client);
-        assert!(config.ssl_skip_verify);
+        assert_eq!(
+            config
+                .librdkafka_overrides
+                .get(CERTIFICATE_VERIFICATION_KEY)
+                .map(String::as_str),
+            Some("false")
+        );
+
+        // The producer sets its overrides wholesale, and skip_verify must survive that.
+        let mut sink = default_sink();
+        sink.tls = source.tls;
+        let producer = build_producer_config(&sink, "p");
+        assert_eq!(
+            producer
+                .librdkafka_overrides
+                .get(CERTIFICATE_VERIFICATION_KEY)
+                .map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            producer
+                .librdkafka_overrides
+                .get("compression.type")
+                .map(String::as_str),
+            Some("zstd")
+        );
     }
 
     /// `max_buffer_bytes` bounds librdkafka's prefetch queue. The override

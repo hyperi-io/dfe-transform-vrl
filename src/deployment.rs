@@ -251,6 +251,7 @@ fn capabilities() -> Vec<scalo::deployment::Capability> {
                     .field(FieldSpec::string("path").required().description("Path to the data file."))
                     .field(
                         FieldSpec::enumeration("format", ["csv", "json", "yaml", "auto"])
+                            .schema_path("enrichment_tables[].source.format")
                             .description("Explicit file format (default auto)."),
                     ),
                 Capability::service("mmdb")
