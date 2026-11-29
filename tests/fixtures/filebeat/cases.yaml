@@ -548,6 +548,22 @@
       ip: 198.51.100.45
       port: 8080
 
+- name: meraki-flows-zero-padded-port
+  module: meraki
+  conf: {"tz_offset": "UTC"}
+  line: |-
+    <134>1 1772000001.300000002 MX_branch1 flows src=192.0.2.17 dst=198.51.100.46 protocol=tcp sport=0443 dport=08
+  expect:
+    '@timestamp': '2026-02-25T06:13:21.300000002Z'
+    network:
+      protocol: tcp
+    source:
+      ip: 192.0.2.17
+      port: 443
+    destination:
+      ip: 198.51.100.46
+      port: 8
+
 - name: meraki-flows-icmp6
   module: meraki
   conf: {"tz_offset": "UTC"}

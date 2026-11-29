@@ -255,13 +255,13 @@ if _module == "cisco_meraki_logs" {
                     value.destination.ip = to_string!(value.destination.ip)
                 }
                 if value.destination.port != null {
-                    value.destination.port = parse_int!(value.destination.port)
+                    value.destination.port = parse_int!(value.destination.port, base: 10)
                 }
                 if value.source.ip != null {
                     value.source.ip = to_string!(value.source.ip)
                 }
                 if value.source.port != null {
-                    value.source.port = parse_int!(value.source.port)
+                    value.source.port = parse_int!(value.source.port, base: 10)
                 }
                 . = merge(., value, deep: true)
             } else {
@@ -400,7 +400,7 @@ if _module == "cisco_meraki_logs" {
                     if temp != "0" {
                         temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                     }
-                    temp, err = parse_int(temp)
+                    temp, err = parse_int(temp, base: 10)
                     if err == null {
                         .source.port = temp
                     } else {
@@ -427,7 +427,7 @@ if _module == "cisco_meraki_logs" {
                     if temp != "0" {
                         temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                     }
-                    temp, err = parse_int(temp)
+                    temp, err = parse_int(temp, base: 10)
                     if err == null {
                         .source.port = temp
                     } else {
@@ -480,7 +480,7 @@ if _module == "cisco_meraki_logs" {
                     if temp != "0" {
                         temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                     }
-                    temp, err = parse_int(temp)
+                    temp, err = parse_int(temp, base: 10)
                     if err == null {
                         .destination.port = temp
                     } else {
@@ -507,7 +507,7 @@ if _module == "cisco_meraki_logs" {
                     if temp != "0" {
                         temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                     }
-                    temp, err = parse_int(temp)
+                    temp, err = parse_int(temp, base: 10)
                     if err == null {
                         .destination.port = temp
                     } else {
@@ -971,7 +971,7 @@ if _module == "cisco_meraki_logs" {
                     if temp != "0" {
                         temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                     }
-                    temp, err = parse_int(temp)
+                    temp, err = parse_int(temp, base: 10)
                     if err == null {
                         .source.port = temp
                     }
@@ -1006,7 +1006,7 @@ if _module == "cisco_meraki_logs" {
                     if temp != "0" {
                         temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                     }
-                    temp, err = parse_int(temp)
+                    temp, err = parse_int(temp, base: 10)
                     if err == null {
                         .destination.port = temp
                     }
@@ -1102,7 +1102,7 @@ if _module == "cisco_meraki_logs" {
                 if temp != "0" {
                     temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                 }
-                temp, err = parse_int(temp)
+                temp, err = parse_int(temp, base: 10)
                 if err == null {
                     .source.port = temp
                 }
@@ -1249,7 +1249,7 @@ if _module == "cisco_meraki_logs" {
                 value, err = parse_groks(value: .event.original, patterns: [s'.*?%{SYSLOGHDR}%{SPACE}%{NUMBER}%{SPACE}%{WORDORHOST}%{SPACE}events%{SPACE}(?i)Site-to-Site VPN:%{GREEDYDATA:cisco_meraki.site_to_site_vpn.raw}.*'], aliases: { "SYSLOGHDR": s'%{SYSLOGPRI}%{SYSLOGVER}', "SYSLOGPRI": s'<%{NONNEGINT:log.syslog.priority}>', "SYSLOGVER": s'\b(?:\d{1,2})\b', "WORDORHOST": s'(?:%{WORD}|%{HOSTNAME})' })
                 if err == null {
                     if value.log.syslog.priority != null {
-                        value.log.syslog.priority = parse_int!(value.log.syslog.priority)
+                        value.log.syslog.priority = parse_int!(value.log.syslog.priority, base: 10)
                     }
                     . = merge(., value, deep: true)
                 } else {
@@ -1270,7 +1270,7 @@ if _module == "cisco_meraki_logs" {
                 value, err = parse_groks(value: .event.original, patterns: [s'.*?^%{SYSLOGHDR}%{SPACE}%{NUMBER}%{SPACE}%{WORDORHOST}%{SPACE}events%{SPACE}(?<message>%{BLOCKEDARP:_temp.blocked_arp} from %{MAC:source.mac} with IP %{IP:source.ip} on %{NOTSPACE} %{GREEDYDATA:observer.ingress.vlan.id})$.*'], aliases: { "BLOCKEDARP": s'Blocked ARP Packet', "SYSLOGHDR": s'%{SYSLOGPRI}%{SYSLOGVER}', "SYSLOGPRI": s'<%{NONNEGINT:log.syslog.priority}>', "SYSLOGVER": s'\b(?:\d{1,2})\b', "WORDORHOST": s'(?:%{WORD}|%{HOSTNAME})' })
                 if err == null {
                     if value.log.syslog.priority != null {
-                        value.log.syslog.priority = parse_int!(value.log.syslog.priority)
+                        value.log.syslog.priority = parse_int!(value.log.syslog.priority, base: 10)
                     }
                     . = merge(., value, deep: true)
                 } else {
@@ -1314,7 +1314,7 @@ if _module == "cisco_meraki_logs" {
                 value, err = parse_groks(value: .event.original, patterns: [s'.*?^(?i)%{SYSLOGHDR}%{SPACE}%{NUMBER}%{SPACE}%{WORDORHOST}%{SPACE}events%{SPACE}(?<message>port %{NOTSPACE:cisco_meraki.port} %{PORTACTION:_temp.port_action}(?: from %{NOTSPACE:cisco_meraki.old_port_status} to %{NOTSPACE:cisco_meraki.new_port_status}|.*))$.*'], aliases: { "PORTACTION": s'(?:changed stp role|status changed)', "SYSLOGHDR": s'%{SYSLOGPRI}%{SYSLOGVER}', "SYSLOGPRI": s'<%{NONNEGINT:log.syslog.priority}>', "SYSLOGVER": s'\b(?:\d{1,2})\b', "WORDORHOST": s'(?:%{WORD}|%{HOSTNAME})' })
                 if err == null {
                     if value.log.syslog.priority != null {
-                        value.log.syslog.priority = parse_int!(value.log.syslog.priority)
+                        value.log.syslog.priority = parse_int!(value.log.syslog.priority, base: 10)
                     }
                     . = merge(., value, deep: true)
                 } else {
@@ -1369,7 +1369,7 @@ if _module == "cisco_meraki_logs" {
                 value, err = parse_groks(value: .event.original, patterns: [s'.*?^(?i)%{SYSLOGHDR}%{SPACE}%{NUMBER}%{SPACE}%{WORDORHOST}%{SPACE}events carrier_change device%{SPACE}%{NOTSPACE:cisco_meraki.mxport} up %{NOTSPACE:_temp.up}.*$.*'], aliases: { "SYSLOGHDR": s'%{SYSLOGPRI}%{SYSLOGVER}', "SYSLOGPRI": s'<%{NONNEGINT:log.syslog.priority}>', "SYSLOGVER": s'\b(?:\d{1,2})\b', "WORDORHOST": s'(?:%{WORD}|%{HOSTNAME})' })
                 if err == null {
                     if value.log.syslog.priority != null {
-                        value.log.syslog.priority = parse_int!(value.log.syslog.priority)
+                        value.log.syslog.priority = parse_int!(value.log.syslog.priority, base: 10)
                     }
                     . = merge(., value, deep: true)
                 } else {
@@ -1412,7 +1412,7 @@ if _module == "cisco_meraki_logs" {
                 value, err = parse_groks(value: .event.original, patterns: [s'.*?%{SYSLOGHDR}%{SPACE}%{NUMBER}%{SPACE}%{WORDORHOST}%{SPACE}events%{SPACE}%{GREEDYDATA:_temp.rest}.*'], aliases: { "SYSLOGHDR": s'%{SYSLOGPRI}%{SYSLOGVER}', "SYSLOGPRI": s'<%{NONNEGINT:log.syslog.priority}>', "SYSLOGVER": s'\b(?:\d{1,2})\b', "WORDORHOST": s'(?:%{WORD}|%{HOSTNAME})' })
                 if err == null {
                     if value.log.syslog.priority != null {
-                        value.log.syslog.priority = parse_int!(value.log.syslog.priority)
+                        value.log.syslog.priority = parse_int!(value.log.syslog.priority, base: 10)
                     }
                     . = merge(., value, deep: true)
                 } else {
@@ -1727,7 +1727,7 @@ if _module == "cisco_meraki_logs" {
                 if temp != "0" {
                     temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                 }
-                temp, err = parse_int(temp)
+                temp, err = parse_int(temp, base: 10)
                 if err == null {
                     .source.port = temp
                 }
@@ -1759,7 +1759,7 @@ if _module == "cisco_meraki_logs" {
                     if temp != "0" {
                         temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                     }
-                    temp, err = parse_int(temp)
+                    temp, err = parse_int(temp, base: 10)
                     if err == null {
                         .destination.port = temp
                     }
@@ -2039,7 +2039,7 @@ if _module == "cisco_meraki_logs" {
         value, err = parse_groks(value: .event.original, patterns: [s'.*?^(:?%{CISCO_PRIORITY_MSGCOUNT})?%{SYSLOGTIMESTAMP} %{IP} %{CISCO_HOSTNAME:log.syslog.hostname}: (?:%{NUMBER:cisco.ios.sequence}: )?(?:%{CISCO_UPTIME:cisco.ios.uptime}|%{CISCO_TIMESTAMP}): %{GREEDYDATA:_temp_.message}$.*', s'.*?^(:?%{CISCO_PRIORITY_MSGCOUNT})?%{SYSLOGTIMESTAMP} (?:%{IP}|%{CISCO_HOSTNAME:log.syslog.hostname}) %{NUMBER:cisco.ios.sequence}: (?:%{CISCO_UPTIME:cisco.ios.uptime}|%{CISCO_TIMESTAMP}): %{GREEDYDATA:_temp_.message}$.*', s'.*?^(:?%{CISCO_PRIORITY_MSGCOUNT})?(?:(?:%{CISCO_HOSTNAME:log.syslog.hostname}|%{IP})[:]? )?(?:%{NUMBER:cisco.ios.sequence}: )?(?:%{CISCO_UPTIME:cisco.ios.uptime}|%{CISCO_TIMESTAMP}): %{GREEDYDATA:_temp_.message}$.*'], aliases: { "CISCO_HOSTNAME": s'[a-zA-Z][0-9a-zA-Z_-]{0,61}[0-9a-zA-Z]?', "CISCO_PRIORITY_MSGCOUNT": s'<%{NONNEGINT:log.syslog.priority}>(?:%{NONNEGINT:cisco.ios.message_count})?(?:: )?', "CISCO_TIMESTAMP": s'[*]?%{CISCOTIMESTAMP:_temp_.cisco_timestamp}(?: %{CISCO_TZ:_temp_.tz})?', "CISCO_TZ": s'[a-zA-Z]{1,4}', "CISCO_UPTIME": s'[0-9a-zA-Z]+' })
         if err == null {
             if value.log.syslog.priority != null {
-                value.log.syslog.priority = parse_int!(value.log.syslog.priority)
+                value.log.syslog.priority = parse_int!(value.log.syslog.priority, base: 10)
             }
             . = merge(., value, deep: true)
         } else {
@@ -2068,7 +2068,7 @@ if _module == "cisco_meraki_logs" {
                 if temp != "0" {
                     temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                 }
-                temp, err = parse_int(temp)
+                temp, err = parse_int(temp, base: 10)
                 if err == null {
                     .cisco.ios.message_count = temp
                 } else {
@@ -2359,16 +2359,16 @@ if _module == "cisco_meraki_logs" {
             value, err = parse_groks(value: .message, patterns: [s'.*?initiator \(%{IP:source.ip}:%{NUMBER:source.port}\) sent %{NUMBER:source.bytes} bytes -- responder \(%{IP:destination.ip}:%{NUMBER:destination.port}\) sent %{NUMBER:destination.bytes} bytes, from %{NOTSPACE:cisco.ios.interface.name}.*'])
             if err == null {
                 if value.destination.bytes != null {
-                    value.destination.bytes = parse_int!(value.destination.bytes)
+                    value.destination.bytes = parse_int!(value.destination.bytes, base: 10)
                 }
                 if value.destination.port != null {
-                    value.destination.port = parse_int!(value.destination.port)
+                    value.destination.port = parse_int!(value.destination.port, base: 10)
                 }
                 if value.source.bytes != null {
-                    value.source.bytes = parse_int!(value.source.bytes)
+                    value.source.bytes = parse_int!(value.source.bytes, base: 10)
                 }
                 if value.source.port != null {
-                    value.source.port = parse_int!(value.source.port)
+                    value.source.port = parse_int!(value.source.port, base: 10)
                 }
                 . = merge(., value, deep: true)
             } else {
@@ -2381,10 +2381,10 @@ if _module == "cisco_meraki_logs" {
             value, err = parse_groks(value: .message, patterns: [s'.*?^Dropping %{WORD} %{WORD} from %{NOTSPACE:cisco.ios.interface.name} %{IP:source.ip}:%{NUMBER:source.port} ?=> ?%{IP:destination.ip}:%{NUMBER:destination.port}.*'])
             if err == null {
                 if value.destination.port != null {
-                    value.destination.port = parse_int!(value.destination.port)
+                    value.destination.port = parse_int!(value.destination.port, base: 10)
                 }
                 if value.source.port != null {
-                    value.source.port = parse_int!(value.source.port)
+                    value.source.port = parse_int!(value.source.port, base: 10)
                 }
                 . = merge(., value, deep: true)
             } else {
@@ -2409,7 +2409,7 @@ if _module == "cisco_meraki_logs" {
             if temp != "0" {
                 temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
             }
-            temp, err = parse_int(temp)
+            temp, err = parse_int(temp, base: 10)
             if err == null {
                 .event.severity = temp
             } else {
@@ -2431,7 +2431,7 @@ if _module == "cisco_meraki_logs" {
             if temp != "0" {
                 temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
             }
-            temp, err = parse_int(temp)
+            temp, err = parse_int(temp, base: 10)
             if err == null {
                 .event.sequence = temp
             } else {
@@ -2666,7 +2666,7 @@ if _module == "cisco_meraki_logs" {
             if temp != "0" {
                 temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
             }
-            temp, err = parse_int(temp)
+            temp, err = parse_int(temp, base: 10)
             if err == null {
                 .source.port = temp
             } else {
@@ -2688,7 +2688,7 @@ if _module == "cisco_meraki_logs" {
             if temp != "0" {
                 temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
             }
-            temp, err = parse_int(temp)
+            temp, err = parse_int(temp, base: 10)
             if err == null {
                 .source.packets = temp
             } else {
@@ -2710,7 +2710,7 @@ if _module == "cisco_meraki_logs" {
             if temp != "0" {
                 temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
             }
-            temp, err = parse_int(temp)
+            temp, err = parse_int(temp, base: 10)
             if err == null {
                 .destination.port = temp
             } else {
@@ -2963,7 +2963,7 @@ if _module == "cisco_meraki_logs" {
             }
         }
         if iana_number == null {
-            tmp_iana_number, err = parse_int(.network.transport)
+            tmp_iana_number, err = parse_int(.network.transport, base: 10)
             if err == null {
                 iana_number = tmp_iana_number
             }
@@ -4335,7 +4335,7 @@ if _module == "cisco_meraki_logs" {
                 if temp != "0" {
                     temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                 }
-                temp, err = parse_int(temp)
+                temp, err = parse_int(temp, base: 10)
                 if err == null {
                     .source.bytes = temp
                 } else {
@@ -4362,7 +4362,7 @@ if _module == "cisco_meraki_logs" {
                 if temp != "0" {
                     temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                 }
-                temp, err = parse_int(temp)
+                temp, err = parse_int(temp, base: 10)
                 if err == null {
                     .source.port = temp
                 } else {
@@ -4389,7 +4389,7 @@ if _module == "cisco_meraki_logs" {
                 if temp != "0" {
                     temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                 }
-                temp, err = parse_int(temp)
+                temp, err = parse_int(temp, base: 10)
                 if err == null {
                     .destination.port = temp
                 } else {
@@ -4416,7 +4416,7 @@ if _module == "cisco_meraki_logs" {
                 if temp != "0" {
                     temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                 }
-                temp, err = parse_int(temp)
+                temp, err = parse_int(temp, base: 10)
                 if err == null {
                     .http.request.bytes = temp
                 } else {
@@ -4443,7 +4443,7 @@ if _module == "cisco_meraki_logs" {
                 if temp != "0" {
                     temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                 }
-                temp, err = parse_int(temp)
+                temp, err = parse_int(temp, base: 10)
                 if err == null {
                     .http.response.bytes = temp
                 } else {
@@ -4470,7 +4470,7 @@ if _module == "cisco_meraki_logs" {
                 if temp != "0" {
                     temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                 }
-                temp, err = parse_int(temp)
+                temp, err = parse_int(temp, base: 10)
                 if err == null {
                     .http.response.body.bytes = temp
                 } else {
@@ -4497,7 +4497,7 @@ if _module == "cisco_meraki_logs" {
                 if temp != "0" {
                     temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                 }
-                temp, err = parse_int(temp)
+                temp, err = parse_int(temp, base: 10)
                 if err == null {
                     .http.response.status_code = temp
                 } else {
@@ -5093,7 +5093,7 @@ if _module == "cisco_meraki_logs" {
             }
         }
         if iana_number == null {
-            tmp_iana_number, err = parse_int(.network.transport)
+            tmp_iana_number, err = parse_int(.network.transport, base: 10)
             if err == null {
                 iana_number = tmp_iana_number
             }
@@ -5334,7 +5334,7 @@ if _module == "cisco_meraki_logs" {
                 if temp != "0" {
                     temp = replace!(temp, r'^0*(?P<suffix>[0-9]+)', "$suffix")
                 }
-                temp, err = parse_int(temp)
+                temp, err = parse_int(temp, base: 10)
                 if err == null {
                     .file.size = temp
                 } else {
