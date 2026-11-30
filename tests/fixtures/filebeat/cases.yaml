@@ -82,6 +82,30 @@
     source:
       ip: 192.0.2.1
 
+- name: umbrella-dns-repeated-registered-domain
+  module: umbrella
+  line: |-
+    "2026-03-04 09:17:41","Site Router","Site Router","192.0.2.1","203.0.113.53","Allowed","1 (A)","NOERROR","a.example.com.example.com.","Software/Technology","Default Policy","Networks",""
+  expect:
+    dns:
+      question:
+        name: a.example.com.example.com
+        registered_domain: example.com
+        subdomain: a.example.com
+        top_level_domain: com
+
+- name: umbrella-dns-uppercase-name
+  module: umbrella
+  line: |-
+    "2026-03-04 09:17:42","Site Router","Site Router","192.0.2.1","203.0.113.53","Allowed","1 (A)","NOERROR","WWW.EXAMPLE.CO.UK.","Software/Technology","Default Policy","Networks",""
+  expect:
+    dns:
+      question:
+        name: WWW.EXAMPLE.CO.UK
+        registered_domain: example.co.uk
+        subdomain: www
+        top_level_domain: co.uk
+
 - name: umbrella-dns-txt
   module: umbrella
   line: |-
@@ -579,6 +603,17 @@
       mac: AA-BB-CC-00-11-33
     destination:
       ip: ff02::1:ff00:2
+
+- name: meraki-urls-repeated-registered-domain
+  module: meraki
+  conf: {"tz_offset": "UTC"}
+  line: |-
+    <134>1 1772000010.500000005 MX_branch1 urls src=192.0.2.15:52001 dst=198.51.100.46:443 mac=AA:BB:CC:00:11:22 request: GET https://a.example.com.example.com/index.html
+  expect:
+    url:
+      domain: a.example.com.example.com
+      registered_domain: example.com
+      subdomain: a.example.com
 
 - name: meraki-urls-agent
   module: meraki

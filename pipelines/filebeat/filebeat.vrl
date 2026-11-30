@@ -1844,15 +1844,17 @@ if _module == "cisco_meraki_logs" {
             }
         }
         if .url.domain != null {
-            tmp, err = parse_etld(.url.domain, plus_parts: 1)
+            domain_name = downcase!(.url.domain)
+            tmp, err = parse_etld(domain_name, plus_parts: 1)
             if err == null {
                 .url.registered_domain = tmp.etld_plus
                 .url.top_level_domain = tmp.etld
                 .url.domain = .url.domain
                 .url.subdomain = {
-                    subdomain = replace!(.url.domain, tmp.etld_plus, "")
-                    if subdomain != "" {
-                        subdomain = slice!(subdomain, 0, -1)
+                    etld_plus = string!(tmp.etld_plus)
+                    subdomain = ""
+                    if length(domain_name) > length(etld_plus) {
+                        subdomain = slice!(domain_name, 0, length(domain_name) - length(etld_plus) - 1)
                     }
                     subdomain
                 }
@@ -4271,15 +4273,17 @@ if _module == "cisco_meraki_logs" {
         .dns.type = "query"
     }
     if .dns.question.name != null {
-        tmp, err = parse_etld(.dns.question.name, plus_parts: 1)
+        question_name = downcase!(.dns.question.name)
+        tmp, err = parse_etld(question_name, plus_parts: 1)
         if err == null {
             .dns.question.registered_domain = tmp.etld_plus
             .dns.question.top_level_domain = tmp.etld
             .dns.question.domain = .dns.question.name
             .dns.question.subdomain = {
-                subdomain = replace!(.dns.question.name, tmp.etld_plus, "")
-                if subdomain != "" {
-                    subdomain = slice!(subdomain, 0, -1)
+                etld_plus = string!(tmp.etld_plus)
+                subdomain = ""
+                if length(question_name) > length(etld_plus) {
+                    subdomain = slice!(question_name, 0, length(question_name) - length(etld_plus) - 1)
                 }
                 subdomain
             }
