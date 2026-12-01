@@ -59,6 +59,10 @@ mod mmdb_fixture;
 mod filebeat_pipeline;
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "integration/grippo_equivalence.rs"]
+mod grippo_equivalence;
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/vrl_edge_cases.rs"]
 mod vrl_edge_cases;
 

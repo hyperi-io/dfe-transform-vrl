@@ -13,3 +13,8 @@ description = "Bundled filebeat-compat pipeline data - ported public Vector temp
 paths = [
     '''pipelines/filebeat/filebeat\.vrl''',
 ]
+regexes = [
+    # The Heroku request id in vrl's own parse_key_value test line, which
+    # tests/integration/grippo_equivalence.rs replays.
+    '''8601b555-6a83-4c12-8269-97c8e32cdb22''',
+]

@@ -232,13 +232,16 @@ pub fn compile_vrl(
     source: &str,
     registry: Option<Arc<EnrichmentRegistry>>,
 ) -> Result<CompilationResult> {
+    let swapped = super::grippo::functions();
     let mut fns = vrl::stdlib::all();
     fns.retain(|f| {
         !REFUSED_FUNCTIONS.contains(&f.identifier())
             && !WITHOUT_FILE_ARGUMENT
                 .iter()
                 .any(|w| w.identifier() == f.identifier())
+            && !swapped.iter().any(|s| s.identifier() == f.identifier())
     });
+    fns.extend(swapped);
     fns.extend(
         WITHOUT_FILE_ARGUMENT
             .iter()

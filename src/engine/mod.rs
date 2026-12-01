@@ -13,4 +13,5 @@
 
 pub mod budget;
 pub mod compiler;
+pub mod grippo;
 pub mod runner;
