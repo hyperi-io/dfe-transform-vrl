@@ -3,6 +3,15 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.1.52](https://github.com/hyperi-io/dfe-transform-vrl/compare/v1.1.51...v1.1.52) (2026-12-01)
+
+### What's Changed
+* fix(docs): set the house diagram frontmatter and name caption elements by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/174
+* fix: rebuild on scalo 2.14.48 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/175
+* fix(filebeat): parse integers as base 10 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/176
+* fix(filebeat): take the subdomain as the prefix of the name by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/177
+* fix: rebuild on scalo 2.14.52 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/179
+
 ## [1.1.51](https://github.com/hyperi-io/dfe-transform-vrl/compare/v1.1.50...v1.1.51) (2026-11-27)
 
 ### What's Changed
