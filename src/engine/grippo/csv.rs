@@ -9,8 +9,8 @@
 //! `parse_csv` on grippo's CSV reader: the first record, quotes read as
 //! csv-core reads them, which the stdlib's `csv` crate is built on.
 
-use grippo::format::csv::{Csv, CsvConfig, Quoting};
-use grippo::parse::Fields;
+use scalo::grippo::format::csv::{Csv, CsvConfig, Quoting};
+use scalo::grippo::parse::Fields;
 use vrl::compiler::expression::Expression;
 use vrl::compiler::function::ArgumentList;
 use vrl::compiler::state::TypeState;

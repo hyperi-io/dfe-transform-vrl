@@ -43,7 +43,7 @@ bytes = ">=1.12.1, <2"
 
 # Enable only the scalo features src/ and tests/ use. The floor moves with
 # `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.61, <3", features = [
+scalo = { version = ">=2.14.63, <3", features = [
     "cli-service",
     "config",
     "config-reload",
@@ -52,7 +52,10 @@ scalo = { version = ">=2.14.61, <3", features = [
     # A record the sink refuses for good goes to the file DLQ, never dropped.
     "dlq",
     "governor",
-    # replace and parse_timestamp in src/engine/grippo, on grippo's matcher and strptime.
+    # src/engine/grippo: replace and parse_timestamp on grippo's matcher and
+    # strptime, parse_key_value and parse_csv on its kv and CSV readers.
+    "grippo-parse-csv",
+    "grippo-parse-kv",
     "grippo-time",
     "strmatch",
     # The transports register their health here, and /readyz reads it.
@@ -84,9 +87,6 @@ vrl = { version = ">=0.35.0, <0.36", default-features = false, features = [
     "enable_crypto_functions",
     "enable_system_functions",
 ] }
-# grippo's kv and CSV readers for src/engine/grippo, which scalo has no
-# `grippo-<name>` feature for. Same range as scalo's grippo so cargo unifies to one crate.
-grippo = { version = ">=0.2.3, <0.3", default-features = false, features = ["parse-csv", "parse-kv"] }
 # Reads a regex literal's shortest match, already in the tree through regex and grippo.
 regex-syntax = ">=0.8.12, <0.9"
 # For the `TimeZone::Named(Tz::UTC)` constant in the VRL runner. Same range as vrl so cargo unifies to one chrono-tz.
@@ -135,7 +135,7 @@ enrichment-sqlite = ["dep:rusqlite"]
 tempfile = ">=3.27.0, <4"
 # A dev-dependency, not a crate feature, so CI's `features: default` still builds
 # the broker-free pipeline tests.
-scalo = { version = ">=2.14.61, <3", features = [
+scalo = { version = ">=2.14.63, <3", features = [
     "transport-memory",
     "transport-kafka-test-support",
 ] }

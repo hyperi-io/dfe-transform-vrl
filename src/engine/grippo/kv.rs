@@ -14,8 +14,8 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-use grippo::format::kv::{Kv, KvConfig, KvReading, KvWhitespace};
-use grippo::parse::{Fields, Hint, Parser};
+use scalo::grippo::format::kv::{Kv, KvConfig, KvReading, KvWhitespace};
+use scalo::grippo::parse::{Fields, Hint, Parser};
 use vrl::compiler::expression::Expression;
 use vrl::compiler::function::ArgumentList;
 use vrl::compiler::state::TypeState;
