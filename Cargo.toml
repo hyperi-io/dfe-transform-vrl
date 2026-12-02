@@ -39,7 +39,7 @@ tokio = { version = ">=1.54.1, <2", features = ["full"] }
 tokio-util = ">=0.7.20, <0.8"
 
 # Zero-copy payload bytes, the WorkBatch/Record currency.
-bytes = ">=1.12.1, <2"
+bytes = ">=1.12.2, <2"
 
 # Enable only the scalo features src/ and tests/ use. The floor moves with
 # `release.helm.library` in .hyperi-ci.yaml.
@@ -95,7 +95,7 @@ chrono-tz = ">=0.10.4, <0.11"
 chrono = ">=0.4.45, <0.5"
 
 # CLI. No `env` feature: scalo's cascade binds env vars.
-clap = { version = ">=4.6.7, <5", features = ["derive"] }
+clap = { version = ">=4.6.10, <5", features = ["derive"] }
 
 figment = { version = ">=0.10.19, <0.11", features = ["env"] }
 
@@ -104,10 +104,10 @@ metrics = ">=0.24.6, <0.25"
 
 serde = { version = ">=1.0.229, <2", features = ["derive"] }
 serde_json = ">=1.0.154, <2"
-sonic-rs = ">=0.5.11, <0.6"
+sonic-rs = ">=0.5.12, <0.6"
 
 thiserror = ">=2.0.21, <3"
-anyhow = ">=1.0.104, <2"
+anyhow = ">=1.0.105, <2"
 
 tracing = ">=0.1.44, <0.2"
 
