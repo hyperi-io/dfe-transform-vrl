@@ -41,11 +41,11 @@ impl Fast for Replace {
             return None;
         }
         let matcher = matcher(state, arguments)?;
-        let Argument::Constant(Value::Bytes(with)) = argument(state, arguments, "with") else {
+        let Argument::Constant(with) = argument(state, arguments, "with") else {
             return None;
         };
         let with = Arc::new(matcher.replacement(
-            String::from_utf8_lossy(&with).as_bytes(),
+            String::from_utf8_lossy(with.as_bytes()?).as_bytes(),
             ReplaceSyntax::Rust,
         ));
         let count = match argument(state, arguments, "count") {
@@ -62,9 +62,8 @@ impl Fast for Replace {
     }
 
     fn run(&self, ctx: &mut Context) -> Option<Resolved> {
-        let Ok(Value::Bytes(bytes)) = self.value.resolve(ctx) else {
-            return None;
-        };
+        let value = self.value.resolve(ctx).ok()?;
+        let bytes = value.as_bytes()?.clone();
         let hay = match String::from_utf8_lossy(&bytes) {
             Cow::Borrowed(_) => bytes,
             Cow::Owned(lossy) => Bytes::from(lossy),

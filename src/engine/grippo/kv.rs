@@ -38,8 +38,8 @@ impl Fast for ParseKv {
         }
         let text = |keyword, default: &str| match argument(state, arguments, keyword) {
             Argument::Absent => Some(default.to_owned()),
-            Argument::Constant(Value::Bytes(bytes)) => String::from_utf8(bytes.to_vec()).ok(),
-            _ => None,
+            Argument::Constant(value) => String::from_utf8(value.as_bytes()?.to_vec()).ok(),
+            Argument::Computed => None,
         };
         let separator = text("key_value_delimiter", "=")?;
         let pair = text("field_delimiter", " ")?;
@@ -68,11 +68,9 @@ impl Fast for ParseKv {
     }
 
     fn run(&self, ctx: &mut Context) -> Option<Resolved> {
-        let Ok(Value::Bytes(bytes)) = self.value.resolve(ctx) else {
-            return None;
-        };
+        let value = self.value.resolve(ctx).ok()?;
         let mut fields = Fields::new();
-        self.kv.parse(&bytes, &mut fields).ok()?;
+        self.kv.parse(value.as_bytes()?, &mut fields).ok()?;
         Some(Ok(Value::Object(grouped(&fields))))
     }
 }
