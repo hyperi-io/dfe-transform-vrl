@@ -307,7 +307,7 @@ pub async fn start_push_listener(
     governor: Option<&SelfRegulationGovernor>,
     memory_guard: &Arc<MemoryGuard>,
 ) -> crate::Result<GrpcTransport> {
-    let grpc = GrpcConfig::server(&config.source.listen);
+    let grpc = push_listener_config(config);
     let builder = GrpcTransport::builder(&grpc)
         .acknowledgements(config.source.acknowledgements)
         .armed(true)
@@ -323,6 +323,23 @@ pub async fn start_push_listener(
         .map_err(|e| crate::Error::Kafka(format!("failed to start Push listener: {e}")))
 }
 
+/// scalo's server config for the Push listener on `source.listen`.
+fn push_listener_config(config: &Config) -> GrpcConfig {
+    GrpcConfig {
+        listen_tls: config.source.listen_tls.clone(),
+        ..GrpcConfig::server(&config.source.listen)
+    }
+}
+
+/// scalo's client config for the direct sink on `sink.endpoint`.
+fn sink_grpc_config(config: &Config) -> GrpcConfig {
+    GrpcConfig {
+        send_timeout_ms: next_hop_send_timeout_ms(),
+        tls: config.sink.endpoint_tls.clone(),
+        ..GrpcConfig::client(&config.sink.endpoint)
+    }
+}
+
 /// Build the sink for this deployment's transport.
 ///
 /// `AnySender` keeps the driver one code path across both, and delegates
@@ -333,9 +350,7 @@ pub async fn start_push_listener(
 /// The sink transport cannot be created from `config.sink`.
 pub async fn build_sender(config: &Config) -> crate::Result<AnySender> {
     if config.sink.transport.is_direct() {
-        let mut grpc = GrpcConfig::client(&config.sink.endpoint);
-        grpc.send_timeout_ms = next_hop_send_timeout_ms();
-        let transport = GrpcTransport::new(&grpc)
+        let transport = GrpcTransport::new(&sink_grpc_config(config))
             .await
             .map_err(|e| crate::Error::Kafka(format!("failed to create gRPC sink: {e}")))?;
         info!(endpoint = %config.sink.endpoint, "gRPC sink initialised");
@@ -904,6 +919,47 @@ mod tests {
             original.as_object().unwrap().get("a"),
             recovered.as_object().unwrap().get("a"),
         );
+    }
+
+    /// `source.listen_tls` and `sink.endpoint_tls` from the config file reach
+    /// scalo's listener and client configs, and neither is set by default.
+    #[test]
+    fn grpc_tls_sections_reach_the_transport_configs() {
+        use scalo::tls::{ClientTlsConfig, CryptoProfile, ServerTlsConfig, TrustChoice};
+
+        let yaml = "source:\n  transport: direct\n  listen: 0.0.0.0:6000\n  listen_tls:\n    \
+                    profile: cnsa2\n    cert_file: /etc/tls/tls.crt\n    key_file: /etc/tls/tls.key\n\
+                    sink:\n  transport: direct\n  endpoint: https://dfe-loader:6000\n  endpoint_tls:\n    \
+                    profile: cnsa2\n    trust: bundle\n    ca_paths: /etc/tls/ca.crt\n";
+        let config: Config =
+            scalo::yaml::from_str(yaml, "config.yaml", scalo::yaml::Profile::Config).unwrap();
+
+        let listener = push_listener_config(&config);
+        assert_eq!(listener.listen.as_deref(), Some("0.0.0.0:6000"));
+        assert_eq!(
+            listener.listen_tls,
+            Some(ServerTlsConfig {
+                profile: CryptoProfile::Cnsa2,
+                ..ServerTlsConfig::from_files("/etc/tls/tls.crt", "/etc/tls/tls.key")
+            })
+        );
+
+        let sink = sink_grpc_config(&config);
+        assert_eq!(sink.endpoint.as_deref(), Some("https://dfe-loader:6000"));
+        assert_eq!(sink.send_timeout_ms, next_hop_send_timeout_ms());
+        assert_eq!(
+            sink.tls,
+            Some(ClientTlsConfig {
+                profile: CryptoProfile::Cnsa2,
+                trust: TrustChoice::Bundle,
+                ca_paths: vec!["/etc/tls/ca.crt".into()],
+                ..ClientTlsConfig::default()
+            })
+        );
+
+        let plaintext = Config::default();
+        assert_eq!(push_listener_config(&plaintext).listen_tls, None);
+        assert_eq!(sink_grpc_config(&plaintext).tls, None);
     }
 
     /// The `WorkBatch` process path: deserialise -> VRL -> serialise across a

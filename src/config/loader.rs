@@ -380,6 +380,10 @@ pub struct SourceConfig {
     pub transport: Transport,
     /// Address the Push listener binds on the direct transport.
     pub listen: String,
+    /// TLS for `listen`: scalo's server `tls` section, with its profile,
+    /// certificate, key, client CAs and `client_auth`. Unset, the listener
+    /// serves plaintext.
+    pub listen_tls: Option<scalo::tls::ServerTlsConfig>,
     pub brokers: Vec<String>,
     pub topics: Vec<String>,
     pub group_id: String,
@@ -411,6 +415,7 @@ impl Default for SourceConfig {
         Self {
             transport: Transport::default(),
             listen: "0.0.0.0:6000".to_string(),
+            listen_tls: None,
             brokers: vec!["localhost:9092".to_string()],
             topics: vec!["events".to_string()],
             group_id: "dfe-transform-vrl".to_string(),
@@ -436,6 +441,10 @@ pub struct SinkConfig {
     pub transport: Transport,
     /// Downstream Push listener on the direct transport, e.g. the loader.
     pub endpoint: String,
+    /// Client TLS for an `https://` `endpoint`: scalo's client `tls` section.
+    /// An `https://` endpoint with none takes scalo's defaults, and a section
+    /// beside an `http://` endpoint is refused at startup.
+    pub endpoint_tls: Option<scalo::tls::ClientTlsConfig>,
     pub brokers: Vec<String>,
     pub topic: String,
     /// Event field path for Kafka partition key (e.g., ".`org_id`").
@@ -459,6 +468,7 @@ impl Default for SinkConfig {
         Self {
             transport: Transport::default(),
             endpoint: "http://dfe-loader:6000".to_string(),
+            endpoint_tls: None,
             brokers: vec!["localhost:9092".to_string()],
             topic: String::new(),
             key_field: String::new(),
