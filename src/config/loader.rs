@@ -380,6 +380,10 @@ pub struct SourceConfig {
     pub transport: Transport,
     /// Address the Push listener binds on the direct transport.
     pub listen: String,
+    /// TLS for `listen`: scalo's server `tls` section, with its profile,
+    /// certificate, key, client CAs and `client_auth`. Unset, the listener
+    /// serves plaintext.
+    pub listen_tls: Option<scalo::tls::ServerTlsConfig>,
     pub brokers: Vec<String>,
     pub topics: Vec<String>,
     pub group_id: String,
@@ -411,6 +415,7 @@ impl Default for SourceConfig {
         Self {
             transport: Transport::default(),
             listen: "0.0.0.0:6000".to_string(),
+            listen_tls: None,
             brokers: vec!["localhost:9092".to_string()],
             topics: vec!["events".to_string()],
             group_id: "dfe-transform-vrl".to_string(),
@@ -436,6 +441,10 @@ pub struct SinkConfig {
     pub transport: Transport,
     /// Downstream Push listener on the direct transport, e.g. the loader.
     pub endpoint: String,
+    /// Client TLS for an `https://` `endpoint`: scalo's client `tls` section.
+    /// An `https://` endpoint with none takes scalo's defaults, and a section
+    /// beside an `http://` endpoint is refused at startup.
+    pub endpoint_tls: Option<scalo::tls::ClientTlsConfig>,
     pub brokers: Vec<String>,
     pub topic: String,
     /// Event field path for Kafka partition key (e.g., ".`org_id`").
@@ -459,6 +468,7 @@ impl Default for SinkConfig {
         Self {
             transport: Transport::default(),
             endpoint: "http://dfe-loader:6000".to_string(),
+            endpoint_tls: None,
             brokers: vec!["localhost:9092".to_string()],
             topic: String::new(),
             key_field: String::new(),
@@ -1770,11 +1780,19 @@ source:
     /// Every property whose name reads as a secret carries the secret marker in
     /// the emitted schema, so the next credential field fails here instead of
     /// shipping as plain config. `*_env`, `*_file` and `*_path` hold the name
-    /// of a variable or a path, not the value, and the exceptions below are
-    /// columns, field paths and a TLS setting that happen to say `key`.
+    /// of a variable or a path, not the value. The exceptions below are
+    /// columns, field paths and a TLS setting that happen to say `key`, and
+    /// the listener TLS secret specs, which name where a PEM lives.
     #[test]
     fn a_secret_named_property_in_the_schema_is_marked_secret() {
-        const NOT_A_VALUE: [&str; 3] = ["key_field", "key_columns", "key_share"];
+        const NOT_A_VALUE: [&str; 6] = [
+            "key_field",
+            "key_columns",
+            "key_share",
+            "cert_secret",
+            "key_secret",
+            "ca_secret",
+        ];
 
         fn reads_as_secret(name: &str) -> bool {
             if name.ends_with("_env")

@@ -54,6 +54,24 @@ config:
 
 The same two keys go under `sink`. A CA is public, so a ConfigMap can hold it. Mutual TLS is not supported through the chart, which mounts no client key. KEDA scales on CPU and opens no Kafka connection, so it needs no CA.
 
+On the direct transport `source.tls` and `sink.tls` do nothing. `source.listen_tls` serves the Push listener over TLS and takes scalo's server `tls` section (`profile`, `cert_file`, `key_file`, `ca_files`, `client_auth`). `sink.endpoint_tls` is scalo's client `tls` section for an `https://` `sink.endpoint` (`profile`, `trust`, `ca_paths`, `server_name`). Both are in scalo-rs `docs/api/tls.md`. Unset, the listener serves plaintext and an `https://` endpoint takes scalo's client defaults:
+
+```yaml
+source:
+  transport: direct
+  listen_tls:
+    profile: cnsa2
+    cert_file: /etc/tls/tls.crt
+    key_file: /etc/tls/tls.key
+sink:
+  transport: direct
+  endpoint: https://dfe-loader:6000
+  endpoint_tls:
+    profile: cnsa2
+    trust: bundle
+    ca_paths: /etc/tls/ca.crt
+```
+
 scalo's settings share the config file. `metrics`, `logger`, `memory`, `scaling`, `worker_pool`, `batch_processing`, `self_regulation`, `version_check` and `otel_tracing` are resolved by scalo, not by the wrapper. scalo reads the file given with `--config` as its settings layer, once at startup, so those sections take effect from the mounted `config.yaml` beside the wrapper's:
 
 ```yaml
@@ -97,7 +115,7 @@ The fields below are bound to connections, compiled programs, or server sockets 
 |-------|-----|
 | `pipeline.name` | The producer's `client.id` and the log fields. The consumer group is `source.group_id` |
 | `source.*` | rdkafka consumer or Push listener: connection, subscription, auth, TLS, buffers |
-| `sink.transport`, `sink.endpoint` | The sink built at startup |
+| `sink.transport`, `sink.endpoint`, `sink.endpoint_tls` | The sink built at startup |
 | `sink.brokers` | rdkafka producer connection |
 | `sink.topic` | Output topic (changing mid-stream risks data loss) |
 | `sink.compression` | rdkafka `compression.type` |
