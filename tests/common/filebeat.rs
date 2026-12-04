@@ -30,7 +30,7 @@ use serde::Deserialize;
 /// How long a suite waits for the bundled filebeat program to compile and the
 /// app to report ready. Covers a debug compile under full-suite load, with
 /// headroom.
-pub const PIPELINE_READY_TIMEOUT: Duration = Duration::from_secs(720);
+pub const PIPELINE_READY_TIMEOUT: Duration = Duration::from_mins(12);
 
 /// A repo-relative path, resolved against this crate's root.
 pub fn repo_path(rel: &str) -> PathBuf {
