@@ -489,8 +489,7 @@ async fn start_binary(dir: &std::path::Path, transforms: &str, sink: &str) -> (R
     });
     let mut running = Running { child, stderr };
 
-    // An unoptimised build compiles the filebeat program in about a minute.
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let deadline = Instant::now() + fb::PIPELINE_READY_TIMEOUT;
     while Instant::now() < deadline {
         if running.stderr.lock().unwrap().contains("pipeline ready") {
             return (running, format!("http://127.0.0.1:{port}"));

@@ -48,10 +48,6 @@ const LOAD_TOPIC: &str = "filebeat_load";
 /// shape-unmatched catch-all still passes an event on rather than dropping it.
 const UNMATCHED_PROBE: &str = "ws21 probe: a line no filebeat module claims";
 
-/// How long the app gets to compile the 5.5K-line pipeline and join the
-/// consumer group. Debug builds spend most of it in the VRL compiler.
-const READY_TIMEOUT: Duration = Duration::from_secs(240);
-
 /// How long the cases get to arrive on the sink topic once the app is ready.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -298,7 +294,7 @@ async fn filebeat_cases_round_trip_through_kafka() {
         .spawn()
         .expect("spawn dfe-transform-vrl");
 
-    let deadline = Instant::now() + READY_TIMEOUT;
+    let deadline = Instant::now() + fb::PIPELINE_READY_TIMEOUT;
     let mut ready = false;
     while Instant::now() < deadline {
         if let Ok(Some(status)) = app.try_wait() {
@@ -312,7 +308,8 @@ async fn filebeat_cases_round_trip_through_kafka() {
     }
     assert!(
         ready,
-        "dfe-transform-vrl did not report ready on {metrics} within {READY_TIMEOUT:?}"
+        "dfe-transform-vrl did not report ready on {metrics} within {:?}",
+        fb::PIPELINE_READY_TIMEOUT
     );
 
     let outputs = drain(kf, LOAD_TOPIC, "ws21-verify", inputs.len(), DRAIN_TIMEOUT).await;
