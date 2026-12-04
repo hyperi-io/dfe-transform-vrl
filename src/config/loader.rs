@@ -1780,11 +1780,19 @@ source:
     /// Every property whose name reads as a secret carries the secret marker in
     /// the emitted schema, so the next credential field fails here instead of
     /// shipping as plain config. `*_env`, `*_file` and `*_path` hold the name
-    /// of a variable or a path, not the value, and the exceptions below are
-    /// columns, field paths and a TLS setting that happen to say `key`.
+    /// of a variable or a path, not the value. The exceptions below are
+    /// columns, field paths and a TLS setting that happen to say `key`, and
+    /// the listener TLS secret specs, which name where a PEM lives.
     #[test]
     fn a_secret_named_property_in_the_schema_is_marked_secret() {
-        const NOT_A_VALUE: [&str; 3] = ["key_field", "key_columns", "key_share"];
+        const NOT_A_VALUE: [&str; 6] = [
+            "key_field",
+            "key_columns",
+            "key_share",
+            "cert_secret",
+            "key_secret",
+            "ca_secret",
+        ];
 
         fn reads_as_secret(name: &str) -> bool {
             if name.ends_with("_env")
