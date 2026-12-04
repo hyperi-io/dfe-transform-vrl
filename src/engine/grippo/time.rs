@@ -61,8 +61,9 @@ impl ParseTimestamp {
             .as_ref()
             .map(|tz| tz.resolve(ctx))
             .transpose()?;
-        match value {
-            Value::Bytes(text) => {
+        // vrl holds a string as `Bytes` or `String`, and `as_bytes` reads both.
+        match value.as_bytes().cloned() {
+            Some(text) => {
                 let format = format.try_bytes_utf8_lossy()?;
                 let timezone = match timezone {
                     Some(tz) => {
@@ -81,9 +82,9 @@ impl ParseTimestamp {
                     .convert(text)
                     .map_err(|e| e.to_string().into())
             }
-            Value::Timestamp(_) => Ok(value),
-            other => {
-                Err(format!("unable to convert {} value to timestamp", other.kind_str()).into())
+            None if matches!(value, Value::Timestamp(_)) => Ok(value),
+            None => {
+                Err(format!("unable to convert {} value to timestamp", value.kind_str()).into())
             }
         }
     }

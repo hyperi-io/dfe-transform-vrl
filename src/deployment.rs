@@ -34,6 +34,7 @@ pub fn contract() -> DeploymentContract {
         binary_name: "dfe-transform-vrl".into(),
         description: DESCRIPTION.into(),
         metrics_port: 9090,
+        // Release-profile compile of the bundled filebeat program on a busy host.
         health: HealthContract {
             startup_budget_seconds: 120,
             ..HealthContract::default()

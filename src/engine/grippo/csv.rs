@@ -33,11 +33,11 @@ impl Fast for ParseCsv {
         }
         let delimiter = match argument(state, arguments, "delimiter") {
             Argument::Absent => ',',
-            Argument::Constant(Value::Bytes(bytes)) => match *bytes {
-                [byte] if byte.is_ascii() => char::from(byte),
+            Argument::Constant(value) => match value.as_bytes().map(|b| &b[..]) {
+                Some(&[byte]) if byte.is_ascii() => char::from(byte),
                 _ => return None,
             },
-            _ => return None,
+            Argument::Computed => return None,
         };
         let mut config = CsvConfig::default();
         config.delimiter = delimiter;
@@ -50,12 +50,11 @@ impl Fast for ParseCsv {
     }
 
     fn run(&self, ctx: &mut Context) -> Option<Resolved> {
-        let Ok(Value::Bytes(bytes)) = self.value.resolve(ctx) else {
-            return None;
-        };
+        let value = self.value.resolve(ctx).ok()?;
+        let bytes = value.as_bytes()?;
         let mut fields = Fields::new();
         // A lenient read has no CsvError, so the stdlib never runs from here.
-        self.csv.first_record(&bytes, &mut fields).ok()?;
+        self.csv.first_record(bytes, &mut fields).ok()?;
         let record: Vec<Value> = fields
             .as_slice()
             .iter()
