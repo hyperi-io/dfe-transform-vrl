@@ -6,15 +6,14 @@
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! `parse_timestamp` read by grippo's strptime, which is jiff's, for the
-//! formats and zone where it gives chrono's instant. A text it can't read,
-//! and any other format or zone, goes to vrl's own conversion, so a failure
-//! carries chrono's error text.
+//! `parse_timestamp` read by grippo's chrono-dialect strptime in the UTC zone.
+//! A text it can't read, a format it can't build and any other zone go to
+//! vrl's own conversion, so a failure carries chrono's error text.
 
 use std::sync::OnceLock;
 
 use chrono::{DateTime, Utc};
-use scalo::grippo::time::{TimeDefaults, TimeFormat, parse};
+use scalo::grippo::time::{StrptimeDialect, TimeDefaults, TimeFormat, parse};
 use vrl::compiler::conversion::Conversion;
 use vrl::compiler::expression::Expression;
 use vrl::compiler::function::ArgumentList;
@@ -96,38 +95,17 @@ impl ParseTimestamp {
         }
         let (_, read) = self
             .read
-            .get_or_init(|| translate(format).map(|f| (format.to_owned(), f)))
+            .get_or_init(|| {
+                TimeFormat::strptime(StrptimeDialect::Chrono, format)
+                    .ok()
+                    .map(|f| (format.to_owned(), f))
+            })
             .as_ref()
             .filter(|(first, _)| first == format)?;
-        // chrono refuses a sign with no digit after it, where jiff reads
-        // `+ 2026` as a year, and chrono's `%s` refuses a sign at all.
-        let signed = |at: usize| matches!(text.get(at), Some(b'+' | b'-'));
-        if (signed(0) && format.contains("%s"))
-            || (0..text.len())
-                .any(|at| signed(at) && !text.get(at + 1).is_some_and(u8::is_ascii_digit))
-        {
-            return None;
-        }
-        let instant = parse(read, text, &TimeDefaults::default()).ok()?.timestamp;
-        let nanos = instant.as_nanosecond();
+        let stamp = parse(read, text, &TimeDefaults::default()).ok()?;
+        let nanos = stamp.timestamp.as_nanosecond();
         let seconds = i64::try_from(nanos.div_euclid(1_000_000_000)).ok()?;
         let subsec = u32::try_from(nanos.rem_euclid(1_000_000_000)).ok()?;
         DateTime::from_timestamp(seconds, subsec)
     }
 }
-
-/// `format` as grippo reads it, where its directives read as chrono's.
-fn translate(format: &str) -> Option<TimeFormat> {
-    let mut rest = format;
-    while let Some(at) = rest.find('%') {
-        let tail = &rest[at + 1..];
-        let len = READS_ALIKE.iter().find(|d| tail.starts_with(**d))?.len();
-        rest = &tail[len..];
-    }
-    Some(TimeFormat::Strptime(format.to_owned()))
-}
-
-/// Directives grippo reads as chrono does. Not `%3f`, where chrono takes
-/// exactly three digits and jiff up to nine, and not `%z` or `%:z`, where jiff
-/// also takes seconds, as in `-03:15:20`.
-const READS_ALIKE: &[&str] = &[".f", "Y", "m", "d", "H", "M", "S", "b", "s", "%"];
