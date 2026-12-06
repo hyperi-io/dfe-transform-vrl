@@ -454,7 +454,7 @@ mod tests {
             .insert("ssl.ca.pem".into(), PEM.into());
         let producer = build_producer_config(&sink, "p");
         producer.validate(true).unwrap();
-        let client = scalo::transport::kafka::producer_client_config(&producer, &[]);
+        let client = scalo::transport::kafka::producer_client_config(&producer, &[]).unwrap();
         assert_eq!(client.get("ssl.ca.pem"), Some(PEM));
         assert_eq!(client.get("security.protocol"), Some("sasl_ssl"));
     }

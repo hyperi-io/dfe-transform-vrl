@@ -1332,6 +1332,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fancy-regex"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1642,29 +1653,243 @@ dependencies = [
 
 [[package]]
 name = "grippo"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4573c7fb76ca327480149197e40bfa5bb3059624c44fe1505193cfe88a23eaf8"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
 dependencies = [
- "aho-corasick",
- "hmac",
- "iban_validate",
+ "grippo-core",
+ "grippo-expr",
+ "grippo-field",
+ "grippo-formats",
+ "grippo-framing",
+ "grippo-grok",
+ "grippo-json",
+ "grippo-kernel",
+ "grippo-parser",
+ "grippo-plan",
+ "grippo-record",
+ "grippo-registry",
+ "grippo-scrub",
+ "grippo-strmatch",
+]
+
+[[package]]
+name = "grippo-core"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "memchr",
+ "schemars",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "grippo-expr"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-core",
+ "grippo-json",
+ "grippo-record",
+ "grippo-strmatch",
+ "memchr",
+ "regex-syntax",
+ "serde_json",
+ "sonic-rs",
+]
+
+[[package]]
+name = "grippo-field"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-core",
+ "grippo-kernel",
  "jiff 1.0.3",
  "memchr",
+ "regex-syntax",
+ "thiserror",
+]
+
+[[package]]
+name = "grippo-formats"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-core",
+ "grippo-framing",
+ "grippo-kernel",
+ "grippo-parser",
+ "grippo-signature",
+ "memchr",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "grippo-framing"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-core",
+ "grippo-parser",
+ "grippo-strmatch",
+ "memchr",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "grippo-grok"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "fancy-regex 0.20.2",
+ "grippo-core",
+ "grippo-field",
+ "grippo-grok-patterns",
+ "grippo-kernel",
+ "grippo-parser",
+ "grippo-strmatch",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "grippo-grok-patterns"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+
+[[package]]
+name = "grippo-json"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-core",
+ "memchr",
+ "thiserror",
+ "wide",
+]
+
+[[package]]
+name = "grippo-kernel"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+
+[[package]]
+name = "grippo-parser"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-core",
+ "grippo-signature",
  "metrics",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "grippo-plan"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-core",
+ "grippo-framing",
+ "grippo-parser",
+ "grippo-signature",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "grippo-record"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-core",
+ "grippo-json",
+ "grippo-parser",
+ "grippo-plan",
+ "memchr",
+ "serde",
+ "serde_json",
+ "sonic-rs",
+ "thiserror",
+]
+
+[[package]]
+name = "grippo-registry"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-formats",
+ "grippo-parser",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "grippo-scrub"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "aho-corasick",
+ "grippo-core",
+ "grippo-parser",
+ "grippo-record",
+ "grippo-strmatch",
+ "hmac",
+ "iban_validate",
+ "memchr",
  "regex-automata",
  "regex-syntax",
  "schemars",
  "serde",
  "serde_json",
  "sha2",
- "sonic-rs",
  "thiserror",
  "toml 1.2.3+spec-1.1.0",
- "tracing",
  "unicode-security",
- "wide",
  "zeroize",
+]
+
+[[package]]
+name = "grippo-signature"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "aho-corasick",
+ "grippo-core",
+ "memchr",
+ "thiserror",
+]
+
+[[package]]
+name = "grippo-strmatch"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "aho-corasick",
+ "grippo-core",
+ "grippo-signature",
+ "memchr",
+ "metrics",
+ "regex-automata",
+ "regex-syntax",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -4386,9 +4611,8 @@ dependencies = [
 
 [[package]]
 name = "scalo"
-version = "2.14.68"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cc3dbad5ed67067f723b85647afa868237e603fa09dc38e5f2d59cbf1e12ba8"
+version = "0.0.0"
+source = "git+https://github.com/hyperi-io/scalo-rs?rev=0e15a94fee8574e1b3cb78bfebf4cb22a7091791#0e15a94fee8574e1b3cb78bfebf4cb22a7091791"
 dependencies = [
  "arc-swap",
  "axum",

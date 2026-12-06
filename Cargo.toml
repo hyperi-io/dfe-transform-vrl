@@ -41,9 +41,9 @@ tokio-util = ">=0.7.20, <0.8"
 # Zero-copy payload bytes, the WorkBatch/Record currency.
 bytes = ">=1.12.1, <2"
 
-# Enable only the scalo features src/ and tests/ use. The floor moves with
-# `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.63, <3", features = [
+# Enable only the scalo features src/ and tests/ use. The grippo 0.4.0 branch of
+# scalo, whose manifest has the 0.0.0 placeholder a `[patch]` can't match.
+scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "0e15a94fee8574e1b3cb78bfebf4cb22a7091791", features = [
     "cli-service",
     "config",
     "config-reload",
@@ -54,8 +54,8 @@ scalo = { version = ">=2.14.63, <3", features = [
     "governor",
     # src/engine/grippo: replace and parse_timestamp on grippo's matcher and
     # strptime, parse_key_value and parse_csv on its kv and CSV readers.
-    "grippo-parse-csv",
-    "grippo-parse-kv",
+    "grippo-format-csv",
+    "grippo-format-kv",
     "grippo-time",
     "strmatch",
     # The transports register their health here, and /readyz reads it.
@@ -135,7 +135,7 @@ enrichment-sqlite = ["dep:rusqlite"]
 tempfile = ">=3.27.0, <4"
 # A dev-dependency, not a crate feature, so CI's `features: default` still builds
 # the broker-free pipeline tests.
-scalo = { version = ">=2.14.63, <3", features = [
+scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "0e15a94fee8574e1b3cb78bfebf4cb22a7091791", features = [
     "transport-memory",
     "transport-kafka-test-support",
 ] }
