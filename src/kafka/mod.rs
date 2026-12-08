@@ -530,7 +530,14 @@ mod tests {
             .insert("ssl.ca.pem".into(), PEM.into());
         let producer = build_producer_config(&sink, "p");
         producer.validate(true).unwrap();
-        let client = scalo::transport::kafka::producer_client_config(&producer, &[]);
+        // scalo refuses a Kafka TLS client without the OpenSSL floor file the image names.
+        let floor = tempfile::tempdir().unwrap();
+        let client = temp_env::with_var(
+            "OPENSSL_CONF",
+            Some(floor.path().join("openssl.cnf")),
+            || scalo::transport::kafka::producer_client_config(&producer, &[]),
+        )
+        .unwrap();
         assert_eq!(client.get("ssl.ca.pem"), Some(PEM));
         assert_eq!(client.get("security.protocol"), Some("sasl_ssl"));
     }

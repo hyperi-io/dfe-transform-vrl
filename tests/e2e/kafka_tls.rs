@@ -127,6 +127,13 @@ async fn the_kafka_clients_trust_the_ca_ssl_cert_file_names() {
         }
     };
 
+    // scalo refuses a Kafka TLS client without the OpenSSL floor file the image names.
+    let floor_dir = tempfile::tempdir().expect("floor dir");
+    let floor = floor_dir
+        .path()
+        .join("openssl.cnf")
+        .to_string_lossy()
+        .into_owned();
     let mut failures = Vec::new();
     for (bundle, trusted) in [("ca.crt", true), ("rogue-ca.crt", false)] {
         let path = broker.pki.file(bundle);
@@ -135,6 +142,7 @@ async fn the_kafka_clients_trust_the_ca_ssl_cert_file_names() {
             [
                 ("SSL_CERT_FILE", Some(path.as_str())),
                 ("SSL_CERT_DIR", None),
+                ("OPENSSL_CONF", Some(floor.as_str())),
             ],
             round_trip(&broker, &topic),
         )
