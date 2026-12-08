@@ -3,10 +3,10 @@
   "extends": ["github>hyperi-io/renovate-config"],
   "packageRules": [
     {
-      "description": "vrl 0.37 and 0.38 compile the bundled filebeat program about 3x slower than 0.35 (release build, 9.6s vs 35.7s and 29.7s), which delays startup readiness and every reload.",
+      "description": "vrl stays on the line dfe-transform-vector's pinned Vector release builds on, so a VRL program runs the same in both apps. Move it with VECTOR_VERSION there.",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["vrl"],
-      "allowedVersions": "<0.36",
+      "allowedVersions": "<0.41",
       "minimumReleaseAge": "7 days"
     }
   ]
