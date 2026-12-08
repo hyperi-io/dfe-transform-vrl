@@ -54,6 +54,8 @@ config:
 
 The same two keys go under `sink`. A CA is public, so a ConfigMap can hold it. Mutual TLS is not supported through the chart, which mounts no client key. KEDA scales on CPU and opens no Kafka connection, so it needs no CA.
 
+In production (`APP_ENV=production`) a Kafka `source` or `sink` without TLS stops startup unless that side's `allow_insecure_transport` is `true` (default `false`, env `DFE_TRANSFORM_VRL_SOURCE__ALLOW_INSECURE_TRANSPORT` or `DFE_TRANSFORM_VRL_SINK__ALLOW_INSECURE_TRANSPORT`), for in-cluster traffic a mesh already encrypts. SASL PLAIN needs TLS in every environment.
+
 On the direct transport `source.tls` and `sink.tls` do nothing. `source.listen_tls` serves the Push listener over TLS and takes scalo's server `tls` section (`profile`, `cert_file`, `key_file`, `ca_files`, `client_auth`). `sink.endpoint_tls` is scalo's client `tls` section for an `https://` `sink.endpoint` (`profile`, `trust`, `ca_paths`, `server_name`). Both are in scalo-rs `docs/api/tls.md`. Unset, the listener serves plaintext and an `https://` endpoint takes scalo's client defaults:
 
 ```yaml
@@ -71,6 +73,8 @@ sink:
     trust: bundle
     ca_paths: /etc/tls/ca.crt
 ```
+
+In production (`APP_ENV=production`) a `source.listen` off loopback with no `source.listen_tls` stops startup unless `source.allow_insecure_transport` is `true` (default `false`, env `DFE_TRANSFORM_VRL_SOURCE__ALLOW_INSECURE_TRANSPORT`), for in-cluster traffic a mesh already encrypts.
 
 scalo's settings share the config file. `metrics`, `logger`, `memory`, `scaling`, `worker_pool`, `batch_processing`, `self_regulation`, `version_check` and `otel_tracing` are resolved by scalo, not by the wrapper. scalo reads the file given with `--config` as its settings layer, once at startup, so those sections take effect from the mounted `config.yaml` beside the wrapper's:
 

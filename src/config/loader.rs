@@ -382,8 +382,14 @@ pub struct SourceConfig {
     pub listen: String,
     /// TLS for `listen`: scalo's server `tls` section, with its profile,
     /// certificate, key, client CAs and `client_auth`. Unset, the listener
-    /// serves plaintext.
+    /// serves plaintext, which production refuses off loopback unless
+    /// `allow_insecure_transport` is set.
     pub listen_tls: Option<scalo::tls::ServerTlsConfig>,
+    /// Let the source run plaintext in production, for in-cluster traffic a
+    /// mesh already encrypts: `listen` off loopback, or a `plaintext` or
+    /// `sasl_plaintext` Kafka consumer. Default `false`. SASL PLAIN still
+    /// needs TLS.
+    pub allow_insecure_transport: bool,
     pub brokers: Vec<String>,
     pub topics: Vec<String>,
     pub group_id: String,
@@ -416,6 +422,7 @@ impl Default for SourceConfig {
             transport: Transport::default(),
             listen: "0.0.0.0:6000".to_string(),
             listen_tls: None,
+            allow_insecure_transport: false,
             brokers: vec!["localhost:9092".to_string()],
             topics: vec!["events".to_string()],
             group_id: "dfe-transform-vrl".to_string(),
@@ -455,6 +462,10 @@ pub struct SinkConfig {
     pub max_buffer_bytes: u64,
     pub sasl: SaslConfig,
     pub tls: TlsConfig,
+    /// Let a `plaintext` or `sasl_plaintext` Kafka producer start in
+    /// production, for in-cluster traffic a mesh already encrypts. Default
+    /// `false`. SASL PLAIN still needs TLS.
+    pub allow_insecure_transport: bool,
     /// Producer delivery timeout (ms). Capped at 15 s while a direct source
     /// holds its acknowledgements, so a report arrives inside the hold;
     /// `librdkafka_options.message.timeout.ms` overrides the cap.
@@ -476,6 +487,7 @@ impl Default for SinkConfig {
             max_buffer_bytes: 67_108_864, // 64 MiB
             sasl: SaslConfig::default(),
             tls: TlsConfig::default(),
+            allow_insecure_transport: false,
             message_timeout_ms: 300_000,
             librdkafka_options: BTreeMap::new(),
         }
@@ -1103,6 +1115,31 @@ sink:
         });
         std::env::set_current_dir(prev_cwd).unwrap();
         assert_eq!(config.unwrap().pipeline.name, "default");
+    }
+
+    /// Both sides' plaintext opt-ins are off by default and reach the config
+    /// from the double-underscore env form.
+    #[test]
+    fn the_plaintext_opt_ins_reach_the_config_from_the_env() {
+        let unset = Config::default();
+        assert!(!unset.source.allow_insecure_transport);
+        assert!(!unset.sink.allow_insecure_transport);
+        let config = temp_env::with_vars(
+            [
+                (
+                    "DFE_TRANSFORM_VRL_SOURCE__ALLOW_INSECURE_TRANSPORT",
+                    Some("true"),
+                ),
+                (
+                    "DFE_TRANSFORM_VRL_SINK__ALLOW_INSECURE_TRANSPORT",
+                    Some("true"),
+                ),
+            ],
+            || Config::load(None),
+        )
+        .unwrap();
+        assert!(config.source.allow_insecure_transport);
+        assert!(config.sink.allow_insecure_transport);
     }
 
     #[test]
