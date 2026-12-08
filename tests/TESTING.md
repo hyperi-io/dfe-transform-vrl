@@ -29,13 +29,13 @@ scalo's test support starts every broker, from the image `scalo::transport::kafk
 
 - One PLAINTEXT broker serves the whole run (`shared_kafka`). Every nextest process joins it, and a watcher removes it when the run ends.
 - `held_acks` holds a broker alone, because it pauses it, and removes it when the test ends.
-- `kafka_tls` holds a TLS, mTLS and SASL_SSL broker alone (`TlsBroker`), with certificates from the openssl image scalo's test support pins. Its clients name no CA file and trust the bundle `SSL_CERT_FILE` names.
+- `kafka_tls` holds a TLS, mTLS and SASL_SSL broker alone (`TlsBroker`), with certificates from the openssl image scalo's test support pins. Its clients name no CA file and trust the bundle `SSL_CERT_FILE` names. The test sets `OPENSSL_CONF` as the image does, since scalo refuses a Kafka TLS client without the floor file it names.
 
 Containers are named `dfe-transform-vrl-test-integration-*` (or `HYPERI_TEST_CONTAINER_PREFIX`) and labelled `io.hyperi.test.suite=dfe-transform-vrl-integration`. A core-tier test that needs a broker skips without Docker locally and fails under `CI`.
 
 ## A live broker
 
-`TEST_MODE`, read from the environment or this repo's own `.env`, picks where a test looks for a live broker. Unset or `remote`, it reads `KAFKA_BROKERS` (default `localhost:9092`) with `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_MECHANISM`, `KAFKA_SASL_USER` and `KAFKA_SASL_PASSWORD`. `docker` means `localhost:19092`, PLAINTEXT with no SASL, the host port dfe-docker publishes its broker on. A test that finds no live broker there falls back to the run's shared container, except `connectivity`, which skips.
+`TEST_MODE`, read from the environment or this repo's own `.env`, picks where a test looks for a live broker. Unset or `remote`, it reads `KAFKA_BROKERS` (default `localhost:9092`) with `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_MECHANISM`, `KAFKA_SASL_USER` and `KAFKA_SASL_PASSWORD`. `docker` means `localhost:19092`, PLAINTEXT with no SASL, the host port dfe-docker publishes its broker on. A test that finds no live broker there falls back to the run's shared container, except `connectivity`, which skips. A live broker on TLS also needs `OPENSSL_CONF` naming a writable path.
 
 ```bash
 TEST_MODE=docker cargo nextest run --all-features --run-ignored all --ignore-default-filter
