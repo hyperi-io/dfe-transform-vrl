@@ -24,12 +24,15 @@ use scalo::transport::kafka::KafkaAdmin;
 use scalo::transport::kafka::test_support::{
     SCRAM_USER, TlsBroker, require_docker, scram_password, skip_or_fail,
 };
-use scalo::transport::{TransportBase, TransportReceiver, TransportSender};
+use scalo::transport::{SendResult, TransportBase, TransportReceiver, TransportSender};
 
 use crate::common::SUITE;
 
 /// Group join plus the first fetch, on a single-node broker busy with a JVM start.
 const ROUND_TRIP_WITHIN: Duration = Duration::from_secs(90);
+
+/// Retries of a `Backpressured` send, each bounded by the sink's message timeout.
+const SEND_WITHIN: Duration = Duration::from_secs(60);
 
 /// The endpoints as a deployment's config writes them, with no CA file named.
 fn endpoints(broker: &TlsBroker, topic: &str) -> (SourceConfig, SinkConfig) {
@@ -78,9 +81,16 @@ async fn round_trip(broker: &TlsBroker, topic: &str) -> Result<(), String> {
         .await
         .map_err(|e| format!("producer: {e}"))?;
     let payload = format!("{{\"topic\":\"{topic}\"}}");
-    let sent = producer.send(topic, Bytes::from(payload.clone())).await;
-    if !sent.is_ok() {
-        return Err(format!("send was not confirmed: {sent:?}"));
+    // A new topic's leader can lag create_topics, and scalo answers that `Backpressured`.
+    let send_by = Instant::now() + SEND_WITHIN;
+    loop {
+        match producer.send(topic, Bytes::from(payload.clone())).await {
+            SendResult::Ok => break,
+            SendResult::Backpressured if Instant::now() < send_by => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            sent => return Err(format!("send was not confirmed: {sent:?}")),
+        }
     }
 
     let consumer = create_consumer(&build_consumer_config(&source))
