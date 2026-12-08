@@ -80,7 +80,7 @@ impl Fast for ParseKv {
 /// line gives it none.
 fn grouped(fields: &Fields<'_>) -> BTreeMap<KeyString, Value> {
     let mut map: BTreeMap<KeyString, Value> = BTreeMap::new();
-    for (name, field) in fields.as_slice() {
+    for (name, field) in fields.iter() {
         let value = match field.hint {
             Hint::Bool => Value::Boolean(true),
             _ => Value::Bytes(bytes::Bytes::copy_from_slice(&field.bytes)),
