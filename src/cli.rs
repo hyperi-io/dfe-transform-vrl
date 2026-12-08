@@ -164,6 +164,16 @@ impl ServiceApp for App {
         // deployment's explicit enabled: false always wins.
         scalo::version_check::VersionCheckConfig {
             api_url: "https://releases.hyperi.io/api/v1/check".into(),
+            tls: scalo::tls::ClientTlsConfig {
+                exception: Some(
+                    scalo::tls::TlsException::new(
+                        "releases",
+                        "the releases endpoint serves a public CA chain on ECDSA P-256",
+                    )
+                    .signatures(["public_pki"]),
+                ),
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -552,6 +562,21 @@ mod tests {
         let version = app.version_info();
         assert_eq!(version.name, "dfe-transform-vrl");
         assert_ne!(version.version, "");
+    }
+
+    /// cnsa2 refuses the releases endpoint's ECDSA P-256 chain without the exception.
+    #[test]
+    fn the_version_check_defaults_carry_the_releases_exception() {
+        let defaults = parse(&["run"]).version_check_defaults();
+        assert_eq!(defaults.api_url, "https://releases.hyperi.io/api/v1/check");
+        let exception = defaults
+            .tls
+            .exception
+            .expect("the releases endpoint's public CA chain needs an exception on cnsa2");
+        assert_eq!(
+            exception.names(scalo::tls::ExceptionAxis::Signatures),
+            ["public_pki"]
+        );
     }
 
     #[test]
