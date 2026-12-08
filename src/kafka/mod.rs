@@ -29,6 +29,7 @@ pub fn build_consumer_config(source: &config::SourceConfig) -> KafkaConfig {
         topics: source.topics.clone(),
         auto_offset_reset: source.auto_offset_reset.clone(),
         session_timeout_ms: source.session_timeout_ms,
+        allow_insecure_transport: source.allow_insecure_transport,
         ..KafkaConfig::production()
     };
 
@@ -75,6 +76,7 @@ pub fn build_producer_config(sink: &config::SinkConfig, pipeline_name: &str) -> 
         group: String::new(),
         client_id: format!("dfe-transform-vrl-producer-{pipeline_name}"),
         topics: vec![sink.topic.clone()],
+        allow_insecure_transport: sink.allow_insecure_transport,
         ..KafkaConfig::production()
     };
 
@@ -398,6 +400,80 @@ mod tests {
         // At least, not exactly: a test in the same process may hold its own.
         assert!(count() >= 2, "{} transport:kafka checks", count());
         drop((consumer, producer));
+    }
+
+    /// Production refuses a plaintext consumer or producer unless its side's
+    /// `allow_insecure_transport` opts in, and SASL PLAIN over plaintext stays
+    /// refused in every environment, with or without it.
+    #[test]
+    fn production_starts_plaintext_kafka_only_with_the_opt_in() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for allow_insecure_transport in [false, true] {
+            let mut source = default_source();
+            source.brokers = vec!["127.0.0.1:1".into()];
+            source.allow_insecure_transport = allow_insecure_transport;
+            let mut sink = default_sink();
+            sink.brokers = vec!["127.0.0.1:1".into()];
+            sink.allow_insecure_transport = allow_insecure_transport;
+
+            let (consumer, producer) = temp_env::with_vars(
+                [
+                    ("APP_ENV", Some("production")),
+                    ("ENVIRONMENT", None),
+                    ("ENV", None),
+                ],
+                || {
+                    runtime.block_on(async {
+                        (
+                            create_consumer(&build_consumer_config(&source)).await,
+                            create_producer(&build_producer_config(&sink, "p")).await,
+                        )
+                    })
+                },
+            );
+            for (side, built) in [("consumer", consumer), ("producer", producer)] {
+                match built {
+                    Ok(transport) => {
+                        assert!(
+                            allow_insecure_transport,
+                            "{side}: production built plaintext"
+                        );
+                        drop(transport);
+                    }
+                    Err(e) => {
+                        assert!(
+                            !allow_insecure_transport,
+                            "{side}: the opt-in did not start: {e}"
+                        );
+                        assert!(
+                            e.to_string().contains("allow_insecure_transport"),
+                            "{side}: {e}"
+                        );
+                    }
+                }
+            }
+
+            let plain = SaslConfig {
+                enabled: true,
+                mechanism: "plain".into(),
+                username: "u".into(),
+                password: "p".into(),
+            };
+            source.sasl = plain.clone();
+            sink.sasl = plain;
+            for production in [false, true] {
+                for refused in [
+                    build_consumer_config(&source).validate(production),
+                    build_producer_config(&sink, "p").validate(production),
+                ] {
+                    let refusal = refused.expect_err("PLAIN over sasl_plaintext");
+                    assert!(refusal.contains("SASL PLAIN requires"), "{refusal}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -327,6 +327,7 @@ pub async fn start_push_listener(
 fn push_listener_config(config: &Config) -> GrpcConfig {
     GrpcConfig {
         listen_tls: config.source.listen_tls.clone(),
+        allow_insecure_transport: config.source.allow_insecure_transport,
         ..GrpcConfig::server(&config.source.listen)
     }
 }
@@ -960,6 +961,40 @@ mod tests {
         let plaintext = Config::default();
         assert_eq!(push_listener_config(&plaintext).listen_tls, None);
         assert_eq!(sink_grpc_config(&plaintext).tls, None);
+    }
+
+    /// Production refuses a plaintext Push listener off loopback until
+    /// `source.allow_insecure_transport` opts in.
+    #[test]
+    fn a_production_plaintext_listener_binds_only_with_the_opt_in() {
+        let runtime = this_thread_runtime();
+        let memory_guard = Arc::new(MemoryGuard::new(scalo::memory::MemoryGuardConfig::default()));
+        for (allow_insecure_transport, refused) in [(false, true), (true, false)] {
+            let mut config = Config::default();
+            config.source.transport = crate::config::Transport::Direct;
+            config.source.listen = "0.0.0.0:0".to_string();
+            config.source.allow_insecure_transport = allow_insecure_transport;
+            let started = temp_env::with_vars(
+                [
+                    ("APP_ENV", Some("production")),
+                    ("ENVIRONMENT", None),
+                    ("ENV", None),
+                ],
+                || runtime.block_on(start_push_listener(&config, None, &memory_guard)),
+            );
+            match started {
+                Ok(listener) => {
+                    assert!(!refused, "a plaintext listener bound in production");
+                    runtime
+                        .block_on(scalo::transport::TransportBase::close(&listener))
+                        .expect("close the listener");
+                }
+                Err(e) => {
+                    assert!(refused, "allow_insecure_transport: {e}");
+                    assert!(e.to_string().contains("allow_insecure_transport"), "{e}");
+                }
+            }
+        }
     }
 
     /// The `WorkBatch` process path: deserialise -> VRL -> serialise across a

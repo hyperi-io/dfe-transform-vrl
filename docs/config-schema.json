@@ -18,6 +18,7 @@
         "transport": "bus",
         "listen": "0.0.0.0:6000",
         "listen_tls": null,
+        "allow_insecure_transport": false,
         "brokers": [
           "localhost:9092"
         ],
@@ -83,6 +84,7 @@
           "server_name": null,
           "key_share": "profile"
         },
+        "allow_insecure_transport": false,
         "message_timeout_ms": 300000,
         "librdkafka_options": {}
       }
@@ -170,7 +172,7 @@
           "default": "0.0.0.0:6000"
         },
         "listen_tls": {
-          "description": "TLS for `listen`: scalo's server `tls` section, with its profile,\ncertificate, key, client CAs and `client_auth`. Unset, the listener\nserves plaintext.",
+          "description": "TLS for `listen`: scalo's server `tls` section, with its profile,\ncertificate, key, client CAs and `client_auth`. Unset, the listener\nserves plaintext, which production refuses off loopback unless\n`allow_insecure_transport` is set.",
           "anyOf": [
             {
               "$ref": "#/$defs/ServerTlsConfig"
@@ -180,6 +182,11 @@
             }
           ],
           "default": null
+        },
+        "allow_insecure_transport": {
+          "description": "Let the source run plaintext in production, for in-cluster traffic a\nmesh already encrypts: `listen` off loopback, or a `plaintext` or\n`sasl_plaintext` Kafka consumer. Default `false`. SASL PLAIN still\nneeds TLS.",
+          "type": "boolean",
+          "default": false
         },
         "brokers": {
           "type": "array",
@@ -649,6 +656,11 @@
             "server_name": null,
             "key_share": "profile"
           }
+        },
+        "allow_insecure_transport": {
+          "description": "Let a `plaintext` or `sasl_plaintext` Kafka producer start in\nproduction, for in-cluster traffic a mesh already encrypts. Default\n`false`. SASL PLAIN still needs TLS.",
+          "type": "boolean",
+          "default": false
         },
         "message_timeout_ms": {
           "description": "Producer delivery timeout (ms). Capped at 15 s while a direct source\nholds its acknowledgements, so a report arrives inside the hold;\n`librdkafka_options.message.timeout.ms` overrides the cap.",
