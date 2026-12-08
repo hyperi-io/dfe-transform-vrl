@@ -162,12 +162,8 @@ impl Function for WithoutFileArgument<&'static dyn Function> {
         self.inner.identifier()
     }
 
-    fn summary(&self) -> &'static str {
-        self.inner.summary()
-    }
-
-    fn usage(&self) -> &'static str {
-        self.inner.usage()
+    fn description(&self) -> &'static str {
+        self.inner.description()
     }
 
     fn category(&self) -> &'static str {

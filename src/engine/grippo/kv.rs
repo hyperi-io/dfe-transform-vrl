@@ -71,7 +71,7 @@ impl Fast for ParseKv {
         let value = self.value.resolve(ctx).ok()?;
         let mut fields = Fields::new();
         self.kv.parse(value.as_bytes()?, &mut fields).ok()?;
-        Some(Ok(Value::Object(grouped(&fields))))
+        Some(Ok(Value::Object(grouped(&fields).into())))
     }
 }
 

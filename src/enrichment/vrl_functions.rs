@@ -260,13 +260,9 @@ impl Function for GetEnrichmentTableRecord {
         "get_enrichment_table_record"
     }
 
-    fn summary(&self) -> &'static str {
-        "search an enrichment table for a single row"
-    }
-
-    fn usage(&self) -> &'static str {
-        "Searches an enrichment table for the single row matching `condition`. \
-         Errors if no row matches or if more than one row matches; use \
+    fn description(&self) -> &'static str {
+        "Searches an enrichment table for the single row matching `condition`.\n\n\
+         Errors if no row matches or if more than one row matches. Use \
          `find_enrichment_table_records` when several rows are expected."
     }
 
@@ -372,13 +368,9 @@ impl Function for FindEnrichmentTableRecords {
         "find_enrichment_table_records"
     }
 
-    fn summary(&self) -> &'static str {
-        "search an enrichment table for all matching rows"
-    }
-
-    fn usage(&self) -> &'static str {
+    fn description(&self) -> &'static str {
         "Searches an enrichment table for every row matching `condition`, \
-         returning them as an array. Returns an empty array when nothing matches."
+         returning them as an array.\n\nReturns an empty array when nothing matches."
     }
 
     fn category(&self) -> &'static str {

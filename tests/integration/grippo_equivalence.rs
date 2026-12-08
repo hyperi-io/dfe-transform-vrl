@@ -11,14 +11,13 @@
 //! error text included: dfe-transform-vector runs the same functions inside
 //! Vector, so the two transforms must agree.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use dfe_transform_vrl::engine::compiler::compile_vrl;
 use dfe_transform_vrl::engine::grippo;
 use dfe_transform_vrl::engine::runner::run_vrl;
 use vrl::compiler::{CompileConfig, Program, compile_with_external, state};
-use vrl::value::Value;
+use vrl::value::{ObjectMap, Value};
 
 /// `source` compiled on the stdlib alone, the reference.
 fn stdlib(source: &str) -> Program {
@@ -41,7 +40,7 @@ fn swapped(source: &str) -> Program {
 
 /// A record holding `v`.
 fn record(v: Value) -> Value {
-    Value::Object(BTreeMap::from([("v".into(), v)]))
+    Value::Object(ObjectMap::from([("v".into(), v)]))
 }
 
 /// What a program gives for a record, its error text included.

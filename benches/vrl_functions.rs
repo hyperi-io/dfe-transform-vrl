@@ -17,14 +17,13 @@
 //! perf stat -e instructions:u target/release/deps/vrl_functions-* --bench 'kv/grippo' --measurement-time 2
 //! ```
 
-use std::collections::BTreeMap;
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use dfe_transform_vrl::engine::compiler::compile_vrl;
 use dfe_transform_vrl::engine::runner::run_vrl;
 use vrl::compiler::{CompileConfig, Program, compile_with_external, state};
-use vrl::value::Value;
+use vrl::value::{ObjectMap, Value};
 
 /// One row: a program over `.v`, and the record it reads.
 struct Row {
@@ -97,7 +96,7 @@ fn swapped(source: &str) -> Program {
 }
 
 fn record(v: &str) -> Value {
-    Value::Object(BTreeMap::from([("v".into(), Value::from(v))]))
+    Value::Object(ObjectMap::from([("v".into(), Value::from(v))]))
 }
 
 fn bench(c: &mut Criterion, name: &str, program: &Program, v: &str) {

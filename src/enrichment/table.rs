@@ -948,7 +948,7 @@ mod tests {
         let table = make_hashmap_table("t", vec!["country".to_string()], vec![row]);
         assert_eq!(
             find(&table, &eq(&[("country", bytes_value("NZ"))])),
-            [] as [std::collections::BTreeMap<vrl::value::KeyString, vrl::value::Value>; 0]
+            [] as [ObjectMap; 0]
         );
     }
 
@@ -960,7 +960,7 @@ mod tests {
         // VRL path rejects an undeclared column at compile time instead.
         assert_eq!(
             find(&table, &eq(&[("city", bytes_value("Brisbane"))])),
-            [] as [std::collections::BTreeMap<vrl::value::KeyString, vrl::value::Value>; 0]
+            [] as [ObjectMap; 0]
         );
     }
 
@@ -1044,10 +1044,7 @@ mod tests {
                 ("city", bytes_value("Melbourne")),
             ]),
         );
-        assert_eq!(
-            rows,
-            [] as [std::collections::BTreeMap<vrl::value::KeyString, vrl::value::Value>; 0]
-        );
+        assert_eq!(rows, [] as [ObjectMap; 0]);
     }
 
     // -----------------------------------------------------------------------
@@ -1109,7 +1106,7 @@ mod tests {
         let table = make_hashmap_table("t", vec!["x".to_string()], vec![]);
         assert_eq!(
             find(&table, &eq(&[("x", bytes_value("1"))])),
-            [] as [std::collections::BTreeMap<vrl::value::KeyString, vrl::value::Value>; 0]
+            [] as [ObjectMap; 0]
         );
     }
 
@@ -1165,7 +1162,7 @@ mod tests {
         let table = make_hashmap_table("t", vec!["name".to_string()], vec![row]);
         assert_eq!(
             find(&table, &eq(&[("name", bytes_value("bob"))])),
-            [] as [std::collections::BTreeMap<vrl::value::KeyString, vrl::value::Value>; 0]
+            [] as [ObjectMap; 0]
         );
     }
 
@@ -1354,10 +1351,7 @@ mod tests {
                 from: timestamp("1980-01-01T00:00:00Z"),
             }],
         );
-        assert_eq!(
-            found,
-            [] as [std::collections::BTreeMap<vrl::value::KeyString, vrl::value::Value>; 0]
-        );
+        assert_eq!(found, [] as [ObjectMap; 0]);
     }
 
     // -----------------------------------------------------------------------
@@ -1374,7 +1368,7 @@ mod tests {
 
         assert_eq!(
             find(&table, &eq(&[("k", bytes_value("old"))])),
-            [] as [std::collections::BTreeMap<vrl::value::KeyString, vrl::value::Value>; 0]
+            [] as [ObjectMap; 0]
         );
         assert_eq!(table.len(), 0);
     }

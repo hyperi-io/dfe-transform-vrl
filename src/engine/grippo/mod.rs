@@ -82,12 +82,8 @@ impl<F: Fast> Function for Swap<F> {
         self.upstream.identifier()
     }
 
-    fn summary(&self) -> &'static str {
-        self.upstream.summary()
-    }
-
-    fn usage(&self) -> &'static str {
-        self.upstream.usage()
+    fn description(&self) -> &'static str {
+        self.upstream.description()
     }
 
     fn category(&self) -> &'static str {
