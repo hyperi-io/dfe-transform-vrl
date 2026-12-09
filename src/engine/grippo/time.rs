@@ -14,7 +14,7 @@
 use std::sync::OnceLock;
 
 use chrono::{DateTime, Utc};
-use scalo::grippo::time::{TimeDefaults, TimeFormat, parse_time};
+use scalo::grippo::time::{StrptimeDialect, TimeDefaults, TimeFormat, parse};
 use vrl::compiler::conversion::Conversion;
 use vrl::compiler::expression::Expression;
 use vrl::compiler::function::ArgumentList;
@@ -108,7 +108,7 @@ impl ParseTimestamp {
         {
             return None;
         }
-        let instant = parse_time(read, text, &TimeDefaults::default()).ok()?;
+        let instant = parse(read, text, &TimeDefaults::default()).ok()?.timestamp;
         let nanos = instant.as_nanosecond();
         let seconds = i64::try_from(nanos.div_euclid(1_000_000_000)).ok()?;
         let subsec = u32::try_from(nanos.rem_euclid(1_000_000_000)).ok()?;
@@ -124,7 +124,7 @@ fn translate(format: &str) -> Option<TimeFormat> {
         let len = READS_ALIKE.iter().find(|d| tail.starts_with(**d))?.len();
         rest = &tail[len..];
     }
-    Some(TimeFormat::Strptime(format.to_owned()))
+    TimeFormat::strptime(StrptimeDialect::Jiff, format).ok()
 }
 
 /// Directives grippo reads as chrono does. Not `%3f`, where chrono takes

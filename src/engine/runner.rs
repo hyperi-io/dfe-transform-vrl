@@ -18,7 +18,7 @@ use std::sync::atomic::AtomicU64;
 use scalo::logger::log_debounced;
 use vrl::compiler::{Context, ExpressionError, Program, TargetValueRef, TimeZone};
 use vrl::prelude::state::RuntimeState;
-use vrl::value::{Secrets, Value};
+use vrl::value::{ObjectMap, Secrets, Value};
 
 use crate::Result;
 
@@ -58,7 +58,7 @@ fn quiet_caught_panics() {
 /// panics on it. A panic leaves `value` partly transformed.
 #[inline]
 pub fn run_vrl(program: &Program, value: &mut Value) -> Result<Value> {
-    let mut metadata = Value::Object(std::collections::BTreeMap::default());
+    let mut metadata = Value::Object(ObjectMap::new());
     let mut secrets = Secrets::default();
     let mut state = RuntimeState::default();
     // UTC, not the vrl host-local default: zone-less `parse_timestamp`

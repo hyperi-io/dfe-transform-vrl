@@ -56,7 +56,6 @@ impl Fast for ParseCsv {
         // A lenient read has no CsvError, so the stdlib never runs from here.
         self.csv.first_record(bytes, &mut fields).ok()?;
         let record: Vec<Value> = fields
-            .as_slice()
             .iter()
             .map(|(_, field)| Value::Bytes(bytes::Bytes::copy_from_slice(&field.bytes)))
             .collect();

@@ -39,11 +39,11 @@ tokio = { version = ">=1.54.1, <2", features = ["full"] }
 tokio-util = ">=0.7.20, <0.8"
 
 # Zero-copy payload bytes, the WorkBatch/Record currency.
-bytes = ">=1.12.1, <2"
+bytes = ">=1.12.2, <2"
 
 # Enable only the scalo features src/ and tests/ use. The floor moves with
 # `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.73, <3", features = [
+scalo = { version = ">=2.14.74, <3", features = [
     "cli-service",
     "config",
     "config-reload",
@@ -54,8 +54,8 @@ scalo = { version = ">=2.14.73, <3", features = [
     "governor",
     # src/engine/grippo: replace and parse_timestamp on grippo's matcher and
     # strptime, parse_key_value and parse_csv on its kv and CSV readers.
-    "grippo-parse-csv",
-    "grippo-parse-kv",
+    "grippo-format-csv",
+    "grippo-format-kv",
     "grippo-time",
     "strmatch",
     # The transports register their health here, and /readyz reads it.
@@ -81,7 +81,7 @@ schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std
 
 # No env or network functions (docs/internals.md, Interfaces). `enable_system_functions`
 # stays for `parse_etld`, and the compiler refuses the rest of what it brings.
-vrl = { version = ">=0.38.0, <0.39", default-features = false, features = [
+vrl = { version = ">=0.40.0, <0.41", default-features = false, features = [
     "compiler",
     "stdlib-base",
     "enable_crypto_functions",
@@ -95,7 +95,7 @@ chrono-tz = ">=0.10.4, <0.11"
 chrono = ">=0.4.45, <0.5"
 
 # CLI. No `env` feature: scalo's cascade binds env vars.
-clap = { version = ">=4.6.7, <5", features = ["derive"] }
+clap = { version = ">=4.6.10, <5", features = ["derive"] }
 
 figment = { version = ">=0.10.19, <0.11", features = ["env"] }
 
@@ -104,14 +104,14 @@ metrics = ">=0.24.6, <0.25"
 
 serde = { version = ">=1.0.229, <2", features = ["derive"] }
 serde_json = ">=1.0.157, <2"
-sonic-rs = ">=0.5.11, <0.6"
+sonic-rs = ">=0.5.12, <0.6"
 
 thiserror = ">=2.0.21, <3"
-anyhow = ">=1.0.104, <2"
+anyhow = ">=1.0.105, <2"
 
 tracing = ">=0.1.44, <0.2"
 
-rustc-hash = ">=2.1.3, <3"
+rustc-hash = ">=2.1.4, <3"
 arc-swap = ">=1.9.5, <2"
 csv = ">=1.4.0, <2"
 
@@ -119,7 +119,7 @@ maxminddb = { version = ">=0.33.0, <0.34", optional = true }
 rusqlite = { version = ">=0.43.0, <0.44", features = ["bundled"], optional = true }
 
 # Optional allocator. hyperi-ci builds every release with `--features jemalloc`.
-tikv-jemallocator = { version = ">=0.7.0, <0.8", optional = true }
+tikv-jemallocator = { version = ">=0.8.0, <0.9", optional = true }
 
 # Direct rdkafka for the pgo-driver bin only. The wrapper uses scalo's Kafka transport.
 rdkafka = { version = ">=0.40.0, <0.41", features = ["tokio", "cmake-build"], optional = true }
@@ -135,7 +135,7 @@ enrichment-sqlite = ["dep:rusqlite"]
 tempfile = ">=3.27.0, <4"
 # A dev-dependency, not a crate feature, so CI's `features: default` still builds
 # the broker-free pipeline tests.
-scalo = { version = ">=2.14.73, <3", features = [
+scalo = { version = ">=2.14.74, <3", features = [
     "transport-memory",
     "transport-kafka-test-support",
 ] }
