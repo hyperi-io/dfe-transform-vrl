@@ -14,7 +14,8 @@
 //! Compare by instructions, not time, each bench alone:
 //!
 //! ```text
-//! perf stat -e instructions:u target/release/deps/vrl_functions-* --bench 'kv/grippo' --measurement-time 2
+//! cargo bench --bench vrl_functions --no-run   # prints the executable's path
+//! perf stat -e instructions:u <that path> --bench 'kv/grippo' --measurement-time 2
 //! ```
 
 use std::hint::black_box;
