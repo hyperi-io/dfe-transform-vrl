@@ -6,9 +6,9 @@
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! `parse_timestamp` read by grippo's strptime, which is jiff's, for the
-//! formats and zone where it gives chrono's instant. A text it can't read,
-//! and any other format or zone, goes to vrl's own conversion, so a failure
+//! `parse_timestamp` read by grippo's chrono-dialect strptime in the UTC zone.
+//! A text it can't read, a format it can't build, any other zone and an offset
+//! vrl's zone split reads another way go to vrl's own conversion, so a failure
 //! carries chrono's error text.
 
 use std::sync::OnceLock;
@@ -32,7 +32,7 @@ pub struct ParseTimestamp {
     value: Box<dyn Expression>,
     format: Box<dyn Expression>,
     timezone: Option<Box<dyn Expression>>,
-    /// The first format this call read, translated. A call's format is
+    /// The first format this call read, as grippo builds it. A call's format is
     /// nearly always one text, even where the program builds it.
     read: OnceLock<Option<(String, TimeFormat)>>,
 }
@@ -96,38 +96,29 @@ impl ParseTimestamp {
         }
         let (_, read) = self
             .read
-            .get_or_init(|| translate(format).map(|f| (format.to_owned(), f)))
+            .get_or_init(|| {
+                TimeFormat::strptime(StrptimeDialect::Chrono, format)
+                    .ok()
+                    .map(|f| (format.to_owned(), f))
+            })
             .as_ref()
             .filter(|(first, _)| first == format)?;
-        // chrono refuses a sign with no digit after it, where jiff reads
-        // `+ 2026` as a year, and chrono's `%s` refuses a sign at all.
-        let signed = |at: usize| matches!(text.get(at), Some(b'+' | b'-'));
-        if (signed(0) && format.contains("%s"))
-            || (0..text.len())
-                .any(|at| signed(at) && !text.get(at + 1).is_some_and(u8::is_ascii_digit))
-        {
+        let stamp = parse(read, text, &TimeDefaults::default()).ok()?;
+        // vrl reads a zone format at the text's offset and any other in the zone.
+        if stamp.offset.is_some() != format_has_zone(format) {
             return None;
         }
-        let instant = parse(read, text, &TimeDefaults::default()).ok()?.timestamp;
-        let nanos = instant.as_nanosecond();
+        let nanos = stamp.timestamp.as_nanosecond();
         let seconds = i64::try_from(nanos.div_euclid(1_000_000_000)).ok()?;
         let subsec = u32::try_from(nanos.rem_euclid(1_000_000_000)).ok()?;
         DateTime::from_timestamp(seconds, subsec)
     }
 }
 
-/// `format` as grippo reads it, where its directives read as chrono's.
-fn translate(format: &str) -> Option<TimeFormat> {
-    let mut rest = format;
-    while let Some(at) = rest.find('%') {
-        let tail = &rest[at + 1..];
-        let len = READS_ALIKE.iter().find(|d| tail.starts_with(**d))?.len();
-        rest = &tail[len..];
-    }
-    TimeFormat::strptime(StrptimeDialect::Jiff, format).ok()
+/// vrl's own test for a zone format: `%Z` counts though it sets no offset,
+/// and `%::z` and `%:::z` don't though they do.
+fn format_has_zone(format: &str) -> bool {
+    ["%Z", "%z", "%:z", "%#z", "%+"]
+        .iter()
+        .any(|zone| format.contains(zone))
 }
-
-/// Directives grippo reads as chrono does. Not `%3f`, where chrono takes
-/// exactly three digits and jiff up to nine, and not `%z` or `%:z`, where jiff
-/// also takes seconds, as in `-03:15:20`.
-const READS_ALIKE: &[&str] = &[".f", "Y", "m", "d", "H", "M", "S", "b", "s", "%"];
