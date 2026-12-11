@@ -417,7 +417,10 @@ fn timestamp_text(rng: &mut Rng, format: &str) -> String {
     let instant = chrono::DateTime::from_timestamp(seconds, nanos)
         .unwrap()
         .with_timezone(&offset);
-    let mut text = instant.format(format).to_string();
+    // chrono can't write a specifier it has no item for, such as `%Q`, and
+    // the record is then what it wrote up to it.
+    let mut text = String::new();
+    let _ = write!(text, "{}", instant.format(format));
     match rng.below(8) {
         0..=2 => {}
         3 if !text.is_empty() => {
@@ -469,6 +472,99 @@ fn parse_timestamp_of_joined_parts_agrees_with_the_stdlib() {
             .map(|_| Value::from(timestamp_text(&mut rng, "%b %d %Y %H:%M:%S.%3f")))
             .collect();
         results.push((call.to_owned(), compare(&source, records)));
+    }
+    assert_all_agree(&results);
+}
+
+/// Formats past the filebeat set: each specifier family chrono reads, the
+/// zone forms vrl splits on, and specifiers chrono has no item for.
+const TIME_EDGE_FORMATS: &[&str] = &[
+    "%Y-%m-%d %H:%M:%S %Z",
+    "%s %Z",
+    "%s %z",
+    "%s %:z",
+    "%Y-%m-%d %H:%M:%S %::z",
+    "%Y-%m-%d %H:%M:%S %:::z",
+    "%Y-%m-%d %H:%M:%S %#z",
+    "%Y-%m-%d %H:%M:%S %z",
+    "%Y-%m-%dT%H:%M:%S%.3f%:z",
+    "%Y-%m-%dT%H:%M:%S%z",
+    "%a, %d %b %Y %H:%M:%S %z",
+    "%s",
+    "%s.%3f",
+    "%s%.6f",
+    "%Y-%m-%d %H:%M:%S.%f",
+    "%Y-%m-%d %H:%M:%S.%3f",
+    "%Y-%m-%d %H:%M:%S.%6f",
+    "%Y-%m-%d %H:%M:%S.%9f",
+    "%Y-%m-%d %H:%M:%S%.9f",
+    "%F %T",
+    "%v %T",
+    "%D %r",
+    "%x %X",
+    "%c",
+    "%A %B %e %Y %I:%M:%S %p",
+    "%Y-%m-%d %l:%M:%S %P",
+    "%Y-%m-%d %k:%M:%S",
+    "%y%m%d%H%M%S",
+    "%C%y-%m-%d %R",
+    "%Y%j %H%M",
+    "%G-W%V-%u %T",
+    "%Y %U %w %T",
+    "%Y %W %a %T",
+    "%Y-%m-%d%n%H:%M:%S%t",
+    "%Y-%m-%d %H:%M:%S%%",
+    "%b %d %H:%M:%S",
+    "%H:%M:%S",
+    "%Y-%m-%d %H:%M:%S %Q",
+    "%Y-%m-%d %H:%M:%S %Ez",
+];
+
+/// Records for the edge formats a random instant rarely writes: zone names,
+/// offsets with seconds, signs and fractions chrono reads its own way.
+const TIME_EDGE_TEXTS: &[&str] = &[
+    "2026-12-11 10:00:00 UTC",
+    "2026-12-11 10:00:00 AEST",
+    "2026-12-11 10:00:00 +10:00",
+    "2026-12-11 10:00:00 +00:00",
+    "2026-12-11 10:00:00 +10:00:00",
+    "2026-12-11 10:00:00 +00:00:00",
+    "2026-12-11 10:00:00 -03:15:20",
+    "2026-12-11 10:00:00 +0930",
+    "2026-12-11 10:00:00 +09 30",
+    "2026-12-11 10:00:00 +09::30",
+    "2026-12-11 10:00:00 Z",
+    "2026-12-11 10:00:00 z",
+    "2026-12-11 10:00:00",
+    "2026-12-11 10:00:00.5",
+    "2026-12-11 10:00:00.123456789",
+    "2026-12-11T10:00:00.123+10:00",
+    "+2026-12-11 10:00:00",
+    "+ 2026-12-11 10:00:00",
+    "-0001-12-11 10:00:00",
+    "1765447200",
+    "1765447200 UTC",
+    "1765447200 +10:00",
+    "-1765447200",
+    "+1765447200",
+    "1765447200.123",
+    "1765447200.5",
+    "Dec 11 10:00:00",
+    "10:00:00",
+    "",
+];
+
+#[test]
+fn parse_timestamp_of_edge_formats_agrees_with_the_stdlib() {
+    let mut rng = Rng(0x1f83_d9ab_fb41_bd6b);
+    let mut results = Vec::new();
+    for format in TIME_EDGE_FORMATS {
+        let source = format!("out, err = parse_timestamp(.v, format: {format:?})\n[out, err]");
+        let fixed = TIME_EDGE_TEXTS.iter().map(|text| Value::from(*text));
+        let records: Vec<Value> = (0..2_000)
+            .map(|_| Value::from(timestamp_text(&mut rng, format)))
+            .collect();
+        results.push(((*format).to_owned(), compare(&source, fixed.chain(records))));
     }
     assert_all_agree(&results);
 }
