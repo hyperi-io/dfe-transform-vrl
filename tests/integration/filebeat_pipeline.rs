@@ -141,36 +141,51 @@ fn detects_and_parses_cisco_ios_line() {
 #[test]
 fn detects_and_parses_umbrella_dns_line() {
     let program = compile_filebeat();
-    let mut value = event(umbrella_line(), None);
-    run_vrl(program, &mut value).expect("umbrella dns line must transform");
-    assert_eq!(
-        str_field(&value, "observer.product").as_deref(),
-        Some("Umbrella"),
-        "umbrella branch must run: {value:?}"
+    // Commas inside a quoted field are not columns.
+    let quoted_commas = umbrella_line().replace(
+        "\"Business Services,Search Engines\"",
+        &format!("\"{}\"", ",".repeat(300)),
     );
-    assert_eq!(
-        str_field(&value, "observer.type").as_deref(),
-        Some("dns"),
-        "dns log type must be detected: {value:?}"
+    assert_ne!(
+        quoted_commas,
+        umbrella_line(),
+        "fixture field must be replaced"
     );
+    for line in [umbrella_line(), quoted_commas.as_str()] {
+        let mut value = event(line, None);
+        run_vrl(program, &mut value).expect("umbrella dns line must transform");
+        assert_eq!(
+            str_field(&value, "observer.product").as_deref(),
+            Some("Umbrella"),
+            "umbrella branch must run: {value:?}"
+        );
+        assert_eq!(
+            str_field(&value, "observer.type").as_deref(),
+            Some("dns"),
+            "dns log type must be detected: {value:?}"
+        );
+    }
 }
 
 #[test]
 fn unmatched_event_is_tagged_and_passed_through() {
     let program = compile_filebeat();
-    let mut value = event(UNMATCHED_LINE, None);
-    run_vrl(program, &mut value).expect("unmatched event must pass through");
-    let tags = field(&value, "tags").expect("tags must exist");
-    let tags = tags.as_array().expect("tags must be an array");
-    assert!(
-        tags.contains(&Value::from("filebeat_unmatched")),
-        "unmatched events must be tagged: {tags:?}"
-    );
-    assert_eq!(
-        str_field(&value, "message").as_deref(),
-        Some(UNMATCHED_LINE),
-        "unmatched events must keep their payload: {value:?}"
-    );
+    let wide = format!("x{}", ",x".repeat(300));
+    for line in [UNMATCHED_LINE, wide.as_str()] {
+        let mut value = event(line, None);
+        run_vrl(program, &mut value).expect("unmatched event must pass through");
+        let tags = field(&value, "tags").expect("tags must exist");
+        let tags = tags.as_array().expect("tags must be an array");
+        assert!(
+            tags.contains(&Value::from("filebeat_unmatched")),
+            "unmatched events must be tagged: {tags:?}"
+        );
+        assert_eq!(
+            str_field(&value, "message").as_deref(),
+            Some(line),
+            "unmatched events must keep their payload: {value:?}"
+        );
+    }
 }
 
 // =========================================================================

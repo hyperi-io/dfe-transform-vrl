@@ -81,7 +81,9 @@ if match(_msg, r'^<134>1 \d{9,10}\.\d+ ') {
         _umbrella_type = "proxylogs"
     }
 
-    if _umbrella_type == "" && _msg != "" {
+    # Every branch below needs a timestamp opening the first or second column,
+    # so any other line skips parse_csv and its value per column.
+    if _umbrella_type == "" && _msg != "" && match(_msg, r'^(("([^"]|"")*"|[^",]*), ?)?"?\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}') {
         # Same `", "` normalisation the umbrella body applies before
         # parse_csv (the export quotes fields inconsistently).
         _csv, _csv_err = parse_csv(replace(_msg, r'", "', s'","'))
