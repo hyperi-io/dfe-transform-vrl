@@ -58,6 +58,11 @@ mod mmdb_fixture;
 #[path = "integration/filebeat_pipeline.rs"]
 mod filebeat_pipeline;
 
+// Also brings in tests/common/grippo_compare.rs, so neither is loaded twice.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "../fuzz/fuzz_targets/bodies.rs"]
+mod fuzz_bodies;
+
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/grippo_equivalence.rs"]
 mod grippo_equivalence;
@@ -81,6 +86,10 @@ mod vrl_transforms;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/pipeline_memory.rs"]
 mod pipeline_memory;
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "integration/fuzz_seeds.rs"]
+mod fuzz_seeds;
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/vrl_deep.rs"]

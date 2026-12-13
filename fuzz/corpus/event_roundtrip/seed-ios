@@ -1,0 +1,1 @@
+{"message": "Mar  5 02:11:08 192.0.2.1 12345: Mar  5 02:11:07.512: %SEC-6-IPACCESSLOGP: list 120 denied tcp 198.51.100.20(40012) -> 203.0.113.9(443), 3 packets", "host": {"name": "edge-1"}}

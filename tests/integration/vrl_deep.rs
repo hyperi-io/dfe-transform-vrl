@@ -18,6 +18,7 @@
 
 use dfe_transform_vrl::engine::compiler::compile_vrl;
 use dfe_transform_vrl::engine::runner::{run_vrl, run_vrl_batch};
+use dfe_transform_vrl::pipeline::{deserialize_event, serialize_event};
 use vrl::compiler::Program;
 use vrl::value::Value;
 
@@ -1003,4 +1004,46 @@ fn vrl_batch_5000_events_performance() {
         elapsed < std::time::Duration::from_secs(10),
         "5000 events took too long: {elapsed:?}"
     );
+}
+
+// ==========================================================================
+// Stack -- a 254-level record on the 2 MiB worker stack
+// ==========================================================================
+
+/// `message` holds `line` and `deep` nests `depth` objects in total, the top-level object included.
+fn nested_record(line: &str, depth: usize) -> String {
+    let mut deep = String::from("1");
+    for _ in 1..depth {
+        deep = format!("{{\"n\":{deep}}}");
+    }
+    format!(
+        "{{\"message\":{},\"deep\":{deep}}}",
+        serde_json::to_string(line).expect("a string serialises")
+    )
+}
+
+#[test]
+fn deep_meraki_record_survives_a_two_mib_worker_stack() {
+    let program = crate::filebeat_pipeline::compile_filebeat();
+    let line = crate::filebeat_cases::case("meraki-flows-allow")
+        .line
+        .clone();
+    let payload = nested_record(&line, 254);
+    // The rayon worker default the app runs on.
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let mut value =
+                deserialize_event(payload.as_bytes()).expect("a 254-deep record parses");
+            let out = run_vrl(program, &mut value).expect("the Meraki record transforms");
+            let bytes = serialize_event(&out).expect("the transformed record serialises");
+            drop(value);
+            drop(out);
+            bytes.len()
+        })
+        .expect("spawn the 2 MiB worker");
+    let len = handle
+        .join()
+        .expect("the worker completes without overflowing its stack");
+    assert!(len > 0);
 }

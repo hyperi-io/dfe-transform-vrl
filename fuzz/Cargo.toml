@@ -1,0 +1,62 @@
+# Project:   dfe-transform-vrl
+# File:      fuzz/Cargo.toml
+# Purpose:   cargo-fuzz targets for the hostile-input paths, built with a nightly toolchain
+# Language:  TOML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+[package]
+name = "dfe-transform-vrl-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+dfe-transform-vrl = { path = ".." }
+libfuzzer-sys = ">=0.4.13, <0.5"
+# The bodies call these through the crate's own signatures, same ranges as the crate.
+bytes = ">=1.12.2, <2"
+tempfile = ">=3.27.0, <4"
+# The stdlib functions the grippo bodies compare against, with the crate's own feature set.
+vrl = { version = ">=0.40.0, <0.41", default-features = false, features = [
+    "compiler",
+    "stdlib-base",
+    "enable_crypto_functions",
+    "enable_system_functions",
+] }
+
+# Run with `--sanitizer none`: under ASan, compiling filebeat.vrl grows past 11 GB and runs over 20 minutes.
+[[bin]]
+name = "event_roundtrip"
+path = "fuzz_targets/event_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grippo_csv"
+path = "fuzz_targets/grippo_csv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grippo_kv"
+path = "fuzz_targets/grippo_kv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "enrichment_load"
+path = "fuzz_targets/enrichment_load.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace, so a build of the crate never pulls the fuzzer in.
+[workspace]
