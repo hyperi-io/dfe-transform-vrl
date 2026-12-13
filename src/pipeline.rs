@@ -867,7 +867,8 @@ fn transform_records(
 /// Uses `sonic_rs` (SIMD-accelerated, 2-4x faster than `serde_json`). Its serde
 /// path refuses nesting past 254 levels, which a 2 MiB release worker stack
 /// holds, so this needs no depth pre-check.
-fn deserialize_event(payload: &[u8]) -> crate::Result<Value> {
+#[doc(hidden)]
+pub fn deserialize_event(payload: &[u8]) -> crate::Result<Value> {
     sonic_rs::from_slice(payload)
         .map_err(|e| crate::Error::Serialisation(format!("payload is not JSON: {e}")))
 }
@@ -875,7 +876,8 @@ fn deserialize_event(payload: &[u8]) -> crate::Result<Value> {
 /// Serialise a VRL Value to JSON.
 ///
 /// Uses `sonic_rs` (SIMD-accelerated, matching the parse path).
-fn serialize_event(value: &Value) -> crate::Result<Vec<u8>> {
+#[doc(hidden)]
+pub fn serialize_event(value: &Value) -> crate::Result<Vec<u8>> {
     sonic_rs::to_vec(value).map_err(|e| crate::Error::Serialisation(format!("JSON serialise: {e}")))
 }
 

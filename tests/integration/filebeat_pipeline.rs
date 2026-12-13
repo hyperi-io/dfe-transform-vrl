@@ -33,7 +33,7 @@ use crate::filebeat_cases as fb;
 ///
 /// Compiled once per process, because a debug build compiles it slowly,
 /// and shared by every test in this module.
-fn compile_filebeat() -> &'static Program {
+pub fn compile_filebeat() -> &'static Program {
     static PROGRAM: OnceLock<Program> = OnceLock::new();
     PROGRAM.get_or_init(|| {
         let source = std::fs::read_to_string(fb::repo_path("pipelines/filebeat/filebeat.vrl"))
