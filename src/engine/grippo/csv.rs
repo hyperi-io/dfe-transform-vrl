@@ -42,7 +42,7 @@ impl Fast for ParseCsv {
         let mut config = CsvConfig::default();
         config.delimiter = delimiter;
         config.quoting = Quoting::Lenient;
-        let csv = Csv::new(config).ok()?;
+        let csv = Csv::from_config(&config).ok()?;
         Some(Self {
             value: arguments.required("value"),
             csv,

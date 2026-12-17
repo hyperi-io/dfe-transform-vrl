@@ -543,3 +543,267 @@ fn parse_key_value_agrees_with_the_stdlib() {
     }
     assert_all_agree(&results);
 }
+
+// ---------------------------------------------------------------------------
+// parse_groks
+// ---------------------------------------------------------------------------
+
+/// Calls in the bundled filebeat program.
+const FILEBEAT_GROK_CALLS: usize = 51;
+
+/// The filebeat calls that stay on the stdlib, by place in the program. Each
+/// holds a `NUMBER` grippo can't show gives no digit back to what follows,
+/// so its atomic build fails (`GrokBuildError::Atomic`).
+const STDLIB_GROK_CALLS: &[usize] = &[19, 20, 21, 22, 23, 38];
+
+/// Each `parse_groks` call in the bundled filebeat program, as a program over
+/// `.v` with the call's own patterns and aliases.
+fn filebeat_grok_calls() -> Vec<String> {
+    let path = crate::filebeat_cases::repo_path("pipelines/filebeat/filebeat.vrl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let calls: Vec<String> = text
+        .lines()
+        .filter(|line| line.contains("parse_groks("))
+        .map(|line| {
+            let start = line.find("patterns: ").unwrap();
+            let end = line.rfind(')').unwrap();
+            format!(
+                "out, err = parse_groks(.v, {})\n[out, err]",
+                &line[start..end]
+            )
+        })
+        .collect();
+    assert_eq!(
+        calls.len(),
+        FILEBEAT_GROK_CALLS,
+        "parse_groks calls in filebeat.vrl"
+    );
+    calls
+}
+
+/// Each filebeat case line, then what follows each space in it, which is
+/// what the calls on `.message`, `.src` and the other cut fields read.
+fn filebeat_grok_lines() -> Vec<Value> {
+    let mut lines = Vec::new();
+    for case in crate::filebeat_cases::cases() {
+        let line = case.line.as_str();
+        lines.push(Value::from(line));
+        for (at, _) in line.match_indices(' ') {
+            lines.push(Value::from(&line[at + 1..]));
+        }
+    }
+    lines
+}
+
+/// Record parts for the grok probes: the literals the filebeat patterns
+/// hold, addresses, numbers and the bytes grok classes split on.
+const GROK_PARTS: &[&[u8]] = &[
+    b"a",
+    b"Ab1",
+    b"1",
+    b"42",
+    b"255",
+    b"999",
+    b"-",
+    b"+",
+    b".",
+    b":",
+    b": ",
+    b" ",
+    b" ",
+    b"  ",
+    b"\t",
+    b"\n",
+    b"\r\n",
+    b"_",
+    b"/",
+    b"(",
+    b")",
+    b"[",
+    b"]",
+    b"<",
+    b">",
+    b"<134>1 ",
+    b"%",
+    b"%SEC-6-IPACCESSLOGP: ",
+    b"=",
+    b"'",
+    b"\"",
+    b",",
+    b"10.0.0.1",
+    b"10.0.0.1:443",
+    b"fe80::1",
+    b"fe80::1%eth0",
+    b"[2001:db8::7]:80",
+    b"00:11:22:33:44:55",
+    b"0011.2233.4455",
+    b"host-01.example.com",
+    b"Feb  8 04:00:47",
+    b"*Feb  8 04:00:47.272 UTC",
+    b"events ",
+    b"list 177 ",
+    b"denied ",
+    b"tcp ",
+    b"packet",
+    b"src=",
+    b"dst=",
+    b"ssid=",
+    b"type=",
+    b"security_event ",
+    b"ids-alerts ",
+    b"message: ",
+    b"flows ",
+    b"[user: ",
+    b"] ",
+    b"user id ",
+    b"Site-to-Site VPN:",
+    b"\xc3\xa9",
+    b"\xff",
+];
+
+/// Generated records per call.
+const GROK_RECORDS: usize = 2_000;
+
+/// Every filebeat call gives the stdlib's object or error on the case lines
+/// and on generated ones.
+#[test]
+fn parse_groks_agrees_with_the_stdlib_on_every_filebeat_call() {
+    let mut rng = Rng(0x6a09_e667_f3bc_c908);
+    let lines = filebeat_grok_lines();
+    let mut results = Vec::new();
+    let mut unsettled = Vec::new();
+    for (i, source) in filebeat_grok_calls().iter().enumerate() {
+        let generated = byte_records_n(&mut rng, GROK_PARTS, 24, GROK_RECORDS);
+        let tally = compare(source, lines.iter().cloned().chain(generated));
+        if tally.settled == 0 {
+            unsettled.push(i);
+        }
+        results.push((format!("call {i}: {source}"), tally));
+    }
+    assert_all_agree(&results);
+    assert_eq!(unsettled, STDLIB_GROK_CALLS, "calls grippo settled none of");
+}
+
+/// Calls outside the filebeat program: nesting, repeats, the fields the
+/// stdlib keeps or drops, and the calls the grippo path leaves alone.
+#[test]
+#[expect(
+    clippy::literal_string_with_formatting_args,
+    reason = "grok's %{NAME:field} is not a Rust format argument"
+)]
+fn parse_groks_agrees_with_the_stdlib_on_edge_calls() {
+    const LINES: &[&str] = &[
+        "",
+        "a",
+        "GET 200",
+        "GET  200",
+        "a b c",
+        "a\nb",
+        "10.0.0.1 a",
+        "x 10.0.0.1",
+        "1.2.3.4567",
+        "fe80::1%eth0 up",
+        "12345",
+        "-12.5e3 x",
+        "é 1",
+    ];
+    let mut rng = Rng(0xbb67_ae85_84ca_a73b);
+    let mut results = Vec::new();
+    for call in [
+        r#"parse_groks(.v, patterns: ["%{WORD:verb} %{INT:code}"])"#,
+        r#"parse_groks(.v, patterns: ["%{WORD:a.b} %{GREEDYDATA:a.c}"])"#,
+        r#"parse_groks(.v, patterns: ["%{WORD:a} %{WORD:a}"])"#,
+        r#"parse_groks(.v, patterns: ["%{WORD:a} %{GREEDYDATA:a.b}"])"#,
+        r#"parse_groks(.v, patterns: ["%{DATA:x}", "%{GREEDYDATA:y}"])"#,
+        r#"parse_groks(.v, patterns: ["(?<w>\\w+)?%{GREEDYDATA:rest}"])"#,
+        r#"parse_groks(.v, patterns: ["%{IP:ip} %{WORD:w}", "%{WORD:w} %{IP:ip}"])"#,
+        r#"parse_groks(.v, patterns: ["%{NUMBER:n} %{WORD:w}"])"#,
+        r#"parse_groks(.v, patterns: ["%{IPV6:ip} %{WORD:w}"])"#,
+        r#"parse_groks(.v, patterns: ["%{A:x}"], aliases: {"A": "%{B:y}-", "B": "\\d+"})"#,
+        r#"parse_groks(.v, patterns: ["%{notSpace:x}"])"#,
+        r#"parse_groks(.v, patterns: ["%{USERNAME:u} %{GREEDYDATA:rest}"])"#,
+        r#"parse_groks(.v, patterns: ["%{integer:x}"])"#,
+        r#"parse_groks(.v, patterns: ["%{WORD:x:lowercase}"])"#,
+        r#"parse_groks(.v, patterns: ["(?s)%{GREEDYDATA:x}"])"#,
+    ] {
+        let source = format!("out, err = {call}\n[out, err]");
+        let fixed = LINES.iter().map(|line| Value::from(*line));
+        let generated = byte_records_n(&mut rng, GROK_PARTS, 12, GROK_RECORDS);
+        results.push((call.to_owned(), compare(&source, fixed.chain(generated))));
+    }
+    assert_all_agree(&results);
+}
+
+/// Line shapes that make a backtracking grok quadratic: long runs of the
+/// separators the patterns' lazy fields stop at.
+fn crafted_grok_line(shape: usize, len: usize) -> Value {
+    const SHAPES: &[&str] = &[
+        " ",
+        "a ",
+        "a-1-a ",
+        "%a-1-a: ",
+        "list 1 ",
+        "[user: a] ",
+        "a: ",
+    ];
+    let unit = SHAPES[shape % SHAPES.len()];
+    Value::from(unit.repeat(len / unit.len() + 1)[..len].to_owned())
+}
+
+/// Every filebeat call grippo takes stays under 10 ms on crafted lines up to
+/// 64 KiB. Release builds only, as the timings are.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "times a release build")]
+fn parse_groks_stays_linear_on_crafted_lines() {
+    use crate::fuzz_bodies::grippo_compare::{outcome, stdlib, swapped};
+    use dfe_transform_vrl::engine::grippo;
+    use std::time::{Duration, Instant};
+
+    let mut table = Vec::new();
+    let mut over = Vec::new();
+    for (i, source) in filebeat_grok_calls().iter().enumerate() {
+        let program = swapped(source);
+        let reference = stdlib(source);
+        let stdlib_worst = (0..7)
+            .map(|shape| {
+                let line = crafted_grok_line(shape, 4 * 1024);
+                let start = Instant::now();
+                let _ = outcome(&reference, &line);
+                start.elapsed()
+            })
+            .max()
+            .unwrap_or_default();
+        let mut row = format!(
+            "call {i:2}: stdlib 4 KiB {:7.2} ms",
+            stdlib_worst.as_secs_f64() * 1e3
+        );
+        if STDLIB_GROK_CALLS.contains(&i) {
+            table.push(row);
+            continue;
+        }
+        row.push_str(", grippo");
+        for kib in [1, 4, 16, 64] {
+            let mut worst = Duration::ZERO;
+            for shape in 0..7 {
+                let line = crafted_grok_line(shape, kib * 1024);
+                let before = grippo::settled();
+                let start = Instant::now();
+                let _ = outcome(&program, &line);
+                let took = start.elapsed();
+                assert_eq!(
+                    grippo::settled(),
+                    before + 1,
+                    "call {i} left a crafted line to the stdlib"
+                );
+                worst = worst.max(took);
+            }
+            let _ = write!(row, " {kib:2} KiB {:6.2} ms", worst.as_secs_f64() * 1e3);
+            if worst > Duration::from_millis(10) {
+                over.push(format!("call {i} at {kib} KiB: {worst:?}"));
+            }
+        }
+        table.push(row);
+    }
+    println!("{}", table.join("\n"));
+    assert!(over.is_empty(), "{}", over.join("\n"));
+}

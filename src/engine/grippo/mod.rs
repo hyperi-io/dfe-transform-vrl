@@ -24,9 +24,14 @@ use vrl::compiler::{Context, Expression, Function, Resolved, TypeDef};
 use vrl::value::Value;
 
 mod csv;
+mod grok;
 mod kv;
 mod regex;
 mod time;
+
+/// `parse_groks` on grippo's grok. The compiler wraps it to refuse
+/// `alias_sources`, so it isn't in [`functions`].
+pub(crate) static PARSE_GROKS: Swap<grok::ParseGroks> = Swap::new(&vrl::stdlib::ParseGroks);
 
 /// The swapped functions, each replacing the stdlib function of its name.
 #[must_use]
@@ -144,12 +149,20 @@ struct Swapped<F> {
 thread_local! {
     /// Calls a grippo path left to the stdlib on this thread.
     static FALLBACKS: Cell<u64> = const { Cell::new(0) };
+    /// Calls a grippo path settled on this thread.
+    static SETTLED: Cell<u64> = const { Cell::new(0) };
 }
 
 /// How many calls the grippo paths have left to the stdlib on this thread.
 #[must_use]
 pub fn fallbacks() -> u64 {
     FALLBACKS.get()
+}
+
+/// How many calls the grippo paths have settled on this thread.
+#[must_use]
+pub fn settled() -> u64 {
+    SETTLED.get()
 }
 
 /// Count one call a grippo path left to the stdlib's code.
@@ -160,6 +173,7 @@ pub(crate) fn fell_back() {
 impl<F: Fast> FunctionExpression for Swapped<F> {
     fn resolve(&self, ctx: &mut Context) -> Resolved {
         if let Some(resolved) = self.fast.run(ctx) {
+            SETTLED.set(SETTLED.get() + 1);
             return resolved;
         }
         fell_back();

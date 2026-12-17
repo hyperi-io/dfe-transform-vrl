@@ -53,6 +53,8 @@ pub struct Tally {
     pub differ_on_error: usize,
     /// Calls the grippo path left to the stdlib.
     pub fallbacks: u64,
+    /// Calls the grippo path settled.
+    pub settled: u64,
     pub first: Vec<String>,
 }
 
@@ -73,6 +75,7 @@ pub fn compare(source: &str, inputs: impl IntoIterator<Item = Value>) -> Tally {
     let ours = swapped(source);
     let mut tally = Tally::default();
     let fallbacks = grippo::fallbacks();
+    let settled = grippo::settled();
     for v in inputs {
         let want = outcome(&reference, &v);
         let got = outcome(&ours, &v);
@@ -96,6 +99,7 @@ pub fn compare(source: &str, inputs: impl IntoIterator<Item = Value>) -> Tally {
         }
     }
     tally.fallbacks = grippo::fallbacks() - fallbacks;
+    tally.settled = grippo::settled() - settled;
     tally
 }
 
