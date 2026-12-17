@@ -60,7 +60,7 @@ impl Fast for ParseKv {
         config.standalone = standalone;
         config.reading = KvReading::Line;
         config.whitespace = whitespace;
-        let kv = Kv::new(&config).ok()?;
+        let kv = Kv::from_config(&config).ok()?;
         Some(Self {
             value: arguments.required("value"),
             kv,

@@ -144,7 +144,7 @@ async fn the_kafka_clients_trust_the_ca_ssl_cert_file_names() {
                 ("SSL_CERT_DIR", None),
                 ("OPENSSL_CONF", Some(floor.as_str())),
             ],
-            round_trip(&broker, &topic),
+            Box::pin(round_trip(&broker, &topic)),
         )
         .await;
         match (trusted, outcome) {

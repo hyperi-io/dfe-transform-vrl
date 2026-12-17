@@ -441,7 +441,9 @@ where
         let transform_metrics = Arc::clone(transform_metrics);
         let worker_pool = worker_pool.clone();
         let sink_topic = Arc::<str>::from(sink_topic.as_str());
-        move |batch: WorkBatch<R::Token>| -> Result<WorkBatch<R::Token>, EngineError> {
+        move |batch: WorkBatch<R::Token>,
+              _scope: &scalo::worker::BatchScope<'_>|
+              -> Result<WorkBatch<R::Token>, EngineError> {
             Ok(batch.map_records(|records| {
                 transform_block(
                     records,
@@ -681,7 +683,7 @@ fn transform_block(
         out.push(Record {
             payload: Bytes::new(),
             key: None,
-            headers: vec![(DROPPED_HEADER.to_string(), dropped.to_string().into_bytes())],
+            headers: vec![(Arc::from(DROPPED_HEADER), Bytes::from(dropped.to_string()))],
             metadata: RecordMeta {
                 timestamp_ms: None,
                 format: PayloadFormat::Json,
@@ -697,7 +699,7 @@ fn split_dropped(records: &[Record]) -> (Vec<Record>, u64) {
     let send = records
         .iter()
         .filter(|record| {
-            let Some((_, count)) = record.headers.iter().find(|(k, _)| k == DROPPED_HEADER) else {
+            let Some(count) = record.header(DROPPED_HEADER) else {
                 return true;
             };
             dropped += std::str::from_utf8(count)

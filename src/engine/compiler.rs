@@ -18,7 +18,7 @@ use vrl::compiler::function::{
     self, ArgumentList, Compiled, Example, FunctionCompileContext, Parameter,
 };
 use vrl::compiler::{CompilationResult, CompileConfig, Function, compile_with_external, state};
-use vrl::stdlib::{ParseEtld, ParseGroks};
+use vrl::stdlib::ParseEtld;
 use vrl::value::Value;
 
 use crate::Result;
@@ -152,7 +152,7 @@ const WITHOUT_FILE_ARGUMENT: [WithoutFileArgument<&'static dyn Function>; 2] = [
         file_argument: "psl",
     },
     WithoutFileArgument {
-        inner: &ParseGroks,
+        inner: &super::grippo::PARSE_GROKS,
         file_argument: "alias_sources",
     },
 ];

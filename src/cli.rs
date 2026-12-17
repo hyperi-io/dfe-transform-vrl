@@ -123,9 +123,13 @@ impl ServiceApp for App {
         config: Config,
         runtime: scalo::cli::ServiceRuntime,
     ) -> Result<(), CliError> {
-        run_transform_service(config, self.common.config.clone(), runtime)
-            .await
-            .map_err(|e| CliError::Service(e.to_string()))
+        Box::pin(run_transform_service(
+            config,
+            self.common.config.clone(),
+            runtime,
+        ))
+        .await
+        .map_err(|e| CliError::Service(e.to_string()))
     }
 
     fn scaling_components(&self, _config: &Config) -> Vec<ScalingComponent> {
