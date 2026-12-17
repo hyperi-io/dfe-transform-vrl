@@ -11,11 +11,12 @@
 //!
 //! The stdlib wraps each pattern in `\A...\z`, reads it as Oniguruma does,
 //! tries the patterns in order and drops empty captures, which is grippo's
-//! `Span::Whole`, `Dialect::Oniguruma` and `drop_empty`. `NUMBER` is atomic
-//! and an `IPV6` zone runs to the end of the line, as the stdlib's library
-//! has them. A call this path can't read exactly runs the stdlib: a matcher
-//! or filter from Datadog's grammar, a line with a byte past ASCII, a
-//! capture two groups write, or a search past grippo's backtrack budget.
+//! `Span::Whole`, `Dialect::Oniguruma` and `drop_empty`. `NUMBER` is atomic,
+//! `\w`, `\d` and `\s` read Unicode, and an `IPV6` zone runs to the end of
+//! the line, as the stdlib's library has them. A call this path can't read
+//! exactly runs the stdlib: a matcher or filter from Datadog's grammar, a
+//! line that isn't UTF-8, a capture two groups write, or a search past
+//! grippo's backtrack budget.
 
 use std::sync::Arc;
 
@@ -100,6 +101,7 @@ impl Fast for ParseGroks {
             .span(Span::Whole)
             .drop_empty(true)
             .atomic_number(true)
+            .ascii_classes(false)
             .wide_ipv6_zone(true);
         for pattern in &patterns {
             if pattern.is_empty() || !readable(pattern, &alias_names) {
@@ -128,9 +130,9 @@ impl Fast for ParseGroks {
     fn run(&self, ctx: &mut Context) -> Option<Resolved> {
         let value = self.value.resolve(ctx).ok()?;
         let line = value.as_bytes()?;
-        // The stdlib's Oniguruma reads `\w`, `\d` and `\s` as Unicode, and
-        // grippo's Oniguruma dialect reads them as ASCII.
-        if !line.is_ascii() {
+        // The stdlib reads a line that isn't UTF-8 with each bad byte as
+        // U+FFFD, which grippo's classes and `.` don't match.
+        if std::str::from_utf8(line).is_err() {
             return None;
         }
         let mut fields = Fields::new();

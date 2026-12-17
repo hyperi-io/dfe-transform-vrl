@@ -551,10 +551,8 @@ fn parse_key_value_agrees_with_the_stdlib() {
 /// Calls in the bundled filebeat program.
 const FILEBEAT_GROK_CALLS: usize = 51;
 
-/// The filebeat calls that stay on the stdlib, by place in the program. Each
-/// holds a `NUMBER` grippo can't show gives no digit back to what follows,
-/// so its atomic build fails (`GrokBuildError::Atomic`).
-const STDLIB_GROK_CALLS: &[usize] = &[19, 20, 21, 22, 23, 38];
+/// The filebeat calls that stay on the stdlib, by place in the program.
+const STDLIB_GROK_CALLS: &[usize] = &[];
 
 /// Each `parse_groks` call in the bundled filebeat program, as a program over
 /// `.v` with the call's own patterns and aliases.
