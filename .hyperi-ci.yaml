@@ -16,7 +16,10 @@ quality:
       id: RUSTSEC-2024-0449
       reason: "unsafe-libyaml is unmaintained, with no known CVE (RUSTSEC-2023-0075 was fixed in 0.2.10). Only operator-written VRL reaches it on event data: the stdlib's parse_yaml hands libyaml what the event carries, and ingested data cannot add that call. Config YAML parses through scalo's serde-saphyr. Drop when the vrl crate moves off serde_yaml_ng."
   rust:
-    features: default
+    features:
+      - "default"
+      # The instr bench's required features, so clippy compiles it.
+      - "default,jemalloc"
 
 test:
   enabled: true
@@ -48,6 +51,19 @@ build:
     targets:
       - x86_64-unknown-linux-gnu
       - aarch64-unknown-linux-gnu
+
+# What `hyperi-ci bench table` builds and runs: the instr target's W workloads under
+# Gungraun. docs/performance.md has the run steps.
+bench:
+  version: 1
+  profile: bench
+  fixtures: benches/instr/fixtures
+  sources:
+    - kind: gungraun
+      package: dfe-transform-vrl
+      target: instr
+      # The instr target's required-features, as Cargo.toml declares them.
+      features: [jemalloc]
 
 # The thin chart: docs/internals.md, Helm chart.
 release:
