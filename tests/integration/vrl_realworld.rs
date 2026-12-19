@@ -8,8 +8,10 @@
 
 use dfe_transform_vrl::config::TransformConfig;
 use dfe_transform_vrl::engine::compiler::{compile_vrl, load_vrl_source};
-use dfe_transform_vrl::engine::runner::{run_vrl, run_vrl_batch};
+use dfe_transform_vrl::engine::runner::run_vrl;
 use vrl::value::Value;
+
+use crate::batch::run_vrl_batch;
 
 fn realworld_dir() -> String {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();

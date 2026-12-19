@@ -106,25 +106,6 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
         .unwrap_or("no message")
 }
 
-/// Transform a batch of events through a compiled VRL program.
-///
-/// Returns a vec of (index, result) pairs. Failed events are collected
-/// as errors rather than stopping the batch -- the caller decides whether
-/// to skip, DLQ, or abort.
-pub fn run_vrl_batch(
-    program: &Program,
-    events: &mut [Value],
-) -> Vec<(usize, std::result::Result<Value, crate::Error>)> {
-    let mut results = Vec::with_capacity(events.len());
-
-    for (idx, event) in events.iter_mut().enumerate() {
-        let result = run_vrl(program, event);
-        results.push((idx, result));
-    }
-
-    results
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::default_trait_access)]
 mod tests {
@@ -133,6 +114,14 @@ mod tests {
 
     fn compile_test_program(source: &str) -> Program {
         compile_vrl(source, None).unwrap().program
+    }
+
+    /// Each event through the program in turn: one failure leaves the rest running.
+    fn run_each(program: &Program, events: &mut [Value]) -> Vec<Result<Value>> {
+        events
+            .iter_mut()
+            .map(|event| run_vrl(program, event))
+            .collect()
     }
 
     #[test]
@@ -170,11 +159,9 @@ mod tests {
             .map(|i| Value::from(serde_json::json!({"count": i})))
             .collect();
 
-        let results = run_vrl_batch(&program, &mut events);
+        let results = run_each(&program, &mut events);
         assert_eq!(results.len(), 5);
-        for (_, result) in &results {
-            assert!(result.is_ok());
-        }
+        assert!(results.iter().all(Result::is_ok));
 
         for (i, event) in events.iter().enumerate() {
             let count = event
@@ -437,14 +424,14 @@ mod tests {
             Value::from(serde_json::json!({"raw": r#"{"ok": 1}"#})),
         ];
 
-        let results = run_vrl_batch(&program, &mut events);
+        let results = run_each(&program, &mut events);
         assert_eq!(results.len(), 5);
 
-        assert!(results[0].1.is_ok(), "valid JSON should pass");
-        assert!(results[1].1.is_err(), "invalid JSON should fail");
-        assert!(results[2].1.is_ok(), "valid JSON should pass");
-        assert!(results[3].1.is_err(), "broken JSON should fail");
-        assert!(results[4].1.is_ok(), "valid JSON should pass");
+        assert!(results[0].is_ok(), "valid JSON should pass");
+        assert!(results[1].is_err(), "invalid JSON should fail");
+        assert!(results[2].is_ok(), "valid JSON should pass");
+        assert!(results[3].is_err(), "broken JSON should fail");
+        assert!(results[4].is_ok(), "valid JSON should pass");
 
         // Verify successful events were mutated
         assert!(events[0].as_object().unwrap().get("parsed").is_some());
@@ -466,10 +453,10 @@ mod tests {
             Value::from(serde_json::json!({"drop": false, "id": 3})),
         ];
 
-        let results = run_vrl_batch(&program, &mut events);
-        assert!(results[0].1.is_ok());
-        assert!(results[1].1.is_err(), "abort event should error");
-        assert!(results[2].1.is_ok());
+        let results = run_each(&program, &mut events);
+        assert!(results[0].is_ok());
+        assert!(results[1].is_err(), "abort event should error");
+        assert!(results[2].is_ok());
 
         assert_eq!(
             events[0].as_object().unwrap().get("kept"),

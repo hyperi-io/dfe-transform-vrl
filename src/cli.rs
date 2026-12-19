@@ -307,18 +307,9 @@ async fn run_transform_service(
 
     // Shutdown coordination. The runtime installs the signal handler and
     // cancels `runtime.shutdown` on SIGTERM (K8s) / SIGINT (Ctrl+C). That token
-    // is the single source of truth: the engine driver stops on cancel, and we
-    // bridge it to a local `watch` channel for the enrichment refresh tasks,
-    // which still take a watch receiver -- no second signal handler.
+    // is the single source of truth: the engine driver and the enrichment
+    // refresh tasks stop on cancel, with no second signal handler.
     let shutdown_token = runtime.shutdown.clone();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    {
-        let bridge_token = shutdown_token.clone();
-        tokio::spawn(async move {
-            bridge_token.cancelled().await;
-            let _ = shutdown_tx.send(true);
-        });
-    }
 
     // Memory guard -- the runtime's shared, cgroup-aware guard. It is the SAME
     // guard that feeds the self-regulation governor (the inbound pause-partitions
@@ -410,25 +401,24 @@ async fn run_transform_service(
         reloader.start()
     };
 
-    // Enrichment refresh tasks (per-table background reload)
+    // Count the tables' lookups, and start the per-table background reload tasks.
     let transform_metrics = Arc::new(transform_metrics);
     if let Some(ref reg) = enrichment_registry {
-        crate::enrichment::refresh::start_refresh_tasks(reg, &transform_metrics, &shutdown_rx);
+        if let Some(ref enrichment) = transform_metrics.enrichment {
+            reg.attach_metrics(enrichment);
+        }
+        crate::enrichment::refresh::start_refresh_tasks(reg, &transform_metrics, &shutdown_token);
     }
 
     // Batch engine: the runtime built it (governed byte-budget lever already
     // wired when self-regulation is on). The mid-tier transform requires it,
-    // and takes it over to give it the DLQ, which `with_dlq` needs by value.
+    // and gives it the DLQ.
     let engine = runtime
         .batch_engine
         .take()
         .ok_or_else(|| anyhow::anyhow!("batch engine unavailable (worker pool not configured)"))?;
-    let engine = Arc::try_unwrap(engine).map_err(|_| {
-        anyhow::anyhow!("the runtime's batch engine is shared, so no DLQ can be wired")
-    })?;
-    let (engine, dlq) = pipeline::with_dead_letter_queue(engine, &config.dlq)
+    let dlq = pipeline::with_dead_letter_queue(&engine, &config.dlq)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let engine = Arc::new(engine);
 
     // Self-regulation governor (default-ON, opt-out). Cloned into the pipeline
     // so the Kafka pause-partitions inbound gate can be attached to the consumer.

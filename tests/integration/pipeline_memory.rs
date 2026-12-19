@@ -112,17 +112,15 @@ fn compile_program(source: &str) -> Arc<vrl::compiler::Program> {
 /// the bounds from `available_parallelism` and panics on a 1-core CI sandbox
 /// (`min_threads > max_threads`).
 fn engine() -> Arc<BatchEngine> {
-    Arc::new(bare_engine())
-}
-
-/// [`engine`], owned, for a test that gives it a DLQ.
-fn bare_engine() -> BatchEngine {
     let pool = Arc::new(AdaptiveWorkerPool::new(WorkerPoolConfig {
         min_threads: 1,
         max_threads: 1,
         ..Default::default()
     }));
-    BatchEngine::with_pool(pool, BatchProcessingConfig::default())
+    Arc::new(BatchEngine::with_pool(
+        pool,
+        BatchProcessingConfig::default(),
+    ))
 }
 
 #[tokio::test]
@@ -1017,8 +1015,8 @@ async fn a_record_the_sink_refuses_for_good_goes_to_the_dlq() {
     let dir = tempfile::tempdir().unwrap();
     let mut dlq_config = scalo::dlq::DlqConfig::default();
     dlq_config.file.path = dir.path().to_path_buf();
-    let (eng, dlq) =
-        dfe_transform_vrl::pipeline::with_dead_letter_queue(bare_engine(), &dlq_config).unwrap();
+    let eng = engine();
+    let dlq = dfe_transform_vrl::pipeline::with_dead_letter_queue(&eng, &dlq_config).unwrap();
 
     let mut grpc = scalo::transport::grpc::GrpcConfig::client("http://127.0.0.1:1");
     grpc.max_message_size = 256;

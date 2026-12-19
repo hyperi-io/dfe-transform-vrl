@@ -12,10 +12,12 @@
 //! Fail-safe: on reload failure, keeps existing data and logs the error. A
 //! reload over the table's `max_bytes` is a failure too, found once the new
 //! rows are built, so the old and new rows are both held until it is refused.
-//! Minimum interval enforced: 60 seconds (clamped at runtime).
+//! A refresh interval under 60 seconds, or a refresh on an MMDB table, is
+//! refused by `Config::validate`.
 
 use std::sync::Arc;
 
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
 use crate::config::EnrichmentSourceConfig;
@@ -27,12 +29,12 @@ use crate::metrics::TransformMetrics;
 /// Spawn background refresh tasks for all tables that have refresh config.
 ///
 /// Each refreshable table gets its own tokio task that sleeps for
-/// `interval_secs` then reloads and swaps. Tasks shut down when the
-/// shutdown signal fires.
+/// `interval_secs` then reloads and swaps. Tasks shut down when `shutdown`
+/// is cancelled.
 pub fn start_refresh_tasks(
     registry: &Arc<EnrichmentRegistry>,
     metrics: &Arc<TransformMetrics>,
-    shutdown_rx: &tokio::sync::watch::Receiver<bool>,
+    shutdown: &CancellationToken,
 ) {
     for table in registry.tables() {
         let Some(refresh) = table.refresh_config() else {
@@ -42,8 +44,7 @@ pub fn start_refresh_tasks(
             continue;
         };
 
-        // Enforce minimum 60s interval
-        let interval_secs = refresh.interval_secs.max(60);
+        let interval_secs = refresh.interval_secs;
         let table_name = table.name().to_string();
         let source = source.clone();
         let key_columns: Vec<String> = table
@@ -52,7 +53,7 @@ pub fn start_refresh_tasks(
         let schema = Arc::clone(table.schema());
         let reg = Arc::clone(registry);
         let m = Arc::clone(metrics);
-        let mut rx = shutdown_rx.clone();
+        let shutdown = shutdown.clone();
 
         tokio::spawn(async move {
             let mut timer = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
@@ -61,7 +62,7 @@ pub fn start_refresh_tasks(
 
             loop {
                 tokio::select! {
-                    _ = rx.changed() => {
+                    () = shutdown.cancelled() => {
                         info!(table = %table_name, "refresh task shutting down");
                         break;
                     }
@@ -99,15 +100,7 @@ fn reload_table(
 ) {
     let start = std::time::Instant::now();
 
-    let result = match source {
-        EnrichmentSourceConfig::Mmdb { .. } => {
-            // MMDB refresh would need to swap the Reader, not the HashMap
-            Err(crate::Error::Enrichment(format!(
-                "table '{table_name}': MMDB refresh not yet supported"
-            )))
-        }
-        _ => loader::load_from_source(source, table_name, key_columns, schema),
-    };
+    let result = loader::load_from_source(source, table_name, key_columns, schema);
 
     let elapsed = start.elapsed().as_secs_f64();
 
@@ -390,10 +383,9 @@ mod tests {
         let registry = crate::enrichment::EnrichmentRegistry::load(&[table_cfg]).unwrap();
         let reg_arc = registry.into_arc();
         let metrics = make_metrics();
-        let (_tx, rx) = tokio::sync::watch::channel(false);
 
         // Should not spawn any task (table has no refresh config)
-        start_refresh_tasks(&reg_arc, &metrics, &rx);
+        start_refresh_tasks(&reg_arc, &metrics, &CancellationToken::new());
     }
 
     #[tokio::test]
@@ -413,13 +405,13 @@ mod tests {
         let registry = crate::enrichment::EnrichmentRegistry::load(&[table_cfg]).unwrap();
         let reg_arc = registry.into_arc();
         let metrics = make_metrics();
-        let (tx, rx) = tokio::sync::watch::channel(false);
+        let shutdown = CancellationToken::new();
 
         // Spawn the refresh task
-        start_refresh_tasks(&reg_arc, &metrics, &rx);
+        start_refresh_tasks(&reg_arc, &metrics, &shutdown);
 
         // Signal shutdown immediately
-        let _ = tx.send(true);
+        shutdown.cancel();
 
         // Give the task time to observe the shutdown signal and exit
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
