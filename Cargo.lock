@@ -1018,7 +1018,6 @@ dependencies = [
  "clap",
  "criterion",
  "dotenvy",
- "figment",
  "maxminddb",
  "metrics",
  "rdkafka",

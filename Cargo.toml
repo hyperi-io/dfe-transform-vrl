@@ -98,8 +98,6 @@ chrono = ">=0.4.45, <0.5"
 # CLI. No `env` feature: scalo's cascade binds env vars.
 clap = { version = ">=4.6.10, <5", features = ["derive"] }
 
-figment = { version = ">=0.10.19, <0.11", features = ["env"] }
-
 # Metrics types (Counter, Gauge, Histogram) returned by scalo MetricsManager
 metrics = ">=0.24.6, <0.25"
 

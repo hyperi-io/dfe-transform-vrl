@@ -15,10 +15,9 @@
 //!   4. Config file specified by `--config`
 //!   5. Hard-coded defaults
 //!
-//! That cascade covers [`Config`] only. scalo resolves its own sections
-//! ([`SCALO_CASCADE_SECTIONS`]) from a second cascade, which [`crate::cli`]
-//! seeds at startup with the `--config` file as its settings layer, so both
-//! read the same file.
+//! [`Config`] loads through `scalo::config::load_typed`, which also seeds
+//! scalo's own cascade (`metrics`, `logger`, `memory`, `scaling` and the other
+//! runtime sections) with the same file as its settings layer.
 
 pub mod hot;
 pub mod loader;
@@ -27,7 +26,6 @@ pub mod validate;
 pub use hot::HotConfig;
 pub use loader::{
     Config, ENV_PREFIX, EnrichmentSourceConfig, EnrichmentTableConfig, FileFormat, INERT_SETTINGS,
-    InertSetting, PipelineConfig, RefreshConfig, SCALO_CASCADE_SECTIONS, SaslConfig, SaslMechanism,
-    SinkConfig, SourceConfig, TlsConfig, TransformConfig, Transport,
-    warn_unreachable_scalo_settings, working_dir_config_file,
+    InertSetting, PipelineConfig, RefreshConfig, SaslConfig, SaslMechanism, SinkConfig,
+    SourceConfig, TlsConfig, TransformConfig, Transport,
 };

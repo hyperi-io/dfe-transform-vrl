@@ -120,8 +120,8 @@ fn reported_setting(stderr: &str, key: &str) -> String {
 
 /// The scalo-owned settings must reach the runtime through the env layer.
 ///
-/// Walks `SCALO_CASCADE_SECTIONS`' two reportable members end to end, against
-/// the real binary, with values that differ from every default -- so it fails
+/// Walks the logger and metrics sections end to end, against the real binary,
+/// with values that differ from every default -- so it fails
 /// if the app stops seeding scalo's cascade, which is the state that left the
 /// metrics address, the log level and the log format unsettable by any means.
 #[test]
@@ -293,84 +293,8 @@ fn run_until(dir: &std::path::Path, args: &[&str], stop: impl Fn(&str) -> bool) 
     (matched, seen)
 }
 
-/// The startup warning for a scalo section the wrapper's file cannot deliver.
-fn warns_for_scaling(line: &str) -> bool {
-    line.contains("belongs to the scalo cascade") && line.contains("scaling")
-}
-
-/// The same warning for the `otel_tracing` section.
-fn warns_for_otel_tracing(line: &str) -> bool {
-    line.contains("belongs to the scalo cascade") && line.contains("otel_tracing")
-}
-
-/// A scalo section in the `--config` file is applied, so it draws no warning.
-#[test]
-fn scalo_section_in_the_config_file_does_not_warn() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = write_scaling_probe(dir.path());
-
-    // The warnings are logged before the topology line, in the same function.
-    let (reached, seen) = run_until(
-        dir.path(),
-        &["--config", config.to_str().unwrap()],
-        |line| line.contains("DFE topology"),
-    );
-
-    assert!(reached, "the run never logged its topology\nstderr: {seen}");
-    assert!(
-        !seen.lines().any(warns_for_scaling),
-        "a `scaling:` section in the --config file reaches scalo and must not \
-         warn\nstderr: {seen}"
-    );
-}
-
-/// `otel_tracing`, the span-export switch, is a scalo section like `scaling`:
-/// in a working-directory `config.yaml` it is reported, not obeyed.
-#[test]
-fn otel_tracing_section_in_a_working_directory_config_warns() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = write_scaling_probe(dir.path());
-    let mut body = std::fs::read_to_string(&config).unwrap();
-    body.push_str("otel_tracing:\n  enabled: false\n");
-    std::fs::write(&config, body).unwrap();
-
-    // The warnings are logged before the topology line, in the same function.
-    let (reached, seen) = run_until(dir.path(), &[], |line| line.contains("DFE topology"));
-
-    assert!(reached, "the run never logged its topology\nstderr: {seen}");
-    assert!(
-        seen.lines().any(warns_for_otel_tracing),
-        "an `otel_tracing:` section in a working-directory config.yaml must warn \
-         that it is not applied\nstderr: {seen}"
-    );
-}
-
-/// The same warning for the `memory` section.
-fn warns_for_memory(line: &str) -> bool {
-    line.contains("belongs to the scalo cascade") && line.contains("memory")
-}
-
-/// `memory`, the guard's limit and thresholds, is a scalo section like
-/// `scaling`: in a working-directory `config.yaml` it is reported, not obeyed.
-#[test]
-fn memory_section_in_a_working_directory_config_warns() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = write_scaling_probe(dir.path());
-    let mut body = std::fs::read_to_string(&config).unwrap();
-    body.push_str("memory:\n  limit_bytes: 268435456\n");
-    std::fs::write(&config, body).unwrap();
-
-    let (warned, seen) = run_until(dir.path(), &[], warns_for_memory);
-
-    assert!(
-        warned,
-        "a `memory:` section in a working-directory config.yaml must warn that \
-         it is not applied\nstderr: {seen}"
-    );
-}
-
-/// A `memory` section in the `--config` file reaches scalo's guard, so it draws
-/// no warning and the guard starts with the file's limit.
+/// A `memory` section in the `--config` file reaches scalo's guard: it starts
+/// with the file's limit.
 #[test]
 fn memory_section_in_the_config_file_reaches_the_guard() {
     let dir = tempfile::tempdir().unwrap();
@@ -393,27 +317,6 @@ fn memory_section_in_the_config_file_reaches_the_guard() {
         seen.lines()
             .any(|line| line.contains("memory guard initialised") && line.contains("268435456")),
         "the file's `memory.limit_bytes` did not reach the guard\nstderr: {seen}"
-    );
-    assert!(
-        !seen.lines().any(warns_for_memory),
-        "a `memory:` section in the --config file reaches scalo and must not \
-         warn\nstderr: {seen}"
-    );
-}
-
-/// A `config.yaml` found in the working directory is read by the wrapper
-/// alone, so a scalo section in it is reported, not obeyed.
-#[test]
-fn scalo_section_in_a_working_directory_config_warns() {
-    let dir = tempfile::tempdir().unwrap();
-    write_scaling_probe(dir.path());
-
-    let (warned, seen) = run_until(dir.path(), &[], warns_for_scaling);
-
-    assert!(
-        warned,
-        "a `scaling:` section in a working-directory config.yaml must warn that \
-         it is not applied\nstderr: {seen}"
     );
 }
 
