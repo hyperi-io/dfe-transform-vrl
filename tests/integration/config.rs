@@ -8,16 +8,21 @@
 
 //! Integration tests for configuration loading, YAML fixtures, and validation.
 
-use dfe_transform_vrl::config::Config;
+use dfe_transform_vrl::config::{Config, ENV_PREFIX};
 
 fn fixture_path(name: &str) -> String {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     format!("{manifest}/tests/fixtures/configs/{name}")
 }
 
+/// The config the binary loads from `--config <path>`.
+fn load(path: &str) -> Result<Config, scalo::config::ConfigError> {
+    scalo::config::load_typed::<Config>(Some(path), ENV_PREFIX)
+}
+
 #[test]
 fn test_load_minimal_config() {
-    let config = Config::load(Some(&fixture_path("minimal.yaml"))).unwrap();
+    let config = load(&fixture_path("minimal.yaml")).unwrap();
     assert_eq!(config.pipeline.name, "test-pipeline");
     assert_eq!(config.pipeline.batch_size, 100);
     assert_eq!(config.pipeline.batch_timeout_ms, 50);
@@ -29,13 +34,12 @@ fn test_load_minimal_config() {
 
 #[test]
 fn test_load_sasl_config() {
-    let config = Config::load(Some(&fixture_path("with_sasl.yaml"))).unwrap();
+    let config = load(&fixture_path("with_sasl.yaml")).unwrap();
     assert_eq!(config.pipeline.name, "prod-pipeline");
     assert_eq!(config.pipeline.batch_size, 5000);
     assert!(config.source.sasl.enabled);
     assert_eq!(config.source.sasl.mechanism, "scram_sha_512");
-    // The file-sourced password survives the figment round-trip rather than
-    // arriving as the redaction constant.
+    // The file-sourced password arrives as written, not as the redaction constant.
     assert_eq!(
         config.source.sasl.password.expose(),
         "placeholder-not-a-secret"
@@ -49,54 +53,43 @@ fn test_load_sasl_config() {
 
 #[test]
 fn test_minimal_config_validates() {
-    let config = Config::load(Some(&fixture_path("minimal.yaml"))).unwrap();
+    let config = load(&fixture_path("minimal.yaml")).unwrap();
     assert!(config.validate().is_ok());
 }
 
 #[test]
 fn test_sasl_config_validates() {
-    let config = Config::load(Some(&fixture_path("with_sasl.yaml"))).unwrap();
+    let config = load(&fixture_path("with_sasl.yaml")).unwrap();
     assert!(config.validate().is_ok());
 }
 
 #[test]
 fn test_default_config_fields() {
-    let config = Config::load(Some(&fixture_path("minimal.yaml"))).unwrap();
+    let config = load(&fixture_path("minimal.yaml")).unwrap();
     assert!(!config.source.sasl.enabled);
     assert!(!config.source.tls.enabled);
 }
 
 #[test]
-fn test_nonexistent_explicit_config_returns_file_not_found() {
-    // GH issue #9: explicit `--config <path>` MUST fail-fast with a
-    // clear "config file not found" error. The previous behaviour
-    // (silent fallback to defaults) hid mount-path typos and surfaced
-    // as misleading "sink.topic must not be empty" validation errors
-    // several stages later.
-    let err = Config::load(Some("/nonexistent/config.yaml")).unwrap_err();
+fn test_nonexistent_explicit_config_names_the_missing_path() {
+    // An explicit `--config <path>` fails fast: falling back to defaults hid
+    // mount-path typos and surfaced as a misleading "sink.topic must not be
+    // empty" several stages later.
+    let err = load("/nonexistent/config.yaml").unwrap_err();
     let msg = err.to_string();
-    assert!(
-        msg.contains("config file not found"),
-        "expected 'config file not found', got: {msg}"
-    );
     assert!(
         msg.contains("/nonexistent/config.yaml"),
         "error must include the actual missing path, got: {msg}"
     );
 }
 
-#[test]
-fn test_env_override_pipeline_name() {
-    let config = Config::load(Some(&fixture_path("minimal.yaml"))).unwrap();
-    assert_eq!(config.pipeline.name, "test-pipeline");
-}
-
-/// `config-check` run by the binary from `dir` with `envs` set, returning what it printed.
+/// `config-check` run by the binary from `dir` with `args` and `envs` set, returning what it printed.
 ///
 /// Both spellings of the two settings the tests drive are cleared first, so the
 /// caller's own environment cannot reach the result.
-fn config_check_with(dir: &std::path::Path, envs: &[(&str, &str)]) -> String {
+fn config_check_with(dir: &std::path::Path, args: &[&str], envs: &[(&str, &str)]) -> String {
     let out = crate::offline::binary()
+        .args(args)
         .arg("config-check")
         .current_dir(dir)
         .env_remove("DFE_TRANSFORM_PIPELINE_NAME")
@@ -109,11 +102,6 @@ fn config_check_with(dir: &std::path::Path, envs: &[(&str, &str)]) -> String {
     let printed = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "config-check failed:\n{printed}");
     printed
-}
-
-/// `config-check` run by the binary from `dir`, returning what it printed.
-fn config_check_in(dir: &std::path::Path) -> String {
-    config_check_with(dir, &[])
 }
 
 /// A project directory whose config file names the sink topic `from_the_file`.
@@ -132,6 +120,8 @@ fn project_with_config() -> tempfile::TempDir {
 #[test]
 fn only_the_dfe_transform_vrl_prefix_is_read() {
     let project = project_with_config();
+    let config = project.path().join("config.yaml");
+    let args = ["--config", config.to_str().expect("utf8 path")];
     let cases: [(&str, &[(&str, &str)], &str); 4] = [
         (
             "flat name",
@@ -155,7 +145,7 @@ fn only_the_dfe_transform_vrl_prefix_is_read() {
         ),
     ];
     for (label, envs, expected) in cases {
-        let printed = config_check_with(project.path(), envs);
+        let printed = config_check_with(project.path(), &args, envs);
         assert!(
             printed.contains(expected),
             "{label}: {expected:?} not in:\n{printed}"
@@ -167,27 +157,53 @@ fn only_the_dfe_transform_vrl_prefix_is_read() {
     }
 }
 
+/// With no `--config` the binary reads scalo's cascade, which finds files by
+/// fixed base name, so a `config.yaml` in the working directory is not read.
+#[test]
+fn a_config_yaml_in_the_working_directory_is_not_read() {
+    let project = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(
+        project.path().join("config.yaml"),
+        "pipeline:\n  name: from_the_working_directory\n",
+    )
+    .expect("project config");
+
+    let printed = config_check_with(
+        project.path(),
+        &[],
+        &[("DFE_TRANSFORM_VRL_SINK_TOPIC", "from_the_env")],
+    );
+    assert!(
+        printed.contains("from_the_env"),
+        "the env layer did not reach the config:\n{printed}"
+    );
+    assert!(
+        !printed.contains("from_the_working_directory"),
+        "a config.yaml in the working directory was read:\n{printed}"
+    );
+}
+
 /// The binary reads the `.env` in its working directory and no other.
 ///
 /// A `.env` in a parent directory belongs to whatever project sits above, so a
-/// search up the tree loads another project's settings and credentials.
+/// search up the tree loads another project's settings and credentials. A
+/// `.env` is read only when no `--config` names a file.
 #[test]
 fn a_dotenv_in_a_parent_directory_is_not_loaded() {
     let root = tempfile::TempDir::new().expect("tempdir");
     let project = root.path().join("project");
     std::fs::create_dir(&project).expect("project dir");
     std::fs::write(
-        project.join("config.yaml"),
-        "sink:\n  topic: from_the_file\ntransforms:\n  dir: /etc/dfe-transform-vrl/transforms\n",
-    )
-    .expect("project config");
-    std::fs::write(
         root.path().join(".env"),
         "DFE_TRANSFORM_VRL_PIPELINE_NAME=from_parent_dotenv\n",
     )
     .expect("parent .env");
 
-    let printed = config_check_in(&project);
+    let printed = config_check_with(
+        &project,
+        &[],
+        &[("DFE_TRANSFORM_VRL_SINK_TOPIC", "from_the_env")],
+    );
     assert!(
         !printed.contains("from_parent_dotenv"),
         "a .env in the parent directory reached the config"
@@ -199,7 +215,7 @@ fn a_dotenv_in_a_parent_directory_is_not_loaded() {
         "DFE_TRANSFORM_VRL_SINK_TOPIC=from_project_dotenv\n",
     )
     .expect("project .env");
-    let printed = config_check_in(&project);
+    let printed = config_check_with(&project, &[], &[]);
     assert!(
         printed.contains("from_project_dotenv"),
         "the project's own .env did not reach the config"

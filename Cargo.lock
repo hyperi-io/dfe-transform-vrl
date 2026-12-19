@@ -1028,7 +1028,6 @@ dependencies = [
  "criterion",
  "csv",
  "dotenvy",
- "figment",
  "maxminddb",
  "metrics",
  "rdkafka",

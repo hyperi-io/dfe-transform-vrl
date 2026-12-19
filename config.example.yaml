@@ -181,10 +181,7 @@ pipeline:
 # metrics, logger, memory, scaling, worker_pool, batch_processing,
 # self_regulation, version_check and otel_tracing belong to scalo's config
 # cascade, which reads the file passed with --config as its settings layer, once
-# at startup. They take effect from this file when it is passed that way. A
-# config.yaml found in the working directory without --config reaches the
-# wrapper only, and the wrapper warns at startup for each of those sections in
-# it but memory.
+# at startup. They take effect from this file when it is passed that way.
 #
 # scaling:
 #   memory_gate_threshold: 0.8
