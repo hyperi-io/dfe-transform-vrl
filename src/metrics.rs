@@ -10,7 +10,7 @@
 //!
 //! Three layers:
 //! - **Layer 1 (`ServiceMetrics`):** Platform-wide metrics (records, transport, scaling)
-//! - **Layer 2 (`metrics::groups`):** Common metric groups (`AppMetrics`, `ConsumerMetrics`, etc.)
+//! - **Layer 2 (`metrics::groups`):** Common metric groups (`AppMetrics`, `SinkMetrics`, etc.)
 //! - **Layer 3 (app-specific):** metrics unique to this service
 //!
 //! Metric names are emitted BARE, and scraped bare: the runtime's
@@ -26,9 +26,7 @@ use std::time::Duration;
 
 use scalo::logger::{log_debounced, security};
 use scalo::memory::MemoryGuard;
-use scalo::metrics::groups::{
-    AppMetrics, BackpressureMetrics, ConsumerMetrics, EnrichmentMetrics, SinkMetrics,
-};
+use scalo::metrics::groups::{AppMetrics, BackpressureMetrics, EnrichmentMetrics, SinkMetrics};
 use scalo::metrics::{MetricsManager, ServiceMetrics};
 use scalo::scaling::ScalingPressure;
 use tokio::task::JoinHandle;
@@ -75,7 +73,6 @@ pub struct TransformMetrics {
 
     // Layer 2: Common metric groups
     pub app: Option<AppMetrics>,
-    pub consumer: Option<ConsumerMetrics>,
     pub sink: Option<SinkMetrics>,
     pub backpressure: Option<BackpressureMetrics>,
     pub enrichment: Option<EnrichmentMetrics>,
@@ -116,7 +113,6 @@ impl TransformMetrics {
         let dfe = ServiceMetrics::register(manager);
 
         let app = AppMetrics::new(manager, version, commit);
-        let consumer = ConsumerMetrics::new(manager);
         let sink = SinkMetrics::new(manager);
         let backpressure = BackpressureMetrics::new(manager);
         let enrichment = EnrichmentMetrics::new(manager);
@@ -124,7 +120,6 @@ impl TransformMetrics {
         Self {
             dfe: Some(dfe),
             app: Some(app),
-            consumer: Some(consumer),
             sink: Some(sink),
             backpressure: Some(backpressure),
             enrichment: Some(enrichment),
@@ -304,7 +299,6 @@ impl Default for TransformMetrics {
         Self {
             dfe: None,
             app: None,
-            consumer: None,
             sink: None,
             backpressure: None,
             enrichment: None,
@@ -617,7 +611,6 @@ mod tests {
         let m = TransformMetrics::default();
         assert!(m.dfe.is_none());
         assert!(m.app.is_none());
-        assert!(m.consumer.is_none());
         assert!(m.sink.is_none());
         assert!(m.backpressure.is_none());
         assert!(m.enrichment.is_none());
@@ -673,7 +666,6 @@ mod tests {
 
         assert!(m.dfe.is_some());
         assert!(m.app.is_some());
-        assert!(m.consumer.is_some());
         assert!(m.sink.is_some());
         assert!(m.backpressure.is_some());
         assert!(m.enrichment.is_some());

@@ -95,6 +95,10 @@ mod fuzz_seeds;
 #[path = "integration/vrl_deep.rs"]
 mod vrl_deep;
 
+// `run_vrl` over a slice of events, for the VRL transform tests.
+#[path = "common/batch.rs"]
+mod batch;
+
 // The binary as a Command with its telemetry switched off, shared with the
 // smoke and e2e binaries.
 #[path = "common/offline.rs"]

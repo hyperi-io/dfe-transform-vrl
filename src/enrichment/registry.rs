@@ -12,6 +12,7 @@
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
+use scalo::metrics::groups::EnrichmentMetrics;
 use tracing::info;
 
 use crate::config::{EnrichmentSourceConfig, EnrichmentTableConfig};
@@ -98,6 +99,13 @@ impl EnrichmentRegistry {
     /// Iterator over all tables (for refresh task to find refreshable tables).
     pub fn tables(&self) -> impl Iterator<Item = &EnrichmentTable> {
         self.tables.values().map(AsRef::as_ref)
+    }
+
+    /// Count every table's lookups on `metrics`.
+    pub fn attach_metrics(&self, metrics: &EnrichmentMetrics) {
+        for table in self.tables.values() {
+            table.attach_metrics(metrics.clone());
+        }
     }
 
     /// Wrap in Arc for sharing between VRL compiler and runtime.
