@@ -743,8 +743,9 @@ mod tests {
     use super::*;
 
     /// The loader the binary runs: the named file, or the cascade, then env.
-    fn load(path: Option<&str>) -> std::result::Result<Config, scalo::config::ConfigError> {
-        scalo::config::load_typed::<Config>(path, ENV_PREFIX)
+    /// The error is its text, since scalo's `ConfigError` is too large for a `Result`.
+    fn load(path: Option<&str>) -> std::result::Result<Config, String> {
+        scalo::config::load_typed::<Config>(path, ENV_PREFIX).map_err(|e| e.to_string())
     }
 
     /// Turn each dial in turn and confirm the setting is reported.
@@ -859,7 +860,7 @@ sink:
         // not be empty" several stages later.
         let err = load(Some("/nonexistent/path.yaml")).unwrap_err();
         assert!(
-            err.to_string().contains("/nonexistent/path.yaml"),
+            err.contains("/nonexistent/path.yaml"),
             "error must include the actual missing path, got: {err}"
         );
     }

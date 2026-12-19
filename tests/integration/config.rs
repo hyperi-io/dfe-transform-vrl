@@ -15,9 +15,9 @@ fn fixture_path(name: &str) -> String {
     format!("{manifest}/tests/fixtures/configs/{name}")
 }
 
-/// The config the binary loads from `--config <path>`.
-fn load(path: &str) -> Result<Config, scalo::config::ConfigError> {
-    scalo::config::load_typed::<Config>(Some(path), ENV_PREFIX)
+/// The config the binary loads from `--config <path>`, with the error as its text.
+fn load(path: &str) -> Result<Config, String> {
+    scalo::config::load_typed::<Config>(Some(path), ENV_PREFIX).map_err(|e| e.to_string())
 }
 
 #[test]
@@ -75,8 +75,7 @@ fn test_nonexistent_explicit_config_names_the_missing_path() {
     // An explicit `--config <path>` fails fast: falling back to defaults hid
     // mount-path typos and surfaced as a misleading "sink.topic must not be
     // empty" several stages later.
-    let err = load("/nonexistent/config.yaml").unwrap_err();
-    let msg = err.to_string();
+    let msg = load("/nonexistent/config.yaml").unwrap_err();
     assert!(
         msg.contains("/nonexistent/config.yaml"),
         "error must include the actual missing path, got: {msg}"
