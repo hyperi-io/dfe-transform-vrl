@@ -17,6 +17,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -40,6 +42,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -54,48 +57,45 @@ config:
 flowchart TB
     accTitle: L3 Components -- dfe-transform-vrl
     accDescr: Records arrive from the stage in front, a Kafka land topic or a gRPC push. Inside dfe-transform-vrl the scalo batch engine hands each block to the process closure, which runs the program the VRL compiler built on scalo's worker pool. The produce sink sends the out-batch to the next stage, a Kafka load topic or a gRPC listener.
-
-    subgraph IN["Stage in front"]
-        direction LR
-        upstream("<b>Source</b><br/><span>*_land topic or gRPC push</span>")
-    end
-
+    upstream("<b>Source</b><br/><span>*_land topic or gRPC push</span>")
     subgraph APP["dfe-transform-vrl"]
         direction LR
-        engine("<b>Batch engine</b><br/><span>scalo, owns the loop</span>")
-        compiler("<b>VRL compiler</b><br/><span>once, at startup</span>")
-        pool("<b>Worker pool</b><br/><span>scalo threads</span>")
+        subgraph REC["Records in"]
+            direction LR
+            engine("<b>Batch engine</b><br/><span>scalo, owns the loop</span>")
+        end
+        subgraph RUN["Runs with"]
+            direction TB
+            compiler("<b>VRL compiler</b><br/><span>once, at startup</span>")
+            pool("<b>Worker pool</b><br/><span>scalo threads</span>")
+        end
         process("<b>Process closure</b><br/><span>parse, run VRL, serialise</span>")
         produce("<b>Produce sink</b><br/><span>Kafka or gRPC</span>")
-        engine --> process
-        compiler -.-> process
-        pool -.-> process
+        REC --> process
+        RUN -.-> process
         process --> produce
     end
-
-    subgraph OUT["Next stage"]
-        direction LR
-        downstream("<b>Sink</b><br/><span>*_load topic or gRPC</span>")
-    end
-
-    IN -->|records| APP
-    APP -->|out-batch| OUT
+    downstream("<b>Sink</b><br/><span>*_load topic or gRPC</span>")
+    upstream -->|records| APP
+    APP -->|out-batch| downstream
   class upstream,downstream bus
   class engine,compiler,pool,process,produce part
-  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
-  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
-  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
-  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
-  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
-  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
-  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
-  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
-  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
-  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
-  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style IN fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style APP fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style OUT fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:begin
+    classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
+    classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
+    classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
+    classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
+    classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
+    classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+    classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+    classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
+    classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
+    classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
+    classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+    style APP fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    style REC fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    style RUN fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:end
 ```
 
 *Figure 1. L3 Components -- dfe-transform-vrl. The arrows from VRL compiler and Worker pool bring what the closure runs with, not records.* Up: [L2 Services -- DFE deployment](https://github.com/hyperi-io/dfe-infra/blob/main/docs/architecture.md). Down: [L4 Detail -- Process closure](internals.md).

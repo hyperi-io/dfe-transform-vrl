@@ -27,6 +27,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -50,6 +52,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -64,18 +67,9 @@ config:
 flowchart TB
     accTitle: L4 Detail -- Process closure
     accDescr: The batch engine hands a block of records to the process closure, the VRL compiler gives it the compiled program and the worker pool gives it threads. Inside, each record is parsed from JSON, run through the VRL program and serialised back to JSON. The out-batch goes to the produce sink.
-
-    subgraph REC["Records in"]
-        direction LR
-        engine("<b>Batch engine</b><br/><span>a block of records</span>")
-    end
-
-    subgraph RUN["Runs with"]
-        direction LR
-        compiler("<b>VRL compiler</b><br/><span>the program</span>")
-        pool("<b>Worker pool</b><br/><span>threads</span>")
-    end
-
+    compiler("<b>VRL compiler</b><br/><span>the program</span>")
+    engine("<b>Batch engine</b><br/><span>a block of records</span>")
+    pool("<b>Worker pool</b><br/><span>threads</span>")
     subgraph PC["Process closure"]
         direction LR
         parse("<b>Parse JSON</b><br/><span>sonic-rs</span>")
@@ -83,34 +77,29 @@ flowchart TB
         serialise("<b>Serialise JSON</b><br/><span>survivors only</span>")
         parse --> run --> serialise
     end
-
-    subgraph OUTB["Records out"]
-        direction LR
-        produce("<b>Produce sink</b><br/><span>the out-batch</span>")
-    end
-
-    REC -->|block| PC
-    RUN -.->|program, threads| PC
-    PC -->|out-batch| OUTB
+    produce("<b>Produce sink</b><br/><span>the out-batch</span>")
+    compiler -.->|program| PC
+    engine -->|block| PC
+    pool -.->|threads| PC
+    PC -->|out-batch| produce
   class engine,compiler,pool,parse,run,serialise,produce part
-  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
-  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
-  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
-  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
-  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
-  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
-  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
-  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
-  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
-  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
-  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style REC fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style RUN fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style PC fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style OUTB fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:begin
+    classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
+    classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
+    classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
+    classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
+    classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
+    classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+    classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+    classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
+    classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
+    classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
+    classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+    style PC fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:end
 ```
 
-*Figure 1. L4 Detail -- Process closure. The arrow from VRL compiler and Worker pool brings what the closure runs with, not records.* Up: [L3 Components -- dfe-transform-vrl](architecture.md).
+*Figure 1. L4 Detail -- Process closure. The arrows from VRL compiler and Worker pool bring what the closure runs with, not records.* Up: [L3 Components -- dfe-transform-vrl](architecture.md).
 
 ## How it works
 
