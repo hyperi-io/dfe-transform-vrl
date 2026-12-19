@@ -16,11 +16,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use scalo::grippo::format::csv::{Csv, CsvConfig, CsvReader, Quoting, Trim};
 use vrl::compiler::TimeZone;
 use vrl::compiler::conversion::Conversion;
 use vrl::value::{KeyString, ObjectMap, Value};
 
 use crate::config::{EnrichmentSourceConfig, FileFormat};
+use crate::enrichment::rows::Networks;
 use crate::enrichment::table::{CompactKey, RowMap};
 
 // ---------------------------------------------------------------------------
@@ -154,6 +156,8 @@ pub struct LoadedTable {
     pub rows: RowMap,
     /// Column names the source declares.
     pub columns: Vec<KeyString>,
+    /// The CIDR indicators among the rows, for the sources that have them.
+    pub networks: Networks,
 }
 
 /// Collect column names in first-seen order, for sources that declare none.
@@ -248,8 +252,11 @@ pub fn detect_format(path: &str) -> FileFormat {
 
 /// Load a CSV file into an `FxHashMap` keyed by the key columns.
 ///
-/// Uses the `csv` crate for RFC 4180 compliant parsing (handles quoted fields,
-/// embedded commas, and escaped quotes).
+/// grippo's CSV reader frames the records (RFC 4180: quoted fields hold
+/// delimiters, line ends and doubled quotes) and splits each one, with
+/// whitespace around a cell trimmed and a byte order mark dropped. A record
+/// that holds another count of cells than the header is an error, and the
+/// file must be UTF-8.
 ///
 /// # Errors
 ///
@@ -267,46 +274,73 @@ pub fn load_csv(
         )));
     }
 
-    let mut reader = csv::ReaderBuilder::new()
-        .has_headers(true)
-        .trim(csv::Trim::All)
-        .from_path(path)
-        .map_err(|e| {
-            crate::Error::Enrichment(format!(
-                "table '{table_name}': read {}: {e}",
-                path.display()
-            ))
-        })?;
+    let bytes = std::fs::read(path).map_err(|e| {
+        crate::Error::Enrichment(format!(
+            "table '{table_name}': read {}: {e}",
+            path.display()
+        ))
+    })?;
+    std::str::from_utf8(&bytes).map_err(|e| {
+        crate::Error::Enrichment(format!(
+            "table '{table_name}': read {}: not UTF-8 at byte {}",
+            path.display(),
+            e.valid_up_to()
+        ))
+    })?;
+    let read_error = |e: &dyn std::fmt::Display| {
+        crate::Error::Enrichment(format!(
+            "table '{table_name}': read {}: {e}",
+            path.display()
+        ))
+    };
 
-    let headers: Vec<String> = reader
-        .headers()
-        .map_err(|e| {
-            crate::Error::Enrichment(format!("table '{table_name}': read CSV headers: {e}"))
-        })?
-        .iter()
-        .map(std::string::ToString::to_string)
-        .collect();
+    let mut config = CsvConfig::default();
+    config.trim = Trim::All;
+    // Text after a closing quote joins the cell, as csv-core reads it.
+    config.quoting = Quoting::Lenient;
+    // A record can't be longer than the file it is in.
+    config.max_bytes = bytes.len().max(1);
+    let splitter = Csv::from_config(&config).map_err(|e| read_error(&e))?;
+    let mut reader = CsvReader::from_config(&config).map_err(|e| read_error(&e))?;
+    let mut records = Vec::new();
+    reader
+        .frame(&bytes, &mut records)
+        .map_err(|e| read_error(&e))?;
+    reader.finish(&mut records).map_err(|e| read_error(&e))?;
+
+    let mut records = records.iter();
+    let headers: Vec<String> = match records.next() {
+        Some(header) => splitter
+            .split_values(&header.bytes)
+            .map_err(|e| {
+                crate::Error::Enrichment(format!("table '{table_name}': read CSV headers: {e}"))
+            })?
+            .into_iter()
+            .map(std::borrow::Cow::into_owned)
+            .collect(),
+        None => Vec::new(),
+    };
 
     validate_key_columns(&headers, key_columns, table_name)?;
 
     let mut rows = RowMap::default();
 
-    for (row_idx, result) in reader.records().enumerate() {
-        let record = result.map_err(|e| {
+    for (row_idx, record) in records.enumerate() {
+        let values = splitter.split_values(&record.bytes).map_err(|e| {
             crate::Error::Enrichment(format!("table '{table_name}': row {}: {e}", row_idx + 2))
         })?;
 
-        if record.len() != headers.len() {
+        if values.len() != headers.len() {
             return Err(crate::Error::Enrichment(format!(
                 "table '{table_name}': row {} has {} columns, expected {}",
                 row_idx + 2,
-                record.len(),
+                values.len(),
                 headers.len()
             )));
         }
 
         let mut row = ObjectMap::new();
-        for (header, value) in headers.iter().zip(record.iter()) {
+        for (header, value) in headers.iter().zip(values.iter()) {
             let cell = schema.coerce(table_name, header, value)?;
             row.insert(KeyString::from(header.as_str()), cell);
         }
@@ -321,6 +355,7 @@ pub fn load_csv(
             .iter()
             .map(|h| KeyString::from(h.as_str()))
             .collect(),
+        ..LoadedTable::default()
     })
 }
 
@@ -463,6 +498,7 @@ pub fn load_sqlite(
             .iter()
             .map(|c| KeyString::from(c.as_str()))
             .collect(),
+        ..LoadedTable::default()
     })
 }
 
@@ -544,7 +580,11 @@ fn json_objects_to_map(
         rows.entry(key).or_default().push(Arc::new(row));
     }
 
-    Ok(LoadedTable { rows, columns })
+    Ok(LoadedTable {
+        rows,
+        columns,
+        ..LoadedTable::default()
+    })
 }
 
 /// Validate that all key columns exist in the header/column list.
@@ -710,6 +750,134 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// One cell of the row `key` names, as text.
+    fn cell(rows: &RowMap, key_column: &str, key: &str, column: &str) -> String {
+        let mut probe = ObjectMap::new();
+        probe.insert(key_column.into(), Value::from(key));
+        let bucket = rows
+            .get(&CompactKey::from_row(&probe, &[key_column.to_string()]))
+            .unwrap_or_else(|| panic!("no row for {key:?}"));
+        assert_eq!(bucket.len(), 1, "{key:?}");
+        let bytes = bucket[0]
+            .get(column)
+            .and_then(Value::as_bytes)
+            .unwrap_or_else(|| panic!("no column {column:?}"));
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    /// What a CSV file means, case by case: RFC 4180 quoting, line ends, a
+    /// byte order mark and the whitespace around a cell.
+    #[test]
+    fn load_csv_reads_quoting_line_ends_bom_and_padding() {
+        let cases: [(&str, &str, [(&str, &str, &str); 2]); 5] = [
+            (
+                "a comma and a doubled quote inside quotes",
+                "k,v\na,\"x, \"\"y\"\"\"\nb,plain\n",
+                [("a", "v", "x, \"y\""), ("b", "v", "plain")],
+            ),
+            (
+                "a line end inside quotes",
+                "k,v\na,\"one\ntwo\"\nb,plain\n",
+                [("a", "v", "one\ntwo"), ("b", "v", "plain")],
+            ),
+            (
+                "CRLF line ends and no final newline",
+                "k,v\r\na,1\r\nb,2",
+                [("a", "v", "1"), ("b", "v", "2")],
+            ),
+            (
+                "a byte order mark before the header",
+                "\u{feff}k,v\na,1\nb,2\n",
+                [("a", "v", "1"), ("b", "v", "2")],
+            ),
+            (
+                "padding around cells and headers",
+                " k , v \n a , 1 \n b ,2\n",
+                [("a", "v", "1"), ("b", "v", "2")],
+            ),
+        ];
+        for (label, text, expect) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_file(dir.path(), "t.csv", text);
+            let table = load_csv(&path, "t", &["k".into()], &NO_SCHEMA)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(table.rows.len(), 2, "{label}");
+            for (key, column, want) in expect {
+                assert_eq!(cell(&table.rows, "k", key, column), want, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn load_csv_with_only_a_header_still_declares_its_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_file(dir.path(), "t.csv", "id,name\n");
+        let table = load_csv(&path, "t", &["id".into()], &NO_SCHEMA).unwrap();
+        assert!(table.rows.is_empty());
+        let columns: Vec<&str> = table.columns.iter().map(KeyString::as_str).collect();
+        assert_eq!(columns, ["id", "name"]);
+    }
+
+    /// A record with another count of cells than the header names its row,
+    /// counting the header as row 1, and a file that is not UTF-8 is refused.
+    #[test]
+    fn load_csv_refusals_name_the_row_or_the_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let ragged = write_file(dir.path(), "r.csv", "a,b\n1,2\n3\n4,5\n");
+        let err = load_csv(&ragged, "t", &["a".into()], &NO_SCHEMA)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("row 3 has 1 columns, expected 2"), "{err}");
+
+        let bad = dir.path().join("bad.csv");
+        fs::write(&bad, b"a,b\n1,\xff\n").unwrap();
+        let err = load_csv(&bad, "t", &["a".into()], &NO_SCHEMA)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not UTF-8 at byte 6"), "{err}");
+    }
+
+    /// The shipped timezones table loads as its text says: three cells a line,
+    /// each trimmed, the way the file reads when split on commas by hand.
+    #[test]
+    fn the_shipped_timezones_table_loads_as_written() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines/filebeat/timezones.csv");
+        let text = fs::read_to_string(&path).unwrap();
+        let expected: Vec<Vec<&str>> = text
+            .lines()
+            .skip(1)
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| line.split(',').map(str::trim).collect())
+            .collect();
+        assert!(expected.len() > 200, "{} rows", expected.len());
+        assert!(expected.iter().all(|cells| cells.len() == 3));
+
+        let table = load_csv(&path, "timezones", &["abbreviation".into()], &NO_SCHEMA).unwrap();
+        let columns: Vec<&str> = table.columns.iter().map(KeyString::as_str).collect();
+        assert_eq!(columns, ["abbreviation", "name", "offset"]);
+
+        let mut loaded: Vec<Vec<String>> = table
+            .rows
+            .values()
+            .flatten()
+            .map(|row| {
+                ["abbreviation", "name", "offset"]
+                    .map(|c| {
+                        let bytes = row.get(c).and_then(Value::as_bytes).unwrap();
+                        String::from_utf8_lossy(bytes).into_owned()
+                    })
+                    .to_vec()
+            })
+            .collect();
+        let mut want: Vec<Vec<String>> = expected
+            .iter()
+            .map(|cells| cells.iter().map(ToString::to_string).collect())
+            .collect();
+        loaded.sort();
+        want.sort();
+        assert_eq!(loaded, want);
     }
 
     // -----------------------------------------------------------------------

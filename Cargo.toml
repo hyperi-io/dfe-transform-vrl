@@ -112,7 +112,6 @@ tracing = ">=0.1.44, <0.2"
 
 rustc-hash = ">=2.1.4, <3"
 arc-swap = ">=1.9.5, <2"
-csv = ">=1.4.0, <2"
 
 maxminddb = { version = ">=0.33.0, <0.34", optional = true }
 rusqlite = { version = ">=0.43.0, <0.44", features = ["bundled"], optional = true }
@@ -155,6 +154,10 @@ harness = false
 
 [[bench]]
 name = "filebeat"
+harness = false
+
+[[bench]]
+name = "enrichment"
 harness = false
 
 [lints.rust]

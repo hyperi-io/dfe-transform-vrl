@@ -1017,7 +1017,6 @@ dependencies = [
  "chrono-tz",
  "clap",
  "criterion",
- "csv",
  "dotenvy",
  "maxminddb",
  "metrics",
