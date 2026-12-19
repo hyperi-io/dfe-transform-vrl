@@ -584,9 +584,13 @@ impl EnrichmentTable {
     /// program that looks it up ignoring case never builds the index on a
     /// lookup, and each reload builds it with the new rows.
     pub fn fold_keys(&self) {
-        if let TableData::HashMap(swap) = &self.data {
-            swap.load()
-                .folded(self.key_columns.as_deref().unwrap_or(&[]));
+        match &self.data {
+            TableData::HashMap(swap) => {
+                swap.load()
+                    .folded(self.key_columns.as_deref().unwrap_or(&[]));
+            }
+            #[cfg(feature = "enrichment-mmdb")]
+            TableData::Mmdb(_) => {}
         }
     }
 }

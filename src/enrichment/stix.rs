@@ -625,7 +625,10 @@ mod tests {
         ];
         for (uuid, level) in levels {
             let whole = format!("marking-definition--{uuid}");
-            assert_eq!(extract_tlp_from_markings(&[whole.clone()]), Some(level));
+            assert_eq!(
+                extract_tlp_from_markings(std::slice::from_ref(&whole)),
+                Some(level)
+            );
 
             let lookalike = format!(
                 "marking-definition--{}-0000-0000-0000-000000000000",
@@ -637,7 +640,11 @@ mod tests {
                 &uuid[..12]
             );
             for other in [lookalike, longer, statement] {
-                assert_eq!(extract_tlp_from_markings(&[other.clone()]), None, "{other}");
+                assert_eq!(
+                    extract_tlp_from_markings(std::slice::from_ref(&other)),
+                    None,
+                    "{other}"
+                );
             }
         }
 
@@ -762,14 +769,17 @@ mod tests {
         for (conditions, want) in cases {
             assert_eq!(confidences(&table, conditions), want, "{conditions:?}");
         }
-        assert!(
+        assert_eq!(
             confidences(
                 &table,
                 &[("indicator", "10.1.2.3"), ("indicator_type", "ipv6")]
-            )
-            .is_empty()
+            ),
+            Vec::<i64>::new()
         );
-        assert!(confidences(&table, &[("indicator", "not an address")]).is_empty());
+        assert_eq!(
+            confidences(&table, &[("indicator", "not an address")]),
+            Vec::<i64>::new()
+        );
     }
 
     /// Without the indicator column among the key columns the lookup scans,
