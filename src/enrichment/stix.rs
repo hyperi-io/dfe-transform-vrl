@@ -639,11 +639,15 @@ mod tests {
                 "marking-definition--00000000-0000-4000-8000-{}",
                 &uuid[..12]
             );
-            for other in [lookalike, longer, statement] {
+            for (case, other) in [
+                ("lookalike", lookalike),
+                ("longer", longer),
+                ("statement", statement),
+            ] {
                 assert_eq!(
                     extract_tlp_from_markings(std::slice::from_ref(&other)),
                     None,
-                    "{other}"
+                    "the {case} form of the {level} marking is not a TLP level"
                 );
             }
         }
