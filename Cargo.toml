@@ -33,7 +33,7 @@ path = "src/bin/pgo_driver.rs"
 required-features = ["pgo-driver"]
 
 [dependencies]
-tokio = { version = ">=1.54.1, <2", features = ["full"] }
+tokio = { version = ">=1.54.2, <2", features = ["full"] }
 
 # CancellationToken, scalo's shutdown token type.
 tokio-util = ">=0.7.20, <0.8"
@@ -94,7 +94,7 @@ regex-syntax = ">=0.8.12, <0.9"
 # For the `TimeZone::Named(Tz::UTC)` constant in the VRL runner. Same range as vrl so cargo unifies to one chrono-tz.
 chrono-tz = ">=0.10.4, <0.11"
 # `Value::Timestamp` is a `chrono::DateTime<Utc>`. Same range as vrl so cargo unifies to one chrono.
-chrono = ">=0.4.45, <0.5"
+chrono = ">=0.4.46, <0.5"
 
 # CLI. No `env` feature: scalo's cascade binds env vars.
 clap = { version = ">=4.6.10, <5", features = ["derive"] }
@@ -118,7 +118,7 @@ arc-swap = ">=1.9.5, <2"
 csv = ">=1.4.0, <2"
 
 maxminddb = { version = ">=0.33.0, <0.34", optional = true }
-rusqlite = { version = ">=0.43.0, <0.44", features = ["bundled"], optional = true }
+rusqlite = { version = ">=0.44.0, <0.45", features = ["bundled"], optional = true }
 
 # Optional allocator. hyperi-ci builds every release with `--features jemalloc`.
 tikv-jemallocator = { version = ">=0.8.0, <0.9", optional = true }
@@ -148,7 +148,7 @@ temp-env = { version = ">=0.3.6, <0.4", features = ["async_closure"] }
 dotenvy = ">=0.15.7, <0.16"
 # The Push tests read the gRPC status code a sender gets, which scalo's client
 # folds into `SendResult`. Same range as scalo so cargo unifies to one tonic.
-tonic = { version = ">=0.14.9, <0.15", default-features = false }
+tonic = { version = ">=0.14.10, <0.15", default-features = false }
 criterion = ">=0.8.2, <0.9"
 
 [[bench]]
