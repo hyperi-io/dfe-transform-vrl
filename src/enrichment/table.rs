@@ -9,7 +9,8 @@
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use rustc_hash::FxHashMap;
-use std::sync::Arc;
+use scalo::metrics::groups::EnrichmentMetrics;
+use std::sync::{Arc, OnceLock};
 use vrl::value::{KeyString, ObjectMap, Value};
 
 /// Materialised rows of a hash-map-backed table.
@@ -305,6 +306,8 @@ pub struct EnrichmentTable {
     columns: Arc<[KeyString]>,
     /// Ceiling on the materialised size, checked at load and on every reload.
     max_bytes: Option<u64>,
+    /// Where each lookup is counted as a hit or a miss, once the service attaches it.
+    metrics: OnceLock<EnrichmentMetrics>,
 }
 
 impl EnrichmentTable {
@@ -327,6 +330,7 @@ impl EnrichmentTable {
             schema,
             columns,
             max_bytes: None,
+            metrics: OnceLock::new(),
         }
     }
 
@@ -349,6 +353,7 @@ impl EnrichmentTable {
             // Arity is enforced instead, in `mmdb_find_rows`.
             columns: Arc::from(Vec::new()),
             max_bytes: None,
+            metrics: OnceLock::new(),
         }
     }
 
@@ -357,6 +362,23 @@ impl EnrichmentTable {
     pub const fn with_max_bytes(mut self, max_bytes: Option<u64>) -> Self {
         self.max_bytes = max_bytes;
         self
+    }
+
+    /// Count this table's lookups on `metrics`, labelled `type` with the table's name.
+    /// The first call sticks.
+    pub fn attach_metrics(&self, metrics: EnrichmentMetrics) {
+        let _ = self.metrics.set(metrics);
+    }
+
+    /// Count one lookup as a hit when it matched a row, else a miss.
+    pub(crate) fn record_lookup(&self, hit: bool) {
+        if let Some(metrics) = self.metrics.get() {
+            if hit {
+                metrics.record_hit(&self.name);
+            } else {
+                metrics.record_miss(&self.name);
+            }
+        }
     }
 
     /// Refuse an estimated materialised size over this table's `max_bytes`.

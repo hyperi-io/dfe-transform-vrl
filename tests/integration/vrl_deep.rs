@@ -17,10 +17,12 @@
 //! - Randomised fuzz inputs -- programs must fail safely, never panic
 
 use dfe_transform_vrl::engine::compiler::compile_vrl;
-use dfe_transform_vrl::engine::runner::{run_vrl, run_vrl_batch};
+use dfe_transform_vrl::engine::runner::run_vrl;
 use dfe_transform_vrl::pipeline::{deserialize_event, serialize_event};
 use vrl::compiler::Program;
 use vrl::value::Value;
+
+use crate::batch::run_vrl_batch;
 
 fn compile(source: &str) -> Program {
     compile_vrl(source, None)

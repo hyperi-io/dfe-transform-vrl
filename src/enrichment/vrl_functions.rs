@@ -36,7 +36,7 @@ use vrl::compiler::{
     Context, Expression, ExpressionError, Function, Resolved, TypeDef, expression,
 };
 use vrl::diagnostic::{DiagnosticMessage, Label, Span};
-use vrl::value::{KeyString, Kind, Value};
+use vrl::value::{KeyString, Kind, ObjectMap, Value};
 
 use super::{EnrichmentRegistry, EnrichmentTable};
 use crate::enrichment::table::Condition;
@@ -75,6 +75,7 @@ static PARAMETERS: &[Parameter] = &[
 // =============================================================================
 
 /// The arguments both enrichment functions take, resolved at compile time.
+#[derive(Debug, Clone)]
 struct CompiledArgs {
     /// The table this call was bound to.
     data: Arc<EnrichmentTable>,
@@ -248,6 +249,35 @@ fn resolve_lookup(
     Ok((conditions, select, wildcard))
 }
 
+impl CompiledArgs {
+    /// The rows this call matches for one event, at most `limit` of them, and
+    /// the lookup counted as a hit or a miss on the table.
+    fn lookup(
+        &self,
+        ctx: &mut Context,
+        limit: Option<usize>,
+    ) -> Result<Vec<ObjectMap>, ExpressionError> {
+        let (conditions, select, wildcard) = resolve_lookup(
+            &self.condition,
+            self.select.as_deref(),
+            self.wildcard.as_deref(),
+            ctx,
+        )?;
+        let rows = self
+            .data
+            .find_rows(
+                &conditions,
+                self.case_sensitive,
+                wildcard.as_ref(),
+                select.as_deref(),
+                limit,
+            )
+            .map_err(ExpressionError::from)?;
+        self.data.record_lookup(!rows.is_empty());
+        Ok(rows)
+    }
+}
+
 // =============================================================================
 // get_enrichment_table_record
 // =============================================================================
@@ -299,47 +329,17 @@ impl Function for GetEnrichmentTableRecord {
         ctx: &mut FunctionCompileContext,
         arguments: ArgumentList,
     ) -> Compiled {
-        let args = compile_args(state, ctx, &arguments)?;
-        Ok(GetRecordFn {
-            data: args.data,
-            condition: args.condition,
-            select: args.select,
-            case_sensitive: args.case_sensitive,
-            wildcard: args.wildcard,
-        }
-        .as_expr())
+        Ok(GetRecordFn(compile_args(state, ctx, &arguments)?).as_expr())
     }
 }
 
 #[derive(Debug, Clone)]
-struct GetRecordFn {
-    data: Arc<EnrichmentTable>,
-    condition: BTreeMap<KeyString, expression::Expr>,
-    select: Option<Box<dyn Expression>>,
-    case_sensitive: bool,
-    wildcard: Option<Box<dyn Expression>>,
-}
+struct GetRecordFn(CompiledArgs);
 
 impl FunctionExpression for GetRecordFn {
     fn resolve(&self, ctx: &mut Context) -> Resolved {
-        let (conditions, select, wildcard) = resolve_lookup(
-            &self.condition,
-            self.select.as_deref(),
-            self.wildcard.as_deref(),
-            ctx,
-        )?;
-
         // Two matches are enough to call the lookup ambiguous.
-        let mut rows = self
-            .data
-            .find_rows(
-                &conditions,
-                self.case_sensitive,
-                wildcard.as_ref(),
-                select.as_deref(),
-                Some(2),
-            )
-            .map_err(ExpressionError::from)?;
+        let mut rows = self.0.lookup(ctx, Some(2))?;
 
         if rows.len() > 1 {
             return Err("More than one row found".into());
@@ -399,47 +399,16 @@ impl Function for FindEnrichmentTableRecords {
         ctx: &mut FunctionCompileContext,
         arguments: ArgumentList,
     ) -> Compiled {
-        let args = compile_args(state, ctx, &arguments)?;
-        Ok(FindRecordsFn {
-            data: args.data,
-            condition: args.condition,
-            select: args.select,
-            case_sensitive: args.case_sensitive,
-            wildcard: args.wildcard,
-        }
-        .as_expr())
+        Ok(FindRecordsFn(compile_args(state, ctx, &arguments)?).as_expr())
     }
 }
 
 #[derive(Debug, Clone)]
-struct FindRecordsFn {
-    data: Arc<EnrichmentTable>,
-    condition: BTreeMap<KeyString, expression::Expr>,
-    select: Option<Box<dyn Expression>>,
-    case_sensitive: bool,
-    wildcard: Option<Box<dyn Expression>>,
-}
+struct FindRecordsFn(CompiledArgs);
 
 impl FunctionExpression for FindRecordsFn {
     fn resolve(&self, ctx: &mut Context) -> Resolved {
-        let (conditions, select, wildcard) = resolve_lookup(
-            &self.condition,
-            self.select.as_deref(),
-            self.wildcard.as_deref(),
-            ctx,
-        )?;
-
-        let rows = self
-            .data
-            .find_rows(
-                &conditions,
-                self.case_sensitive,
-                wildcard.as_ref(),
-                select.as_deref(),
-                None,
-            )
-            .map_err(ExpressionError::from)?;
-
+        let rows = self.0.lookup(ctx, None)?;
         Ok(Value::Array(rows.into_iter().map(Value::Object).collect()))
     }
 
