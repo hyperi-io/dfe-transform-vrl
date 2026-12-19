@@ -283,13 +283,11 @@ pub async fn run(
 /// # Errors
 ///
 /// The DLQ cannot be spawned from `config`.
-pub fn with_dead_letter_queue(
-    engine: BatchEngine,
-    config: &DlqConfig,
-) -> crate::Result<(BatchEngine, Dlq)> {
+pub fn with_dead_letter_queue(engine: &BatchEngine, config: &DlqConfig) -> crate::Result<Dlq> {
     let dlq = Dlq::spawn(config, "dfe-transform-vrl", None, CancellationToken::new())
         .map_err(|e| crate::Error::Config(format!("dlq: {e}")))?;
-    Ok((engine.with_dlq(Arc::new(dlq.clone())), dlq))
+    engine.set_dlq(Arc::new(dlq.clone()));
+    Ok(dlq)
 }
 
 /// Start the direct transport's Push listener, armed from its first request.

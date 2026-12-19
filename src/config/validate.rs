@@ -9,7 +9,12 @@
 //! Configuration validation.
 
 use crate::Result;
-use crate::config::loader::{Config, SaslConfig, SaslMechanism};
+use crate::config::loader::{
+    Config, EnrichmentSourceConfig, EnrichmentTableConfig, SaslConfig, SaslMechanism,
+};
+
+/// Shortest gap between two reloads of one enrichment table, in seconds.
+pub const MIN_REFRESH_INTERVAL_SECS: u64 = 60;
 
 impl Config {
     /// Validate the configuration.
@@ -78,6 +83,10 @@ impl Config {
 
         validate_kafka_security(self)?;
 
+        for table in &self.enrichment_tables {
+            validate_refresh(table)?;
+        }
+
         // No transforms.dir or transforms.files is no program yet, which idles
         // (see `work_state`) rather than refusing.
         Ok(())
@@ -102,6 +111,29 @@ impl Config {
             "no VRL program in the transforms this config names",
         )
     }
+}
+
+/// Refuse a `refresh` block the reload task could not honour: an interval under
+/// [`MIN_REFRESH_INTERVAL_SECS`], or any interval on an MMDB table, whose reader
+/// is not swapped on reload.
+fn validate_refresh(table: &EnrichmentTableConfig) -> Result<()> {
+    let Some(refresh) = &table.refresh else {
+        return Ok(());
+    };
+    if refresh.interval_secs < MIN_REFRESH_INTERVAL_SECS {
+        return Err(crate::Error::Validation(format!(
+            "enrichment_tables '{}': refresh.interval_secs must be at least \
+             {MIN_REFRESH_INTERVAL_SECS} (got {})",
+            table.name, refresh.interval_secs
+        )));
+    }
+    if matches!(table.source, Some(EnrichmentSourceConfig::Mmdb { .. })) {
+        return Err(crate::Error::Validation(format!(
+            "enrichment_tables '{}': an mmdb table cannot refresh, so remove its refresh block",
+            table.name
+        )));
+    }
+    Ok(())
 }
 
 fn validate_sasl(prefix: &str, sasl: &SaslConfig) -> Result<()> {
@@ -447,6 +479,55 @@ mod tests {
             config.work_state().reason(),
             Some("no source topics configured")
         );
+    }
+
+    #[test]
+    fn a_refresh_block_the_reload_task_cannot_honour_is_refused() {
+        use crate::config::RefreshConfig;
+
+        let csv = || EnrichmentSourceConfig::File {
+            path: "t.csv".to_string(),
+            format: None,
+        };
+        let mmdb = || EnrichmentSourceConfig::Mmdb {
+            path: "geo.mmdb".to_string(),
+        };
+        let cases = [
+            (csv(), 60, None),
+            (csv(), 3600, None),
+            (csv(), 59, Some("must be at least 60")),
+            (csv(), 0, Some("must be at least 60")),
+            (mmdb(), 3600, Some("an mmdb table cannot refresh")),
+        ];
+        for (source, interval_secs, want_error) in cases {
+            let mut config = minimal_config();
+            config.enrichment_tables = vec![EnrichmentTableConfig {
+                name: "t".to_string(),
+                source: Some(source.clone()),
+                refresh: Some(RefreshConfig { interval_secs }),
+                ..Default::default()
+            }];
+            let got = config.validate();
+            match want_error {
+                None => got.unwrap(),
+                Some(text) => {
+                    let err = got.unwrap_err().to_string();
+                    assert!(
+                        err.contains("'t'") && err.contains(text),
+                        "{source:?}: {err}"
+                    );
+                }
+            }
+        }
+
+        let mut config = minimal_config();
+        config.enrichment_tables = vec![EnrichmentTableConfig {
+            name: "geo".to_string(),
+            source: Some(mmdb()),
+            refresh: None,
+            ..Default::default()
+        }];
+        config.validate().unwrap();
     }
 
     #[test]

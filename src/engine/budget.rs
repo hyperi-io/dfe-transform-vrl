@@ -15,6 +15,9 @@
 //! log to say what was too small.
 //! Reading the limit first turns that into one refusal that names the numbers.
 
+use std::path::PathBuf;
+
+use scalo::memory::UsageSource;
 use tracing::info;
 
 use crate::Result;
@@ -76,24 +79,13 @@ pub fn log_compiled(program_bytes: u64) {
     );
 }
 
-/// Page size the `statm` counts are in. The only targets are Linux x86-64 and
-/// aarch64, both 4 KiB.
-const PAGE_BYTES: u64 = 4096;
-
 /// This process's resident set size in bytes, 0 when it cannot be read.
 ///
-/// `/proc/self/statm` field 2 is resident pages.
+/// `VmRSS` is in kB whatever the kernel's page size.
 fn resident_bytes() -> u64 {
-    let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
-        return 0;
-    };
-    let Some(pages) = statm.split_whitespace().nth(1) else {
-        return 0;
-    };
-    let Ok(pages) = pages.parse::<u64>() else {
-        return 0;
-    };
-    pages * PAGE_BYTES
+    UsageSource::ProcStatus(PathBuf::from("/proc/self"))
+        .read()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

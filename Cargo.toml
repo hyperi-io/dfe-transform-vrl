@@ -62,7 +62,6 @@ scalo = { version = ">=2.14.81, <3", features = [
     "strmatch",
     # The transports register their health here, and /readyz reads it.
     "health",
-    "http-server",
     "logger",
     "memory",
     "metrics",
@@ -124,7 +123,8 @@ rusqlite = { version = ">=0.43.0, <0.44", features = ["bundled"], optional = tru
 tikv-jemallocator = { version = ">=0.8.0, <0.9", optional = true }
 
 # Direct rdkafka for the pgo-driver bin only. The wrapper uses scalo's Kafka transport.
-rdkafka = { version = ">=0.40.0, <0.41", features = ["tokio", "cmake-build"], optional = true }
+# No linking feature: scalo picks the one for the platform, and two must not reach rdkafka-sys.
+rdkafka = { version = ">=0.40.0, <0.41", features = ["tokio"], optional = true }
 
 [features]
 default = []

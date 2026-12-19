@@ -7,8 +7,10 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 use dfe_transform_vrl::engine::compiler::compile_vrl;
-use dfe_transform_vrl::engine::runner::{run_vrl, run_vrl_batch};
+use dfe_transform_vrl::engine::runner::run_vrl;
 use vrl::value::Value;
+
+use crate::batch::run_vrl_batch;
 
 fn compile(source: &str) -> vrl::compiler::Program {
     compile_vrl(source, None).unwrap().program
