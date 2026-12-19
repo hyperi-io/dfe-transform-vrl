@@ -145,6 +145,11 @@ fn compile_args(
         .unwrap_or(true);
     let wildcard = arguments.optional("wildcard");
 
+    // A lookup that ignores case reads the table by its folded keys.
+    if !case_sensitive {
+        data.fold_keys();
+    }
+
     Ok(CompiledArgs {
         data,
         condition,

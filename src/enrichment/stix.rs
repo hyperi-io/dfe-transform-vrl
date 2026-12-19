@@ -15,11 +15,17 @@
 
 use std::sync::Arc;
 
+use scalo::grippo::ip::IpNetwork;
 use serde::Deserialize;
 use vrl::value::{KeyString, ObjectMap, Value};
 
 use crate::enrichment::loader::LoadedTable;
+use crate::enrichment::rows::Networks;
 use crate::enrichment::table::{CompactKey, RowMap};
+
+/// The column that holds an indicator's value, which an address lookup pins
+/// to find the CIDR indicators that hold the address.
+pub const INDICATOR_COLUMN: &str = "indicator";
 
 // ---------------------------------------------------------------------------
 // STIX 2.1 model (minimal -- just what we need for indicator extraction)
@@ -99,6 +105,7 @@ pub fn materialise_stix(
 
     let mut rows = RowMap::default();
     let mut columns: Vec<KeyString> = Vec::new();
+    let mut networks: Vec<(IpNetwork, Arc<ObjectMap>)> = Vec::new();
     let mut unsupported: usize = 0;
 
     for obj in &bundle.objects {
@@ -115,12 +122,16 @@ pub fn materialise_stix(
             continue;
         };
 
+        let network = cidr_network(comparison.path, &comparison.value);
         let mut row = ObjectMap::new();
         row.insert(
             KeyString::from("indicator_type"),
             Value::from(indicator_type(comparison.path)),
         );
-        row.insert(KeyString::from("indicator"), Value::from(comparison.value));
+        row.insert(
+            KeyString::from(INDICATOR_COLUMN),
+            Value::from(comparison.value),
+        );
 
         if let Some(ref name) = obj.name {
             row.insert(KeyString::from("name"), Value::from(name.as_str()));
@@ -167,7 +178,11 @@ pub fn materialise_stix(
         crate::enrichment::loader::union_columns(&mut columns, &row);
 
         let key = CompactKey::from_row(&row, key_columns);
-        rows.entry(key).or_default().push(Arc::new(row));
+        let row = Arc::new(row);
+        if let Some(network) = network {
+            networks.push((network, Arc::clone(&row)));
+        }
+        rows.entry(key).or_default().push(row);
     }
 
     if unsupported > 0 {
@@ -178,7 +193,19 @@ pub fn materialise_stix(
         );
     }
 
-    Ok(LoadedTable { rows, columns })
+    Ok(LoadedTable {
+        rows,
+        columns,
+        networks: Networks::new(INDICATOR_COLUMN, networks),
+    })
+}
+
+/// The network an IPv4 or IPv6 indicator names when its value is in CIDR
+/// notation, such as `10.0.0.0/8`. A bare address is an exact-text row.
+fn cidr_network(path: &str, value: &str) -> Option<IpNetwork> {
+    matches!(indicator_type(path), "ipv4" | "ipv6")
+        .then(|| IpNetwork::parse(value.as_bytes()).ok())
+        .flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -254,29 +281,35 @@ fn indicator_type(path: &str) -> &'static str {
     }
 }
 
-/// Extract TLP level from STIX marking definition references.
-///
-/// Standard TLP marking definition IDs:
-/// - `marking-definition--613f2e26-407d-48c7-9eca-b8e91df99dc9` = TLP:WHITE
-/// - `marking-definition--34098fce-860f-48ae-8e50-ebd3cc5e41da` = TLP:GREEN
-/// - `marking-definition--f88d31f6-486f-44da-b317-01333bde0b82` = TLP:AMBER
-/// - `marking-definition--5e57c739-391a-4eb3-b6be-7d15ca92d5ed` = TLP:RED
+/// The marking definitions STIX 2.1 defines for TLP, by their full id.
+const TLP_MARKINGS: [(&str, &str); 4] = [
+    (
+        "marking-definition--613f2e26-407d-48c7-9eca-b8e91df99dc9",
+        "white",
+    ),
+    (
+        "marking-definition--34098fce-860f-48ae-8e50-ebd3cc5e41da",
+        "green",
+    ),
+    (
+        "marking-definition--f88d31f6-486f-44da-b317-01333bde0b82",
+        "amber",
+    ),
+    (
+        "marking-definition--5e57c739-391a-4eb3-b6be-7d15ca92d5ed",
+        "red",
+    ),
+];
+
+/// Extract the TLP level from STIX marking definition references: the first
+/// reference that is one of the four TLP marking definition ids.
 fn extract_tlp_from_markings(markings: &[String]) -> Option<&'static str> {
-    for marking in markings {
-        if marking.contains("613f2e26") {
-            return Some("white");
-        }
-        if marking.contains("34098fce") {
-            return Some("green");
-        }
-        if marking.contains("f88d31f6") {
-            return Some("amber");
-        }
-        if marking.contains("5e57c739") {
-            return Some("red");
-        }
-    }
-    None
+    markings.iter().find_map(|marking| {
+        TLP_MARKINGS
+            .iter()
+            .find(|(id, _)| marking == id)
+            .map(|(_, level)| *level)
+    })
 }
 
 #[cfg(test)]
@@ -577,6 +610,181 @@ mod tests {
 
         let markings: Vec<String> = vec![];
         assert_eq!(extract_tlp_from_markings(&markings), None);
+    }
+
+    /// Only a TLP marking definition's whole id is a TLP level: an id that
+    /// shares its first eight characters with one, or a TLP id as part of a
+    /// longer string, is some other marking.
+    #[test]
+    fn tlp_needs_the_whole_marking_id() {
+        let levels = [
+            ("613f2e26-407d-48c7-9eca-b8e91df99dc9", "white"),
+            ("34098fce-860f-48ae-8e50-ebd3cc5e41da", "green"),
+            ("f88d31f6-486f-44da-b317-01333bde0b82", "amber"),
+            ("5e57c739-391a-4eb3-b6be-7d15ca92d5ed", "red"),
+        ];
+        for (uuid, level) in levels {
+            let whole = format!("marking-definition--{uuid}");
+            assert_eq!(extract_tlp_from_markings(&[whole.clone()]), Some(level));
+
+            let lookalike = format!(
+                "marking-definition--{}-0000-0000-0000-000000000000",
+                &uuid[..8]
+            );
+            let longer = format!("x-{whole}");
+            let statement = format!(
+                "marking-definition--00000000-0000-4000-8000-{}",
+                &uuid[..12]
+            );
+            for other in [lookalike, longer, statement] {
+                assert_eq!(extract_tlp_from_markings(&[other.clone()]), None, "{other}");
+            }
+        }
+
+        // The first reference that is a TLP level wins, whatever comes before it.
+        let markings = vec![
+            "marking-definition--00000000-0000-4000-8000-000000000000".to_string(),
+            "marking-definition--34098fce-860f-48ae-8e50-ebd3cc5e41da".to_string(),
+            "marking-definition--5e57c739-391a-4eb3-b6be-7d15ca92d5ed".to_string(),
+        ];
+        assert_eq!(extract_tlp_from_markings(&markings), Some("green"));
+    }
+
+    /// An indicator in CIDR notation is a network, and a bare address, a
+    /// domain or an unparseable network is not.
+    #[test]
+    fn only_a_cidr_ip_indicator_is_a_network() {
+        let cases = [
+            ("ipv4-addr:value", "10.0.0.0/8", true),
+            ("ipv6-addr:value", "2001:db8::/32", true),
+            ("ipv4-addr:value", "10.1.2.3", false),
+            ("ipv4-addr:value", "10.0.0.0/33", false),
+            ("ipv4-addr:value", "not-a-network/8", false),
+            ("domain-name:value", "10.0.0.0/8", false),
+        ];
+        for (path, value, network) in cases {
+            assert_eq!(
+                cidr_network(path, value).is_some(),
+                network,
+                "{path} {value}"
+            );
+        }
+    }
+
+    /// A bundle of indicators: two networks, a bare address, a network under a
+    /// domain's path and an IPv6 network.
+    fn network_bundle() -> Vec<u8> {
+        let indicator = |id: u32, pattern: &str, confidence: u32| {
+            serde_json::json!({
+                "type": "indicator",
+                "id": format!("indicator--{id}"),
+                "pattern": pattern,
+                "confidence": confidence,
+            })
+        };
+        serde_json::to_vec(&serde_json::json!({
+            "type": "bundle",
+            "objects": [
+                indicator(1, "[ipv4-addr:value = '10.0.0.0/8']", 10),
+                indicator(2, "[ipv4-addr:value = '10.1.0.0/16']", 20),
+                indicator(3, "[ipv4-addr:value = '192.0.2.7']", 30),
+                indicator(4, "[domain-name:value = '10.0.0.0/8']", 40),
+                indicator(5, "[ipv6-addr:value = '2001:db8::/32']", 50),
+            ],
+        }))
+        .unwrap()
+    }
+
+    /// The `confidence` of every row an address lookup returns, sorted.
+    fn confidences(
+        table: &crate::enrichment::EnrichmentTable,
+        conditions: &[(&str, &str)],
+    ) -> Vec<i64> {
+        use crate::enrichment::table::Condition;
+
+        let conditions: Vec<Condition> = conditions
+            .iter()
+            .map(|(field, value)| Condition::Equals {
+                field: KeyString::from(*field),
+                value: Value::from(*value),
+            })
+            .collect();
+        let mut found: Vec<i64> = table
+            .find_rows(&conditions, true, None, None, None)
+            .unwrap()
+            .iter()
+            .map(|row| row.get("confidence").and_then(Value::as_integer).unwrap())
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
+    fn network_table(key_columns: &[&str]) -> crate::enrichment::EnrichmentTable {
+        let key_columns: Vec<String> = key_columns.iter().map(ToString::to_string).collect();
+        let loaded = materialise_stix(&network_bundle(), "threats", &key_columns).unwrap();
+        crate::enrichment::EnrichmentTable::new_hashmap(
+            "threats",
+            crate::enrichment::rows::Rows::new(loaded.rows, loaded.networks),
+            key_columns,
+            None,
+            None,
+            Arc::default(),
+            Arc::from(loaded.columns),
+        )
+    }
+
+    /// An address finds every indicator whose network holds it, as well as an
+    /// indicator for the address itself, and the other conditions still hold.
+    #[test]
+    fn an_address_finds_the_indicators_whose_network_holds_it() {
+        let table = network_table(&["indicator"]);
+        let cases: [(&[(&str, &str)], &[i64]); 10] = [
+            (&[("indicator", "10.1.2.3")], &[10, 20]),
+            (&[("indicator", "10.9.9.9")], &[10]),
+            (&[("indicator", "11.0.0.1")], &[]),
+            (&[("indicator", "192.0.2.7")], &[30]),
+            (&[("indicator", "192.0.2.8")], &[]),
+            (&[("indicator", "2001:db8::1")], &[50]),
+            (&[("indicator", "2001:db9::1")], &[]),
+            // The network's own text is still an exact lookup, and it is also the
+            // text of indicator 4, a domain.
+            (&[("indicator", "10.0.0.0/8")], &[10, 40]),
+            (
+                &[("indicator", "10.0.0.0/8"), ("indicator_type", "ipv4")],
+                &[10],
+            ),
+            // Another condition still has to hold: indicator 4 sits under a domain path.
+            (
+                &[("indicator", "10.1.2.3"), ("indicator_type", "ipv4")],
+                &[10, 20],
+            ),
+        ];
+        for (conditions, want) in cases {
+            assert_eq!(confidences(&table, conditions), want, "{conditions:?}");
+        }
+        assert!(
+            confidences(
+                &table,
+                &[("indicator", "10.1.2.3"), ("indicator_type", "ipv6")]
+            )
+            .is_empty()
+        );
+        assert!(confidences(&table, &[("indicator", "not an address")]).is_empty());
+    }
+
+    /// Without the indicator column among the key columns the lookup scans,
+    /// and finds the same rows.
+    #[test]
+    fn a_network_lookup_does_not_need_the_indicator_to_be_the_key() {
+        let table = network_table(&["indicator_type"]);
+        assert_eq!(confidences(&table, &[("indicator", "10.1.2.3")]), [10, 20]);
+        assert_eq!(
+            confidences(
+                &table,
+                &[("indicator_type", "ipv4"), ("indicator", "10.1.2.3")]
+            ),
+            [10, 20]
+        );
     }
 
     #[test]

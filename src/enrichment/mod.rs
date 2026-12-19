@@ -19,6 +19,7 @@
 pub mod loader;
 pub mod refresh;
 pub mod registry;
+pub mod rows;
 pub mod stix;
 pub mod table;
 pub mod vrl_functions;

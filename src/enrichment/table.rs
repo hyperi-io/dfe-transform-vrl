@@ -12,6 +12,8 @@ use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use vrl::value::{KeyString, ObjectMap, Value};
 
+use crate::enrichment::rows::Rows;
+
 /// Materialised rows of a hash-map-backed table.
 ///
 /// A key maps to *every* row carrying it, not just the last one loaded --
@@ -106,6 +108,23 @@ impl CompactKey {
     /// condition, which is the only case the index can answer. Any other
     /// condition shape falls back to a scan.
     pub fn from_conditions(conditions: &[Condition], key_columns: &[String]) -> Option<Self> {
+        Self::from_conditions_as(conditions, key_columns, KeyCase::Exact)
+    }
+
+    /// [`from_conditions`](Self::from_conditions) with each text value folded to
+    /// lower case, to find the bucket of the folded index.
+    pub fn from_conditions_folded(
+        conditions: &[Condition],
+        key_columns: &[String],
+    ) -> Option<Self> {
+        Self::from_conditions_as(conditions, key_columns, KeyCase::Folded)
+    }
+
+    fn from_conditions_as(
+        conditions: &[Condition],
+        key_columns: &[String],
+        case: KeyCase,
+    ) -> Option<Self> {
         if key_columns.is_empty() {
             return None;
         }
@@ -124,10 +143,7 @@ impl CompactKey {
             }
             first = false;
 
-            match value.as_bytes() {
-                Some(b) => buf.extend_from_slice(b),
-                None => buf.extend_from_slice(format!("{value}").as_bytes()),
-            }
+            push_key_value(&mut buf, value, case);
         }
 
         Some(Self(buf.into_boxed_slice()))
@@ -138,6 +154,15 @@ impl CompactKey {
     /// Infallible: columns absent from `row` contribute empty bytes.
     /// Intended for index-build time when loading table rows.
     pub fn from_row(row: &ObjectMap, key_columns: &[String]) -> Self {
+        Self::from_row_as(row, key_columns, KeyCase::Exact)
+    }
+
+    /// [`from_row`](Self::from_row) with each text value folded to lower case.
+    pub fn from_row_folded(row: &ObjectMap, key_columns: &[String]) -> Self {
+        Self::from_row_as(row, key_columns, KeyCase::Folded)
+    }
+
+    fn from_row_as(row: &ObjectMap, key_columns: &[String], case: KeyCase) -> Self {
         let mut buf: Vec<u8> = Vec::new();
         let mut first = true;
 
@@ -150,10 +175,7 @@ impl CompactKey {
             first = false;
 
             if let Some(value) = row.get(&key) {
-                match value.as_bytes() {
-                    Some(b) => buf.extend_from_slice(b),
-                    None => buf.extend_from_slice(format!("{value}").as_bytes()),
-                }
+                push_key_value(&mut buf, value, case);
             }
             // Missing column -> contributes empty bytes (separator still written)
         }
@@ -167,6 +189,26 @@ impl CompactKey {
     }
 }
 
+/// Whether a key keeps the case of its text values or folds them to lower case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyCase {
+    Exact,
+    Folded,
+}
+
+/// Append one column's value to a key. Text folds to lower case when `case`
+/// says so, exactly as a case-insensitive comparison reads it: UTF-8 through
+/// `str::to_lowercase`, and bytes that are not UTF-8 as they are.
+fn push_key_value(buf: &mut Vec<u8>, value: &Value, case: KeyCase) {
+    match value.as_bytes() {
+        Some(bytes) => match (case, std::str::from_utf8(bytes)) {
+            (KeyCase::Folded, Ok(text)) => buf.extend_from_slice(text.to_lowercase().as_bytes()),
+            _ => buf.extend_from_slice(bytes),
+        },
+        None => buf.extend_from_slice(format!("{value}").as_bytes()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // TableData
 // ---------------------------------------------------------------------------
@@ -174,7 +216,7 @@ impl CompactKey {
 /// Storage backend for an enrichment table.
 pub enum TableData {
     /// Lock-free hash-map backed by `ArcSwap` for zero-downtime hot-reload.
-    HashMap(ArcSwap<RowMap>),
+    HashMap(ArcSwap<Rows>),
 
     /// `GeoIP2` `MaxMind` database reader (requires `enrichment-mmdb` feature).
     #[cfg(feature = "enrichment-mmdb")]
@@ -192,8 +234,27 @@ struct Lookup<'a> {
 
 impl Lookup<'_> {
     /// The selected fields of up to `limit` rows that satisfy every condition.
-    fn collect<'r>(&self, rows: impl Iterator<Item = &'r Arc<ObjectMap>>) -> Vec<ObjectMap> {
-        rows.filter(|row| row_matches(row, self.conditions, self.case_sensitive, self.wildcard))
+    ///
+    /// `networked` are the rows whose network holds the looked-up address, in
+    /// the column `networks_column`: their text is a network, not the address,
+    /// so every condition but the one on that column must hold.
+    fn collect<'r>(
+        &self,
+        rows: impl Iterator<Item = &'r Arc<ObjectMap>>,
+        networked: impl Iterator<Item = &'r Arc<ObjectMap>>,
+        networks_column: &str,
+    ) -> Vec<ObjectMap> {
+        let matches = |row: &ObjectMap, skip: Option<&str>| {
+            row_matches(
+                row,
+                self.conditions,
+                self.case_sensitive,
+                self.wildcard,
+                skip,
+            )
+        };
+        rows.filter(|row| matches(row, None))
+            .chain(networked.filter(|row| matches(row, Some(networks_column))))
             .take(self.limit)
             .map(|row| select_fields(row, self.select))
             .collect()
@@ -236,24 +297,34 @@ impl TableData {
         match self {
             Self::HashMap(swap) => {
                 let guard = swap.load();
-                // The index is keyed on exact bytes, so it can only answer a
-                // case-sensitive lookup with no wildcard: a case fold or a
-                // wildcard value would land in a different bucket.
-                let indexed = (case_sensitive && wildcard.is_none())
-                    .then(|| CompactKey::from_conditions(conditions, key_columns))
-                    .flatten();
-
-                // The index narrows to one bucket. The bucket's rows still go
-                // through the full condition test, because a condition outside
-                // the key columns is not encoded in the key.
-                Ok(indexed.map_or_else(
-                    || lookup.collect(guard.values().flatten()),
-                    |key| {
-                        guard
-                            .get(&key)
-                            .map_or_else(Vec::new, |rows| lookup.collect(rows.iter()))
-                    },
-                ))
+                // The index narrows to one bucket, on the exact key or on the
+                // folded one for a case-insensitive lookup. A wildcard value
+                // would land in a different bucket, so it scans. The bucket's
+                // rows still go through the full condition test, because a
+                // condition outside the key columns is not encoded in the key.
+                let bucket = if wildcard.is_some() {
+                    None
+                } else if case_sensitive {
+                    CompactKey::from_conditions(conditions, key_columns)
+                        .map(|key| guard.exact().get(&key))
+                } else {
+                    CompactKey::from_conditions_folded(conditions, key_columns)
+                        .map(|key| guard.folded(key_columns).get(&key))
+                };
+                let networks = guard.networks();
+                let networked = networks.holding(conditions);
+                Ok(match bucket {
+                    Some(rows) => lookup.collect(
+                        rows.map_or(&[][..], Vec::as_slice).iter(),
+                        networked,
+                        networks.column(),
+                    ),
+                    None => lookup.collect(
+                        guard.exact().values().flatten(),
+                        networked,
+                        networks.column(),
+                    ),
+                })
             }
 
             #[cfg(feature = "enrichment-mmdb")]
@@ -264,7 +335,7 @@ impl TableData {
     /// Number of records in the table (approximate for MMDB).
     pub fn len(&self) -> usize {
         match self {
-            Self::HashMap(swap) => swap.load().values().map(Vec::len).sum(),
+            Self::HashMap(swap) => swap.load().exact().values().map(Vec::len).sum(),
             #[cfg(feature = "enrichment-mmdb")]
             Self::Mmdb(_) => 0, // MMDB has no simple record count API
         }
@@ -311,7 +382,7 @@ impl EnrichmentTable {
     /// Construct a hash-map-backed table with the given key columns.
     pub fn new_hashmap(
         name: &str,
-        rows: RowMap,
+        rows: impl Into<Rows>,
         key_columns: Vec<String>,
         source_config: Option<crate::config::EnrichmentSourceConfig>,
         refresh_config: Option<crate::config::RefreshConfig>,
@@ -320,7 +391,7 @@ impl EnrichmentTable {
     ) -> Self {
         Self {
             name: Arc::from(name),
-            data: TableData::HashMap(ArcSwap::from_pointee(rows)),
+            data: TableData::HashMap(ArcSwap::from_pointee(rows.into())),
             key_columns: Some(key_columns.into()),
             source_config,
             refresh_config,
@@ -473,7 +544,7 @@ impl EnrichmentTable {
     pub fn estimated_bytes(&self) -> u64 {
         match &self.data {
             TableData::HashMap(swap) => {
-                crate::enrichment::loader::estimate_table_bytes(&swap.load())
+                crate::enrichment::loader::estimate_table_bytes(swap.load().exact())
             }
             #[cfg(feature = "enrichment-mmdb")]
             TableData::Mmdb(_) => 0, // MMDB size not easily estimated
@@ -490,14 +561,32 @@ impl EnrichmentTable {
     /// # Errors
     ///
     /// Returns [`SwapError`] when the table is not hash-map-backed.
-    pub fn swap_hashmap(&self, new_rows: RowMap) -> Result<(), SwapError> {
+    pub fn swap_hashmap(&self, new_rows: impl Into<Rows>) -> Result<(), SwapError> {
         match &self.data {
             TableData::HashMap(swap) => {
-                swap.store(Arc::new(new_rows));
+                let rows: Rows = new_rows.into();
+                // A table that has been read by its folded keys stays indexed
+                // that way, built here with the reload and not on a lookup.
+                if swap.load().is_folded() {
+                    rows.folded(self.key_columns.as_deref().unwrap_or(&[]));
+                }
+                swap.store(Arc::new(rows));
                 Ok(())
             }
             #[cfg(feature = "enrichment-mmdb")]
             TableData::Mmdb(_) => Err(SwapError::NotHashMap),
+        }
+    }
+}
+
+impl EnrichmentTable {
+    /// Index the table by its key columns folded to lower case now, so a
+    /// program that looks it up ignoring case never builds the index on a
+    /// lookup, and each reload builds it with the new rows.
+    pub fn fold_keys(&self) {
+        if let TableData::HashMap(swap) = &self.data {
+            swap.load()
+                .folded(self.key_columns.as_deref().unwrap_or(&[]));
         }
     }
 }
@@ -539,22 +628,26 @@ fn row_matches(
     conditions: &[Condition],
     case_sensitive: bool,
     wildcard: Option<&Value>,
+    skip_field: Option<&str>,
 ) -> bool {
-    conditions.iter().all(|condition| match condition {
-        Condition::Equals { field, value } => row.get(field.as_str()).is_some_and(|cell| {
-            values_equal(cell, value, case_sensitive)
-                || wildcard.is_some_and(|w| values_equal(cell, w, case_sensitive))
-        }),
-        Condition::BetweenDates { field, from, to } => {
-            matches!(row.get(field.as_str()), Some(Value::Timestamp(ts)) if from <= ts && ts <= to)
-        }
-        Condition::FromDate { field, from } => {
-            matches!(row.get(field.as_str()), Some(Value::Timestamp(ts)) if from <= ts)
-        }
-        Condition::ToDate { field, to } => {
-            matches!(row.get(field.as_str()), Some(Value::Timestamp(ts)) if ts <= to)
-        }
-    })
+    conditions
+        .iter()
+        .filter(|condition| skip_field != Some(condition.field().as_str()))
+        .all(|condition| match condition {
+            Condition::Equals { field, value } => row.get(field.as_str()).is_some_and(|cell| {
+                values_equal(cell, value, case_sensitive)
+                    || wildcard.is_some_and(|w| values_equal(cell, w, case_sensitive))
+            }),
+            Condition::BetweenDates { field, from, to } => {
+                matches!(row.get(field.as_str()), Some(Value::Timestamp(ts)) if from <= ts && ts <= to)
+            }
+            Condition::FromDate { field, from } => {
+                matches!(row.get(field.as_str()), Some(Value::Timestamp(ts)) if from <= ts)
+            }
+            Condition::ToDate { field, to } => {
+                matches!(row.get(field.as_str()), Some(Value::Timestamp(ts)) if ts <= to)
+            }
+        })
 }
 
 /// Compare a table cell against a condition value.
@@ -710,6 +803,134 @@ mod tests {
 
     fn field(row: &ObjectMap, key: &str) -> Option<Value> {
         row.get(key).cloned()
+    }
+
+    // -----------------------------------------------------------------------
+    // Case-insensitive lookups on the folded key index
+    // -----------------------------------------------------------------------
+
+    /// The rows a case-insensitive lookup returns when the folded index
+    /// answers it, against the scan the same lookup falls back to with a
+    /// wildcard that matches nothing: the index may only narrow, never change, the answer.
+    #[test]
+    fn the_folded_index_answers_a_case_insensitive_lookup_as_a_scan_does() {
+        let names = [
+            "ABC",
+            "abc",
+            "Abc",
+            "abd",
+            "Straße",
+            "STRASSE",
+            "straße",
+            "İstanbul",
+            "istanbul",
+            "ΣΑΣ",
+            "σας",
+            "ὈΔΥΣΣΕΎΣ",
+            "",
+        ];
+        let rows: Vec<ObjectMap> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                make_row(&[
+                    ("k", bytes_value(name)),
+                    ("n", Value::Integer(i64::try_from(i).unwrap())),
+                ])
+            })
+            .collect();
+        let table = make_hashmap_table("t", vec!["k".to_string()], rows);
+        let never = bytes_value("\u{0}never-a-cell");
+
+        let sorted = |mut found: Vec<ObjectMap>| {
+            found.sort_by_key(|row| format!("{:?}", row.get("n")));
+            found
+        };
+        let probes = names
+            .iter()
+            .map(ToString::to_string)
+            .chain(["aBC", "STRASSE", "straSSe", "ISTANBUL", "σΑΣ", "nothing"].map(String::from));
+        for probe in probes {
+            let conditions = eq(&[("k", bytes_value(&probe))]);
+            let indexed = table
+                .find_rows(&conditions, false, None, None, None)
+                .unwrap();
+            let scanned = table
+                .find_rows(&conditions, false, Some(&never), None, None)
+                .unwrap();
+            assert_eq!(sorted(indexed), sorted(scanned), "{probe:?}");
+        }
+
+        let found = find_ignoring_case(&table, "aBC");
+        assert_eq!(found, 3, "ABC, abc and Abc");
+    }
+
+    fn find_ignoring_case(table: &EnrichmentTable, key: &str) -> usize {
+        table
+            .find_rows(&eq(&[("k", bytes_value(key))]), false, None, None, None)
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn the_folded_index_folds_each_column_of_a_composite_key() {
+        let table = make_hashmap_table(
+            "t",
+            vec!["a".to_string(), "b".to_string()],
+            vec![
+                make_row(&[("a", bytes_value("AU")), ("b", bytes_value("Sydney"))]),
+                make_row(&[("a", bytes_value("au")), ("b", bytes_value("MELBOURNE"))]),
+                make_row(&[("a", bytes_value("US")), ("b", bytes_value("sydney"))]),
+            ],
+        );
+        let found = |a: &str, b: &str| {
+            table
+                .find_rows(
+                    &eq(&[("a", bytes_value(a)), ("b", bytes_value(b))]),
+                    false,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .len()
+        };
+        assert_eq!(found("au", "SYDNEY"), 1);
+        assert_eq!(found("AU", "melbourne"), 1);
+        assert_eq!(found("us", "Sydney"), 1);
+        assert_eq!(found("au", "us"), 0);
+    }
+
+    /// A reload of a table a program looks up ignoring case builds the folded
+    /// index with the new rows, so the next lookup waits for no build.
+    #[test]
+    fn a_reload_rebuilds_the_folded_index_of_a_table_read_by_it() {
+        let row = |k: &str| make_row(&[("k", bytes_value(k))]);
+        let folded_now = |table: &EnrichmentTable| match &table.data {
+            TableData::HashMap(swap) => swap.load().is_folded(),
+            #[cfg(feature = "enrichment-mmdb")]
+            TableData::Mmdb(_) => false,
+        };
+        let reload = |table: &EnrichmentTable, k: &str| {
+            let mut rows = RowMap::default();
+            let row = Arc::new(row(k));
+            rows.entry(CompactKey::from_row(&row, &["k".to_string()]))
+                .or_default()
+                .push(row);
+            table.swap_hashmap(rows).unwrap();
+        };
+
+        let untouched = make_hashmap_table("t", vec!["k".to_string()], vec![row("Old")]);
+        reload(&untouched, "New");
+        assert!(!folded_now(&untouched), "no program asked for it");
+
+        let table = make_hashmap_table("t", vec!["k".to_string()], vec![row("Old")]);
+        table.fold_keys();
+        assert!(folded_now(&table));
+        reload(&table, "New");
+        assert!(folded_now(&table), "built with the reload");
+        assert_eq!(find_ignoring_case(&table, "NEW"), 1);
+        assert_eq!(find_ignoring_case(&table, "old"), 0);
     }
 
     // -----------------------------------------------------------------------
@@ -1400,6 +1621,7 @@ mod tests {
             &row,
             &eq(&[("a", bytes_value("1"))]),
             true,
+            None,
             None
         ));
     }
@@ -1411,6 +1633,7 @@ mod tests {
             &row,
             &eq(&[("a", bytes_value("X"))]),
             true,
+            None,
             None
         ));
     }
@@ -1418,7 +1641,16 @@ mod tests {
     #[test]
     fn row_matches_empty_condition() {
         let row = make_row(&[("a", bytes_value("1"))]);
-        assert!(row_matches(&row, &[], true, None));
+        assert!(row_matches(&row, &[], true, None, None));
+    }
+
+    #[test]
+    fn row_matches_skips_the_named_field() {
+        let row = make_row(&[("a", bytes_value("1")), ("b", bytes_value("2"))]);
+        let conditions = eq(&[("a", bytes_value("X")), ("b", bytes_value("2"))]);
+        assert!(!row_matches(&row, &conditions, true, None, None));
+        assert!(row_matches(&row, &conditions, true, None, Some("a")));
+        assert!(!row_matches(&row, &conditions, true, None, Some("b")));
     }
 
     #[test]
@@ -1428,6 +1660,7 @@ mod tests {
             &row,
             &eq(&[("a", bytes_value("1"))]),
             true,
+            None,
             None
         ));
     }

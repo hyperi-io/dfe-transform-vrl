@@ -21,6 +21,7 @@ use tracing::{error, info};
 use crate::config::EnrichmentSourceConfig;
 use crate::enrichment::loader;
 use crate::enrichment::registry::EnrichmentRegistry;
+use crate::enrichment::rows::Rows;
 use crate::metrics::TransformMetrics;
 
 /// Spawn background refresh tasks for all tables that have refresh config.
@@ -122,7 +123,7 @@ fn reload_table(
                     metrics.record_enrichment_reload(table_name, elapsed, false);
                     return;
                 }
-                if let Err(e) = table.swap_hashmap(new_data.rows) {
+                if let Err(e) = table.swap_hashmap(Rows::new(new_data.rows, new_data.networks)) {
                     error!(table = %table_name, error = %e, "enrichment swap failed");
                     metrics.record_enrichment_reload(table_name, elapsed, false);
                     return;

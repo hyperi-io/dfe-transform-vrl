@@ -16,6 +16,7 @@ use tracing::info;
 
 use crate::config::{EnrichmentSourceConfig, EnrichmentTableConfig};
 use crate::enrichment::loader;
+use crate::enrichment::rows::Rows;
 use crate::enrichment::table::EnrichmentTable;
 
 /// Collection of named enrichment tables.
@@ -140,7 +141,7 @@ fn load_table_from_source(
                 loader::load_from_source(source, &config.name, &config.key_columns, &schema)?;
             Ok(EnrichmentTable::new_hashmap(
                 &config.name,
-                loaded.rows,
+                Rows::new(loaded.rows, loaded.networks),
                 config.key_columns.clone(),
                 Some(source.clone()),
                 config.refresh.clone(),

@@ -974,7 +974,6 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
- "csv",
  "figment",
  "metrics",
  "regex-syntax",
