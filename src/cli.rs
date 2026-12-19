@@ -83,22 +83,12 @@ impl ServiceApp for App {
     }
 
     fn load_config(&self, path: Option<&str>) -> Result<Config, CliError> {
-        // Seed scalo's cascade. While `try_get()` is None every runtime
-        // `from_cascade()` -- metrics.* (address, otel.*), logger.*, scaling.*,
-        // worker_pool.*, batch_processing.*, self_regulation.*,
-        // version_check.*, otel_tracing.* -- resolves to its hard-coded
-        // default, and no env var moves it. `to_config_options` hands it the `--config` file as
-        // its settings layer. Must run before the logger and the ServiceRuntime.
-        if let Err(e) = scalo::config::setup(self.common.to_config_options(self.env_prefix())) {
-            // The cascade is a OnceLock. A second load keeps the first seed.
-            debug!(error = %e, "scalo config cascade already seeded");
-        }
-
-        let config =
-            Config::load(path).map_err(|e| CliError::Config(format!("failed to load: {e}")))?;
+        let config = scalo::config::load_typed::<Config>(path, ENV_PREFIX)
+            .map_err(|e| CliError::Config(format!("failed to load: {e}")))?;
         config
             .validate()
             .map_err(|e| CliError::Config(format!("validation failed: {e}")))?;
+        config.register_sections();
         Ok(config)
     }
 
@@ -106,7 +96,6 @@ impl ServiceApp for App {
     /// before the idle gate, so an idle pipeline reports it too.
     fn on_config_loaded(&self, config: &Config) {
         config.warn_inert_settings();
-        crate::config::warn_unreachable_scalo_settings(self.common.config.as_deref());
     }
 
     /// Not ready until `run_service` installs the pipeline's check.
@@ -356,9 +345,7 @@ async fn run_transform_service(
     );
 
     // Config reloader: file polling + SIGHUP -> reload hot-config subset
-    let resolved_config_path = config_path
-        .map(PathBuf::from)
-        .or_else(|| crate::config::working_dir_config_file().map(PathBuf::from));
+    let resolved_config_path = config_path.map(PathBuf::from);
 
     let _reloader_handle = {
         let reload_path = resolved_config_path.clone();
@@ -372,10 +359,14 @@ async fn run_transform_service(
             },
             hot_config.clone(),
             move || {
-                let full = Config::load(reload_path.as_ref().and_then(|p| p.to_str()))
-                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+                let full = scalo::config::load_typed::<Config>(
+                    reload_path.as_ref().and_then(|p| p.to_str()),
+                    ENV_PREFIX,
+                )
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
                 full.validate()
                     .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+                full.register_sections();
                 Ok(HotConfig::from_config(&full))
             },
             |hot| {
@@ -624,7 +615,7 @@ mod tests {
     #[test]
     fn load_config_missing_path_returns_file_not_found() {
         // GH issue #9: explicit `--config <path>` MUST fail-fast with a
-        // clear "file not found" error when the file doesn't exist. The
+        // clear "no such file" error when the file doesn't exist. The
         // previous behaviour (silent fallback to defaults) hid mount-path
         // typos and surfaced as misleading
         // "sink.topic must not be empty" several stages later.
@@ -633,8 +624,8 @@ mod tests {
         let err = result.expect_err("missing --config path must error");
         let msg = err.to_string();
         assert!(
-            msg.contains("config file not found"),
-            "error must say 'config file not found', got: {msg}"
+            msg.contains("No such file"),
+            "error must say the file is missing, got: {msg}"
         );
         assert!(
             msg.contains("/nonexistent/path/config.yaml"),

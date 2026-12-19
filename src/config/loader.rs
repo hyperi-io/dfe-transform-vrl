@@ -9,18 +9,14 @@
 //! Configuration structures and loading.
 //!
 //! Big-dial config schema for Kafka source/sink (wrapper-controlled), VRL
-//! transform files and enrichment tables. scalo's own sections are not in here
-//! -- see [`SCALO_CASCADE_SECTIONS`].
+//! transform files and enrichment tables. scalo's own sections are not in here:
+//! scalo's cascade reads them from the same file.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use scalo::SensitiveString;
 use scalo::transport::AcknowledgementsConfig;
 use serde::{Deserialize, Serialize};
-use tracing::debug;
-
-use crate::Result;
 
 /// SASL authentication for Kafka.
 ///
@@ -151,10 +147,7 @@ fn removed_key_file<'de, D: serde::Deserializer<'de>>(
 /// `worker_pool`, `batch_processing`, `self_regulation`, `version_check`,
 /// `otel_tracing` --
 /// may sit beside them: scalo's cascade reads the same file as its settings
-/// layer, and its env layer outranks the file. [`SCALO_CASCADE_SECTIONS`] lists
-/// them, and [`warn_unreachable_scalo_settings`] warns for one in a
-/// working-directory `config.yaml` read without `--config`, which scalo never
-/// sees.
+/// layer, and its env layer outranks the file.
 ///
 /// ## Requires pod restart (bound at startup)
 ///
@@ -505,114 +498,6 @@ pub struct TransformConfig {
 }
 
 // =============================================================================
-// scalo's own config sections
-// =============================================================================
-
-/// Top-level sections that scalo's cascade resolves, not [`Config`].
-///
-/// [`crate::cli`] seeds that cascade with the `--config` file as its settings
-/// layer, so a section listed here takes effect from that file, read once at
-/// startup. The env layer outranks the file, hence the paired variable.
-///
-/// Without `--config` the wrapper reads a `config.yaml` from the working
-/// directory ([`working_dir_config_file`]), and scalo does not: it finds files
-/// there by fixed base name (`defaults.yaml`, `settings.yaml`,
-/// `settings.{env}.yaml`), so a section listed here reaches nothing from it.
-pub const SCALO_CASCADE_SECTIONS: &[(&str, &str)] = &[
-    ("metrics", "METRICS_ADDR, or DFE_TRANSFORM_VRL_METRICS__*"),
-    (
-        "logger",
-        "LOG_LEVEL / LOG_FORMAT, or DFE_TRANSFORM_VRL_LOGGER__*",
-    ),
-    (
-        "memory",
-        "DFE_TRANSFORM_VRL_MEMORY_LIMIT_BYTES / _PRESSURE_THRESHOLD / _CGROUP_HEADROOM, \
-         or DFE_TRANSFORM_VRL_MEMORY__*",
-    ),
-    ("scaling", "DFE_TRANSFORM_VRL_SCALING__*"),
-    ("worker_pool", "DFE_TRANSFORM_VRL_WORKER_POOL__*"),
-    ("batch_processing", "DFE_TRANSFORM_VRL_BATCH_PROCESSING__*"),
-    ("self_regulation", "DFE_TRANSFORM_VRL_SELF_REGULATION__*"),
-    ("version_check", "DFE_TRANSFORM_VRL_VERSION_CHECK__*"),
-    ("otel_tracing", "DFE_TRANSFORM_VRL_OTEL_TRACING__*"),
-];
-
-/// Warn for each [`SCALO_CASCADE_SECTIONS`] entry a deployment has aimed at
-/// and missed.
-///
-/// The two ways to miss are writing the section into a working-directory
-/// `config.yaml` read without `--config`, and spelling its env var with one
-/// underscore where the cascade splits on two. A section in a file passed with
-/// `--config` is applied, so it draws no warning. Re-reads the file rather than
-/// threading the raw YAML through [`Config`]: once, at startup, and only to
-/// report.
-pub fn warn_unreachable_scalo_settings(config_path: Option<&str>) {
-    // Only the working-directory fallback is read by the wrapper alone.
-    if config_path.is_none()
-        && let Some(path) = working_dir_config_file()
-        && let Ok(serde_json::Value::Object(map)) =
-            scalo::yaml::from_path::<serde_json::Value>(path, scalo::yaml::Profile::Config)
-    {
-        for (section, instead) in SCALO_CASCADE_SECTIONS {
-            if map.contains_key(*section) {
-                tracing::warn!(
-                    section = section,
-                    instead = instead,
-                    path = path,
-                    "config section belongs to the scalo cascade, which reads a file \
-                     passed with --config but not one found in the working directory \
-                     -- the values in it are not applied"
-                );
-            }
-        }
-    }
-
-    for (env_var, instead) in single_underscore_misses(std::env::vars().map(|(name, _)| name)) {
-        tracing::warn!(
-            env_var = env_var,
-            instead = instead,
-            "env var needs a double underscore after the section to \
-             nest into the scalo cascade -- as spelled it is not applied"
-        );
-    }
-}
-
-/// Flat single-underscore names scalo reads for a [`SCALO_CASCADE_SECTIONS`]
-/// section beside its double-underscore form, so they are not misspellings.
-const FLAT_CASCADE_ENV: &[&str] = &[
-    "MEMORY_LIMIT_BYTES",
-    "MEMORY_PRESSURE_THRESHOLD",
-    "MEMORY_CGROUP_HEADROOM",
-];
-
-/// The env names in `names` that aim at a [`SCALO_CASCADE_SECTIONS`] section
-/// with one underscore where the cascade splits on two, each with what to set
-/// instead.
-///
-/// `Env::prefixed("DFE_TRANSFORM_VRL_").split("__")` strips the prefix and then
-/// needs a DOUBLE underscore to nest, so `DFE_TRANSFORM_VRL_METRICS_ADDRESS`
-/// becomes the flat key `metrics_address` and matches no section.
-fn single_underscore_misses(names: impl Iterator<Item = String>) -> Vec<(String, &'static str)> {
-    let mut misses = Vec::new();
-    for name in names {
-        let flat = FLAT_CASCADE_ENV
-            .iter()
-            .any(|known| name == format!("{ENV_PREFIX}_{known}"));
-        if flat {
-            continue;
-        }
-        for (section, instead) in SCALO_CASCADE_SECTIONS {
-            let single = format!("{ENV_PREFIX}_{}_", section.to_uppercase());
-            let double = format!("{single}_");
-            if name.starts_with(&single) && !name.starts_with(&double) {
-                misses.push((name.clone(), *instead));
-            }
-        }
-    }
-    misses
-}
-
-// =============================================================================
 // Settings the wrapper accepts but does not apply
 // =============================================================================
 
@@ -668,15 +553,6 @@ use scalo::config::flat_env::{
 
 /// The prefix of every env var this app reads, before the `_` that joins a setting.
 pub const ENV_PREFIX: &str = "DFE_TRANSFORM_VRL";
-
-/// The `config.yaml` or `config.yml` in the working directory, which the
-/// wrapper reads when no `--config` names a file.
-#[must_use]
-pub fn working_dir_config_file() -> Option<&'static str> {
-    ["config.yaml", "config.yml"]
-        .into_iter()
-        .find(|path| Path::new(path).exists())
-}
 
 /// Flat env overrides for K8s-friendly single-underscore env vars.
 ///
@@ -808,70 +684,6 @@ impl Normalize for Config {
 }
 
 impl Config {
-    /// Load configuration with full cascade.
-    ///
-    /// Priority (highest to lowest):
-    ///   1. CLI args (handled by caller)
-    ///   2. Flat env overrides (`DFE_TRANSFORM_VRL_SOURCE_BROKERS`, etc.)
-    ///   3. Figment env vars with `__` nesting (`DFE_TRANSFORM_VRL_SOURCE__BROKERS`)
-    ///   4. `.env` file: the binary's `load_config` seeds scalo's cascade first,
-    ///      which reads `./.env` and no parent directory's
-    ///   5. Config YAML file
-    ///   6. Hard-coded defaults
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the config file cannot be read or parsed, or an environment override does not deserialise.
-    pub fn load(config_path: Option<&str>) -> Result<Self> {
-        let mut config = Self::default();
-
-        if let Some(path) = config_path {
-            // Explicit `--config <path>` MUST exist. The previous behaviour
-            // (silent fallback to defaults) hid mount-path typos and surfaced
-            // as misleading "sink.topic must not be empty" validation
-            // errors several stages later. See GH issue #9.
-            if !Path::new(path).exists() {
-                return Err(crate::Error::Config(format!(
-                    "config file not found: {path}"
-                )));
-            }
-            let content = std::fs::read_to_string(path)
-                .map_err(|e| crate::Error::Config(format!("failed to read {path}: {e}")))?;
-            config = scalo::yaml::from_str(&content, path, scalo::yaml::Profile::Config)?;
-            debug!(path, "loaded configuration file");
-        } else if let Some(path) = working_dir_config_file() {
-            // No --config: lenient fallback search in CWD.
-            let content = std::fs::read_to_string(path)
-                .map_err(|e| crate::Error::Config(format!("failed to read {path}: {e}")))?;
-            config = scalo::yaml::from_str(&content, path, scalo::yaml::Profile::Config)?;
-            debug!(path, "loaded configuration file");
-        }
-
-        // Figment env (double-underscore nesting). The round-trip serialises the
-        // file-sourced config, so without `expose_during` a SensitiveString
-        // password is replaced by the redaction constant here.
-        config = scalo::expose_during(|| {
-            use figment::Figment;
-            use figment::providers::{Env, Serialized};
-
-            Figment::from(Serialized::defaults(&config))
-                .merge(Env::prefixed(&format!("{ENV_PREFIX}_")).split("__"))
-                .extract::<Self>()
-                .map_err(|e| crate::Error::Config(e.to_string()))
-        })?;
-
-        // Flat env overrides (single-underscore, K8s-friendly)
-        config.apply_flat_env(ENV_PREFIX);
-
-        // Normalise (infer implied settings)
-        config.normalize();
-
-        // Register in global config registry (enables /config endpoint dump with redaction)
-        config.register_sections();
-
-        Ok(config)
-    }
-
     /// The [`INERT_SETTINGS`] this config has actually moved off their defaults.
     ///
     /// A deployment that leaves one alone is not told about it. One that has
@@ -915,8 +727,7 @@ impl Config {
     /// Register all config sections in the global config registry.
     ///
     /// Enables redacted config dump via `registry::dump_effective()` and
-    /// change notifications via `registry::on_change()`. Called after load
-    /// and after each hot-reload.
+    /// change notifications via `registry::on_change()`. Called after each load.
     pub fn register_sections(&self) {
         use scalo::config::registry;
         registry::register("pipeline", &self.pipeline);
@@ -930,6 +741,12 @@ impl Config {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// The loader the binary runs: the named file, or the cascade, then env.
+    /// The error is its text, since scalo's `ConfigError` is too large for a `Result`.
+    fn load(path: Option<&str>) -> std::result::Result<Config, String> {
+        scalo::config::load_typed::<Config>(path, ENV_PREFIX).map_err(|e| e.to_string())
+    }
 
     /// Turn each dial in turn and confirm the setting is reported.
     ///
@@ -967,50 +784,6 @@ mod tests {
             Config::default().inert_settings().is_empty(),
             "a deployment that has not turned an inert dial must not be warned"
         );
-    }
-
-    /// No [`SCALO_CASCADE_SECTIONS`] name may also be a [`Config`] field.
-    ///
-    /// The two are read by different cascades. A name in both puts the
-    /// wrapper's copy in the derived schema while scalo resolves its own, so
-    /// the documented field and the effective one drift apart unnoticed.
-    #[test]
-    fn scalo_sections_do_not_collide_with_config_fields() {
-        let config = serde_json::to_value(Config::default()).unwrap();
-        let fields = config.as_object().unwrap();
-        for (section, _) in SCALO_CASCADE_SECTIONS {
-            assert!(
-                !fields.contains_key(*section),
-                "`{section}` is both a Config field and a scalo cascade section"
-            );
-        }
-    }
-
-    #[test]
-    fn single_underscore_env_misses_name_the_section_to_use() {
-        let names = [
-            "DFE_TRANSFORM_VRL_MEMORY_LIMIT",
-            "DFE_TRANSFORM_VRL_SCALING_ENABLED",
-            "DFE_TRANSFORM_VRL_MEMORY__LIMIT_BYTES",
-            "DFE_TRANSFORM_VRL_PIPELINE_NAME",
-            "UNRELATED_MEMORY_X",
-        ];
-        let found = single_underscore_misses(names.into_iter().map(String::from));
-        let flagged: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(
-            flagged,
-            [
-                "DFE_TRANSFORM_VRL_MEMORY_LIMIT",
-                "DFE_TRANSFORM_VRL_SCALING_ENABLED"
-            ]
-        );
-    }
-
-    /// scalo's memory guard reads these single-underscore names itself.
-    #[test]
-    fn the_flat_memory_env_names_are_not_misspellings() {
-        let names = FLAT_CASCADE_ENV.iter().map(|k| format!("{ENV_PREFIX}_{k}"));
-        assert_eq!(single_underscore_misses(names), Vec::new());
     }
 
     #[test]
@@ -1071,7 +844,7 @@ sink:
         )
         .unwrap();
 
-        let config = Config::load(Some(path.to_str().unwrap())).unwrap();
+        let config = load(Some(path.to_str().unwrap())).unwrap();
         assert_eq!(config.pipeline.name, "test-pipeline");
         assert_eq!(config.pipeline.batch_size, 5000);
         assert_eq!(config.source.brokers, vec!["kafka-1:9092", "kafka-2:9092"]);
@@ -1081,37 +854,35 @@ sink:
     }
 
     #[test]
-    fn load_missing_explicit_path_returns_file_not_found() {
-        // GH issue #9: explicit `--config <path>` MUST fail-fast with a
-        // clear "config file not found" error. The previous behaviour
-        // (silent fallback to defaults) hid mount-path typos and surfaced
-        // as misleading "sink.topic must not be empty" validation errors
-        // several stages downstream.
-        let err = Config::load(Some("/nonexistent/path.yaml")).unwrap_err();
-        let msg = err.to_string();
+    fn load_missing_explicit_path_names_the_path() {
+        // An explicit `--config <path>` fails fast: falling back to defaults
+        // hid mount-path typos and surfaced as a misleading "sink.topic must
+        // not be empty" several stages later.
+        let err = load(Some("/nonexistent/path.yaml")).unwrap_err();
         assert!(
-            msg.contains("config file not found"),
-            "error must say 'config file not found', got: {msg}"
-        );
-        assert!(
-            msg.contains("/nonexistent/path.yaml"),
-            "error must include the actual missing path, got: {msg}"
+            err.contains("/nonexistent/path.yaml"),
+            "error must include the actual missing path, got: {err}"
         );
     }
 
     #[test]
-    fn load_no_path_with_no_cwd_config_returns_defaults() {
-        // No --config arg AND no config.yaml/.yml in CWD -> defaults.
-        // This path stays lenient (only explicit --config requires
-        // existence per GH#9).
+    fn load_no_path_with_no_file_in_the_cascade_returns_defaults() {
+        // No `--config` and nothing in the working directory for scalo's
+        // cascade to find: the defaults, and a `config.yaml` there is no file
+        // the cascade reads.
         let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("config.yaml"),
+            "pipeline:\n  name: from-the-working-directory\n",
+        )
+        .unwrap();
         let prev_cwd = std::env::current_dir().unwrap();
         std::env::set_current_dir(tmp.path()).unwrap();
         // `load` reads the process environment, so it runs under temp_env's
         // lock -- otherwise a flat-env test's override window supplies the
         // name this asserts is a default.
         let config = temp_env::with_var("DFE_TRANSFORM_VRL_PIPELINE_NAME", None::<&str>, || {
-            Config::load(None)
+            load(None)
         });
         std::env::set_current_dir(prev_cwd).unwrap();
         assert_eq!(config.unwrap().pipeline.name, "default");
@@ -1135,7 +906,7 @@ sink:
                     Some("true"),
                 ),
             ],
-            || Config::load(None),
+            || load(None),
         )
         .unwrap();
         assert!(config.source.allow_insecure_transport);
@@ -1405,8 +1176,8 @@ enrichment_tables:
     // Flat env overrides
     //
     // These drive `apply_flat_env` on a `Config::default()` directly, never
-    // `Config::load()` -- load touches the CWD and the global config registry,
-    // so it is order-dependent under a parallel harness.
+    // `load` -- a load touches the CWD and the global config cascade, so it is
+    // order-dependent under a parallel harness.
     // ---------------------------------------------------------------------
 
     /// Every name `apply_flat_env` reads must land on its field. A name that is
@@ -1704,10 +1475,10 @@ enrichment_tables:
         );
     }
 
-    /// The figment round-trip serialises the file-sourced config, so without
-    /// `expose_during` the password arrives at the broker as the constant.
+    /// A load that merges env serialises the file-sourced config, so a password
+    /// read without the secret exposed arrives at the broker as the redaction constant.
     #[test]
-    fn a_password_from_the_config_file_survives_the_figment_round_trip() {
+    fn a_password_from_the_config_file_survives_the_env_merge() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("with-password.yaml");
 
@@ -1723,8 +1494,13 @@ source:
         )
         .unwrap();
 
-        let config = Config::load(Some(path.to_str().unwrap())).unwrap();
+        // Any prefixed variable makes the load round-trip the file's config.
+        let config = temp_env::with_var("DFE_TRANSFORM_VRL_PIPELINE_NAME", Some("edge"), || {
+            load(Some(path.to_str().unwrap()))
+        })
+        .unwrap();
 
+        assert_eq!(config.pipeline.name, "edge");
         assert_eq!(config.source.sasl.password.expose(), "from-the-file");
     }
 
@@ -1745,7 +1521,7 @@ source:
                     ("DFE_TRANSFORM_VRL_SOURCE__TRANSPORT", None),
                     ("DFE_TRANSFORM_VRL_SINK__TRANSPORT", None),
                 ],
-                || Config::load(Some(path.to_str().unwrap())),
+                || load(Some(path.to_str().unwrap())),
             )
         };
 

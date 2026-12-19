@@ -601,8 +601,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("config.yaml");
         std::fs::write(&file, serde_json::to_string(&advertised).expect("json")).expect("write");
-        let mut config = crate::config::Config::load(Some(file.to_str().expect("utf-8")))
-            .expect("the default config loads");
+        let mut config = scalo::config::load_typed::<crate::config::Config>(
+            Some(file.to_str().expect("utf-8")),
+            crate::config::ENV_PREFIX,
+        )
+        .expect("the default config loads");
         // The chart's Secret supplies the SCRAM credential through the env.
         for sasl in [&mut config.source.sasl, &mut config.sink.sasl] {
             sasl.username = "from-the-secret".to_owned();
@@ -620,26 +623,9 @@ mod tests {
         assert!(cfg.get("sink").is_some());
     }
 
-    /// The shipped `--config` carries no section only scalo's cascade reads.
-    ///
-    /// Such a block would pin a copy of scalo's own default, and the contract's
-    /// `config_schema` describes `Config` alone.
-    #[test]
-    fn test_default_config_carries_no_scalo_cascade_section() {
-        let cfg = contract().default_config.expect("default_config present");
-        let map = cfg.as_object().expect("default_config is an object");
-
-        for (section, instead) in crate::config::SCALO_CASCADE_SECTIONS {
-            assert!(
-                !map.contains_key(*section),
-                "default_config ships a `{section}` section, which pins scalo's \
-                 default and is absent from the config schema -- set it via {instead}"
-            );
-        }
-    }
-
-    /// Every section the contract DOES ship must be one the wrapper reads,
-    /// which is to say a field of `Config`.
+    /// Every section the contract ships must be one the wrapper reads, which is
+    /// to say a field of `Config`. A scalo-only section such as `scaling` would
+    /// pin a copy of scalo's default that the config schema doesn't describe.
     #[test]
     fn test_default_config_sections_are_all_read_by_the_wrapper() {
         let cfg = contract().default_config.expect("default_config present");

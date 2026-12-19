@@ -966,7 +966,6 @@ dependencies = [
  "chrono-tz",
  "clap",
  "csv",
- "figment",
  "metrics",
  "regex-syntax",
  "rustc-hash",
