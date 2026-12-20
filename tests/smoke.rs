@@ -323,8 +323,9 @@ fn memory_section_in_the_config_file_reaches_the_guard() {
 /// The settings `binary()` applies take effect in the running service.
 ///
 /// A scalo release that renames one of the keys turns it into a no-op, and the
-/// tests would go back to phoning home with nothing failing. The two OTLP
-/// lines are logged when scalo reads its switches, ahead of the topology line.
+/// tests would go back to phoning home with nothing failing. scalo logs both
+/// OTLP outcomes ahead of the topology line: metric push at info either way,
+/// span export at info only when it is on.
 #[test]
 fn binary_helper_switches_telemetry_off() {
     let dir = tempfile::tempdir().unwrap();
@@ -337,12 +338,14 @@ fn binary_helper_switches_telemetry_off() {
     );
 
     assert!(reached, "the run never logged its topology\nstderr: {seen}");
-    for line in ["OTLP span export disabled", "OTLP metric push disabled"] {
-        assert!(
-            seen.contains(line),
-            "expected `{line}` in the startup log\nstderr: {seen}"
-        );
-    }
+    assert!(
+        seen.contains("OTLP metric push disabled"),
+        "expected `OTLP metric push disabled` in the startup log\nstderr: {seen}"
+    );
+    assert!(
+        !seen.contains("OTLP span export enabled"),
+        "span export started\nstderr: {seen}"
+    );
     assert!(
         !seen.contains("version check ON"),
         "the version check announced itself\nstderr: {seen}"

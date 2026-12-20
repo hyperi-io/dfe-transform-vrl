@@ -17,18 +17,17 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use scalo::cli::{CliError, CommonArgs, ServiceApp, StandardCommand, VersionInfo};
 use scalo::config::reloader::{ConfigReloader, ReloaderConfig};
 use scalo::config::shared::SharedConfig;
-use scalo::deployment::{generate_compose_fragment, generate_dockerfile};
 use scalo::scaling::ScalingComponent;
 use tracing::{debug, error, info};
 
 use crate::config::hot::HotConfig;
 use crate::config::{Config, ENV_PREFIX};
 use crate::engine::{budget, compiler};
-use crate::{deployment, metrics, pipeline};
+use crate::{metrics, pipeline};
 
 #[derive(Parser, Debug)]
 #[command(name = "dfe-transform-vrl")]
@@ -38,20 +37,7 @@ pub struct App {
     common: CommonArgs,
 
     #[command(subcommand)]
-    command: Option<AppCommand>,
-}
-
-#[derive(Subcommand, Clone, Debug)]
-enum AppCommand {
-    /// Standard scalo commands (run, version, config-check, generate-artefacts, metrics-manifest).
-    #[command(flatten)]
-    Standard(StandardCommand),
-    #[command(name = "emit-dockerfile")]
-    EmitDockerfile,
-    #[command(name = "emit-compose")]
-    EmitCompose,
-    #[command(name = "emit-contract")]
-    EmitContract,
+    command: Option<StandardCommand>,
 }
 
 impl ServiceApp for App {
@@ -76,10 +62,7 @@ impl ServiceApp for App {
     }
 
     fn command(&self) -> Option<&StandardCommand> {
-        match &self.command {
-            Some(AppCommand::Standard(cmd)) => Some(cmd),
-            _ => None,
-        }
+        self.command.as_ref()
     }
 
     fn load_config(&self, path: Option<&str>) -> Result<Config, CliError> {
@@ -169,47 +152,6 @@ impl ServiceApp for App {
             },
             ..Default::default()
         }
-    }
-}
-
-/// Handle emit subcommands that bypass the normal `ServiceApp` lifecycle.
-/// Returns `Some(())` if handled, `None` if not an emit command.
-pub fn handle_emit_command(app: &App) -> Option<()> {
-    let cmd = app.command.as_ref()?;
-    match cmd {
-        AppCommand::EmitDockerfile => {
-            let contract = deployment::contract();
-            match generate_dockerfile(&contract, None) {
-                Ok(dockerfile) => println!("{dockerfile}"),
-                Err(e) => {
-                    eprintln!("fatal: the deployment contract is invalid: {e}");
-                    std::process::exit(1);
-                }
-            }
-            Some(())
-        }
-        AppCommand::EmitCompose => {
-            let contract = deployment::contract();
-            match generate_compose_fragment(&contract) {
-                Ok(compose) => println!("{compose}"),
-                Err(e) => {
-                    eprintln!("fatal: the deployment contract is invalid: {e}");
-                    std::process::exit(1);
-                }
-            }
-            Some(())
-        }
-        AppCommand::EmitContract => {
-            match deployment::contract().to_json() {
-                Ok(json) => println!("{json}"),
-                Err(e) => {
-                    eprintln!("fatal: {e}");
-                    std::process::exit(1);
-                }
-            }
-            Some(())
-        }
-        AppCommand::Standard(_) => None,
     }
 }
 
@@ -491,46 +433,19 @@ mod tests {
     #[test]
     fn app_parses_run_command() {
         let app = parse(&["run"]);
-        assert!(matches!(
-            app.command,
-            Some(AppCommand::Standard(StandardCommand::Run))
-        ));
+        assert!(matches!(app.command, Some(StandardCommand::Run)));
     }
 
     #[test]
     fn app_parses_version_command() {
         let app = parse(&["version"]);
-        assert!(matches!(
-            app.command,
-            Some(AppCommand::Standard(StandardCommand::Version))
-        ));
+        assert!(matches!(app.command, Some(StandardCommand::Version)));
     }
 
     #[test]
     fn app_parses_config_check_command() {
         let app = parse(&["config-check"]);
-        assert!(matches!(
-            app.command,
-            Some(AppCommand::Standard(StandardCommand::ConfigCheck))
-        ));
-    }
-
-    #[test]
-    fn app_parses_emit_dockerfile_command() {
-        let app = parse(&["emit-dockerfile"]);
-        assert!(matches!(app.command, Some(AppCommand::EmitDockerfile)));
-    }
-
-    #[test]
-    fn app_parses_emit_compose_command() {
-        let app = parse(&["emit-compose"]);
-        assert!(matches!(app.command, Some(AppCommand::EmitCompose)));
-    }
-
-    #[test]
-    fn app_parses_emit_contract_command() {
-        let app = parse(&["emit-contract"]);
-        assert!(matches!(app.command, Some(AppCommand::EmitContract)));
+        assert!(matches!(app.command, Some(StandardCommand::ConfigCheck)));
     }
 
     #[test]
@@ -601,7 +516,7 @@ mod tests {
 
     #[test]
     fn command_maps_standard_variants() {
-        // A standard subcommand maps to `Some`, an emit-* one to `None`.
+        // Every subcommand is a standard one, so each maps to `Some`.
         let version_app = parse(&["version"]);
         assert!(version_app.command().is_some());
         let config_check_app = parse(&["config-check"]);
@@ -609,7 +524,10 @@ mod tests {
         let run_app = parse(&["run"]);
         assert!(run_app.command().is_some());
         let emit_app = parse(&["emit-dockerfile"]);
-        assert!(emit_app.command().is_none());
+        assert!(matches!(
+            emit_app.command(),
+            Some(StandardCommand::EmitDockerfile)
+        ));
     }
 
     #[test]
@@ -678,42 +596,5 @@ transforms:
         let config = app.load_config(Some(path.to_str().unwrap())).unwrap();
         assert_eq!(config.pipeline.name, "test-pipeline");
         assert_eq!(config.pipeline.batch_size, 100);
-    }
-
-    #[test]
-    fn handle_emit_command_dockerfile_returns_some() {
-        let app = parse(&["emit-dockerfile"]);
-        let result = handle_emit_command(&app);
-        assert_eq!(result, Some(()));
-    }
-
-    #[test]
-    fn handle_emit_command_compose_returns_some() {
-        let app = parse(&["emit-compose"]);
-        let result = handle_emit_command(&app);
-        assert_eq!(result, Some(()));
-    }
-
-    #[test]
-    fn handle_emit_command_contract_returns_some() {
-        let app = parse(&["emit-contract"]);
-        let result = handle_emit_command(&app);
-        assert_eq!(result, Some(()));
-    }
-
-    #[test]
-    fn handle_emit_command_returns_none_for_non_emit() {
-        let app = parse(&["run"]);
-        assert_eq!(handle_emit_command(&app), None);
-        let app = parse(&["version"]);
-        assert_eq!(handle_emit_command(&app), None);
-        let app = parse(&["config-check"]);
-        assert_eq!(handle_emit_command(&app), None);
-    }
-
-    #[test]
-    fn handle_emit_command_no_subcommand_returns_none() {
-        let app = parse(&[]);
-        assert_eq!(handle_emit_command(&app), None);
     }
 }
