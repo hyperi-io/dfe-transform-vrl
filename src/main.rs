@@ -9,7 +9,7 @@
 //! Binary entry point -- parse args, dispatch to CLI module.
 
 use clap::Parser;
-use dfe_transform_vrl::cli::{App, handle_emit_command};
+use dfe_transform_vrl::cli::App;
 
 // hyperi-ci builds every release with `--features jemalloc`, and a local build keeps the system allocator.
 #[cfg(feature = "jemalloc")]
@@ -22,10 +22,6 @@ scalo::require_cpu_floor!();
 #[tokio::main]
 async fn main() {
     let app = App::parse();
-
-    if handle_emit_command(&app).is_some() {
-        return;
-    }
 
     // Boxed: the service future is large enough that clippy::large_futures flags it on the stack.
     if let Err(e) = Box::pin(scalo::cli::run_app(app)).await {

@@ -33,7 +33,7 @@ RUN mkdir -p '/var/spool/scalo/dlq' && chown 1000:1000 '/var/spool/scalo/dlq'
 WORKDIR /home/appuser
 # Numeric, so Kubernetes runAsNonRoot can verify it without reading /etc/passwd.
 USER 1000
-# A Kafka client writes its OpenSSL TLS floor here (scalo docs/tls-profiles.md).
+# A Kafka client writes its OpenSSL TLS floor here (scalo docs/tls-kafka.md).
 ENV OPENSSL_CONF=/tmp/scalo-openssl.cnf
 
 EXPOSE 9090
@@ -46,4 +46,3 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
 
 ENTRYPOINT ["dfe-transform-vrl"]
 CMD ["--config", "/etc/dfe-transform-vrl/config.yaml"]
-
