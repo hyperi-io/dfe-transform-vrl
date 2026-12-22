@@ -3,6 +3,41 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.1.53](https://github.com/hyperi-io/dfe-transform-vrl/compare/v1.1.52...v1.1.53) (2026-12-22)
+
+### What's Changed
+* fix: rebuild on scalo 2.14.64 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/185
+* fix(ci): grant id-token write for release signing by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/186
+* fix(build): add pclmulqdq to the local x86_64 CPU floor by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/187
+* fix: move to vrl 0.38 to match dfe-transform-vector by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/189
+* fix: add TLS to the gRPC Push listener and sink by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/188
+* fix(deps): move to scalo 2.14.68 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/190
+* fix(security): move serde_json to 1.0.157 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/192
+* fix: add production plaintext opt-ins by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/193
+* fix(test): retry a backpressured send in kafka_tls by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/194
+* fix(tls): move to scalo 2.14.73 and cnsa2 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/195
+* fix(tls): add a releases exception to the version check by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/196
+* fix(deps): move to scalo 2.14.74 and grippo 0.4.0 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/197
+* fix(deps): move serde to 1.0.230 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/198
+* fix(engine): use grippo's chrono dialect by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/199
+* docs(bench): find the bench binary with cargo bench --no-run by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/200
+* fix(security): skip filebeat CSV detection without a timestamp by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/201
+* test(fuzz): add hostile-input fuzz targets and a seed test by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/202
+* fix(deps): update redpandadata/redpanda Docker tag to v26.2.8 by @renovate[bot] in https://github.com/hyperi-io/dfe-transform-vrl/pull/205
+* fix: run parse_groks on grippo 0.5 grok, scalo 2.14.81 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/207
+* fix(deps): move to grippo 0.5.1 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/208
+* fix(test): print grok timings instead of asserting them by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/209
+* fix(grok): run every filebeat parse_groks call on grippo 0.5.3 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/210
+* fix(deps): move to grippo 0.5.4 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/211
+* fix: remove dead code and wire enrichment metrics by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/212
+* fix: load config through scalo load_typed by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/213
+* fix: enrichment tables on grippo, full TLP ids by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/214
+* fix(docs): redraw two diagrams to the house style by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/215
+* test(bench): add the instr bench on bench-harness by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/216
+* fix(deps): take scalo 2.14.83 and grippo 0.5.7 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/217
+* fix(deps): update rust-dependencies by @renovate[bot] in https://github.com/hyperi-io/dfe-transform-vrl/pull/206
+* fix(deps): move to scalo 2.14.84 and grippo 0.5.10 by @catinspace-au in https://github.com/hyperi-io/dfe-transform-vrl/pull/218
+
 ## [1.1.52](https://github.com/hyperi-io/dfe-transform-vrl/compare/v1.1.51...v1.1.52) (2026-12-01)
 
 ### What's Changed
