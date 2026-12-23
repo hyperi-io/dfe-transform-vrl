@@ -103,16 +103,22 @@ flowchart TB
 
 ## How it works
 
-1. `sonic_rs::from_slice` parses each payload straight into a VRL `Value`. A record that isn't JSON, or nests deeper than sonic-rs accepts, is dropped.
+1. `sonic_rs::from_slice` parses each payload straight into a VRL `Value`. A record that isn't JSON, or nests deeper than sonic-rs accepts, is a [dead letter](#dead-letters).
 2. The compiled program runs on the value in place.
 3. `sonic_rs::to_vec` serialises each survivor, keyed by the sink topic.
-4. The batch engine sends the out-batch with `TransportSender::send_batch` and releases the block once the send returns `Ok`.
+4. The batch engine writes the block's dead letters, sends the out-batch with `TransportSender::send_batch` and releases the block once both are done.
 
-A record that doesn't parse is counted in `records_error_total{stage="deserialise"}`, logged at debug (sampled) and reported to the security log by reason, with nothing from the record. Its block releases as dropped, so it is not redelivered.
+A record that doesn't parse is counted in `records_error_total{stage="deserialise"}`, logged at debug (sampled) and reported to the security log by reason, with nothing from the record.
 
 The compiler runs once at startup, against VRL's stdlib less the functions [Interfaces](#interfaces) lists, plus the two enrichment functions. The `.vrl` files in `transforms.dir` load in filename order, then `transforms.files` in the order given, and concatenate into one program, as Vector's `remap` does. A compile error quotes the failing line and stops startup.
 
-`abort` drops a record and counts it in `abort_total`. Any other runtime error drops it and counts it in `records_error_total{stage="transform"}`. A panic inside VRL, which grok and arithmetic functions can raise on record data, fails that record, not the process, because the release profile unwinds. A zone-less `parse_timestamp` reads UTC on every node.
+`abort` drops a record and counts it in `abort_total`. Any other runtime error fails the record, counted in `records_error_total{stage="transform"}`. A result that can't be written as JSON is counted under `{stage="serialise"}`. A panic inside VRL, which grok and arithmetic functions can raise on record data, fails that record, not the process, because the release profile unwinds. A zone-less `parse_timestamp` reads UTC on every node.
+
+## Dead letters
+
+A record that isn't JSON, that the program fails on or whose result can't be serialised goes to the DLQ as it arrived, with its reason and its source topic. The batch engine writes a block's dead letters before it sends the rest, and releases the block only once the DLQ holds them. A payload over `dlq.max_payload_bytes` (512 KiB by default) is cut and marked `truncated`, and `null` keeps it whole.
+
+A DLQ that refuses a write is retried with the block held, so its partition stops until the write lands. With `dlq.enabled: false` the record is dropped and counted in `pipeline_dead_letters_dropped_total`, and the service warns once at start.
 
 ## Interfaces
 
@@ -162,8 +168,9 @@ A Push is answered once its records are delivered. A recoverable send failure is
 
 | Metric | Healthy when |
 |---|---|
-| `records_received_total` and `records_delivered_total` | Delivered tracks received, less what VRL drops |
-| `records_error_total{stage}` | Flat. `deserialise` is bad input, `transform` is a program error |
+| `records_received_total` and `records_delivered_total` | Delivered tracks received, less what VRL aborts and what fails |
+| `records_error_total{stage}` | Flat. `deserialise` is bad input, `transform` is a program error, and each one is a dead letter |
+| `pipeline_retries_total{stage="dlq"}` | 0. A climb is a DLQ refusing writes |
 | `abort_total` | Matches what the program means to filter |
 | `execute_duration_seconds` | Steady. A climb is a heavier program or bigger records |
 | `pipeline_idle` | 0 once a source binds the transform |

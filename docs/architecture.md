@@ -128,7 +128,7 @@ This crate supplies the compiler, the closure, the sink, the config and the enri
 |---|---|---|
 | Kafka | The bus transport, in and out | Any broker `source.brokers` and `sink.brokers` reach. The direct transport needs none |
 | A DFE service over gRPC | The direct transport's sink, `http://dfe-loader:6000` by default | Any stage that runs a Push listener |
-| Dead-letter queue | Records the sink refuses for good | Kafka or a file directory (`dlq.file.path`) |
+| Dead-letter queue | Records that fail their transform, and records the sink refuses for good | A file directory (`dlq.file.path`) |
 | Enrichment table files | `get_enrichment_table_record` and `find_enrichment_table_records` | CSV, JSON, YAML, STIX, MMDB and SQLite, mounted as a file set |
 
 ## Deployment variants
@@ -146,7 +146,7 @@ The Push port opens when `config.source.transport` is `direct` or `grpc`. A prog
 
 **Security.** The host, network, file and decompression functions (`get_env_var`, `get_hostname`, `http_request`, `dns_lookup`, `reverse_dns`, `parse_proto`, `encode_proto`, `validate_json_schema`, `decode_gzip`, `decode_zlib`, `decode_zstd`, `decode_lz4`, `decode_snappy`) don't compile, and nor do the file arguments `parse_etld`'s `psl` and `parse_groks`' `alias_sources`. A transform can't read the host's environment or files, reach the network, or inflate a record without a bound.
 
-**Reliability.** Delivery is at least once, per batch. A crash between send and release delivers the whole block again, so VRL programs must be idempotent. A record VRL drops still releases its offset, so a filtering transform never stalls its source. Self-regulation brakes intake alone. Braking the sink too would deadlock the loop.
+**Reliability.** Delivery is at least once, per batch. A crash between send and release delivers the whole block again, so VRL programs must be idempotent. A record the program aborts still releases its offset, so a filtering transform never stalls its source. A record that fails releases its offset once the DLQ holds it. Self-regulation brakes intake alone. Braking the sink too would deadlock the loop.
 
 **Operations.** Health and metrics answer on 9090. A transform with no topics or no program starts Ready and idle, with `pipeline_idle` at 1, so it can be deployed before its program exists. A transport reports healthy before it reaches a broker, so a pod that never reached one still reports Ready.
 
@@ -171,7 +171,7 @@ The Push port opens when `config.source.transport` is `direct` or `grpc`. A prog
 
 **scalo owns the loop.** The batch engine, governor and Kafka transport are the same in every DFE Rust service, so this crate holds the transform and nothing else.
 
-**JSON as the one format.** MessagePack was dropped in DFE 2.2. A record that isn't JSON is dropped and counted, never redelivered.
+**JSON as the one format.** MessagePack was dropped in DFE 2.2. A record that isn't JSON is dead-lettered and counted, never redelivered.
 
 ## Diagram map
 

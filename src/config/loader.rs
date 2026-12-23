@@ -175,8 +175,9 @@ pub struct Config {
     pub transforms: TransformConfig,
     #[serde(default)]
     pub enrichment_tables: Vec<EnrichmentTableConfig>,
-    /// Where a record the sink refuses for good goes: one over the sink's
-    /// size ceiling, or matched by an outbound `dlq` filter. scalo's type
+    /// Where a record goes that no retry can deliver: one that is not JSON,
+    /// that the program fails on or that cannot be serialised, and one over the
+    /// sink's size ceiling or matched by an outbound `dlq` filter. scalo's type
     /// verbatim. The default writes NDJSON files under `/var/spool/scalo/dlq`,
     /// which the deployment contract declares writable. With `enabled: false`
     /// such a record is dropped and counted on

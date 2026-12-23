@@ -101,6 +101,10 @@ mod batch;
 
 // The binary as a Command with its telemetry switched off, shared with the
 // smoke and e2e binaries.
+#[allow(clippy::unwrap_used)]
+#[path = "common/dlq.rs"]
+mod dlq;
+
 #[path = "common/offline.rs"]
 mod offline;
 
