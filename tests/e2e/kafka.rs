@@ -378,19 +378,20 @@ impl DlqRun {
         self.produced += 1;
     }
 
-    /// The offset the transform's group has committed on the source.
-    async fn committed(&self) -> i64 {
+    /// The offset the transform's group has committed on the source, or `None`
+    /// while a freshly started broker has no coordinator for the group.
+    async fn committed(&self) -> Option<i64> {
         let lag = self
             .admin
             .get_consumer_lag(&self.group, &self.source)
             .await
-            .unwrap();
-        self.produced - lag[&0]
+            .ok()?;
+        Some(self.produced - lag[&0])
     }
 
     async fn wait_committed(&self, want: i64) {
         let deadline = Instant::now() + ROUND_TRIP_TIMEOUT;
-        while self.committed().await < want {
+        while self.committed().await.is_none_or(|at| at < want) {
             assert!(
                 Instant::now() < deadline,
                 "the source offset never reached {want}"
@@ -488,7 +489,8 @@ async fn while_the_dlq_refuses_nothing_is_committed_past_the_failed_record() {
     while Instant::now() < watched {
         let committed = run.committed().await;
         assert_eq!(
-            committed, 1,
+            committed,
+            Some(1),
             "committed past a record the DLQ does not hold"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
