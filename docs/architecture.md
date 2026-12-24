@@ -112,10 +112,12 @@ Source and sink transports are chosen apart, so Kafka in and gRPC out is valid, 
 
 ## Components
 
+The parts of Figure 1. The batch engine is scalo's `BatchEngine::pipeline`.
+
 | Part | Role | Page |
 |---|---|---|
-| Batch engine | scalo's `BatchEngine::pipeline`: receive, process, send, release, with self-regulation on intake | scalo-rs |
-| VRL compiler | Compiles the transform files into one program, after checking the memory floor | [internals.md](internals.md#how-it-works) |
+| Batch engine | Receive, process, send, release, with intake self-regulation | scalo-rs |
+| VRL compiler | Checks the memory floor, then compiles one program | [internals.md](internals.md#how-it-works) |
 | Worker pool | scalo's thread pool the closure runs records on | scalo-rs |
 | Process closure | Parses JSON, runs the program, serialises the result | [internals.md](internals.md) |
 | Produce sink | Sends the out-batch to Kafka or gRPC | [internals.md](internals.md#interfaces) |
@@ -124,18 +126,22 @@ This crate supplies the compiler, the closure, the sink, the config and the enri
 
 ## External dependencies
 
+The direct transport needs no Kafka, and its sink is `http://dfe-loader:6000` by default. The dead-letter queue takes records that aren't JSON, that fail their transform or can't be serialised, and that the sink rejects for good. It is the `dfe_transform_dlq` topic where a transport is on `bus`, with the files under `dlq.file.path` behind it. Enrichment tables are mounted as a file set, and VRL reads them with `get_enrichment_table_record` and `find_enrichment_table_records`.
+
 | Dependency | Needed for | Swappable |
 |---|---|---|
-| Kafka | The bus transport, in and out | Any broker `source.brokers` and `sink.brokers` reach. The direct transport needs none |
-| A DFE service over gRPC | The direct transport's sink, `http://dfe-loader:6000` by default | Any stage that runs a Push listener |
-| Dead-letter queue | Records that fail their transform, and records the sink refuses for good | The `dfe_transform_dlq` topic where a transport is on the bus, with a file directory (`dlq.file.path`) behind it |
-| Enrichment table files | `get_enrichment_table_record` and `find_enrichment_table_records` | CSV, JSON, YAML, STIX, MMDB and SQLite, mounted as a file set |
+| Kafka | The bus transport, in and out | Any broker the two `brokers` lists reach |
+| A DFE service over gRPC | The direct transport's sink | Any stage that runs a Push listener |
+| Dead-letter queue | Records that can't be delivered | The topic, or files alone |
+| Enrichment table files | Table lookups from VRL | CSV, JSON, YAML, STIX, MMDB or SQLite |
 
 ## Deployment variants
 
+dfe-engine runs one instance per source that binds a VRL transform, and removes it once no source does.
+
 | Variant | What runs |
 |---|---|
-| Kubernetes `single`, `scale`, Docker `single` | On by default. dfe-engine runs one instance per source that binds a VRL transform, and removes it once no source does |
+| Kubernetes `single`, `scale`, Docker `single` | On by default, one instance per source |
 | Kubernetes `slim`, `mesh` | Not deployed by default |
 
 The released chart scales on CPU. Consumer-group lag rises when a downstream stage breaks, and more pods can't fix that, so lag is not a trigger. dfe-infra's values add the scaling-pressure trigger in `single`, `scale` and `mesh`. `slim` scales on CPU alone.
@@ -148,28 +154,30 @@ The Push port opens when `config.source.transport` is `direct` or `grpc`. A prog
 
 **Reliability.** Delivery is at least once, per batch. A crash between send and release delivers the whole block again, so VRL programs must be idempotent. A record the program aborts still releases its offset, so a filtering transform never stalls its source. A record that fails releases its offset once the DLQ holds it. Self-regulation brakes intake alone. Braking the sink too would deadlock the loop.
 
-**Operations.** Health and metrics answer on 9090. A transform with no topics or no program starts Ready and idle, with `pipeline_idle` at 1, so it can be deployed before its program exists. A transport reports healthy before it reaches a broker, so a pod that never reached one still reports Ready.
+**Operations.** Health and metrics answer on 9090. A transform with no topics or no program starts Ready and idle, with `pipeline_idle` at 1, so it can be deployed before its program exists. A Kafka transport is unhealthy until a broker has accepted it, so a pod that can't reach Kafka from the start isn't Ready. With `source.statistics_interval_ms: 0` the consumer isn't waited on.
 
-**Performance.** JSON parses with SIMD in sonic-rs. The consumer prefetch and producer queue are bounded by `source.max_buffer_bytes` and `sink.max_buffer_bytes`. Compilation scales with the program, and below the memory floor the start is refused with the numbers, not killed mid-compile.
+**Performance.** JSON parses with SIMD in sonic-rs. The consumer prefetch and producer queue are bounded by `source.max_buffer_bytes` and `sink.max_buffer_bytes`. Compilation scales with the program, and below the memory floor the start stops with the numbers, not killed mid-compile.
 
 ## Why it's built this way
 
-**VRL in process, not Vector.** Vector has no memory cap, so a pod limit has to cover the worst case Vector might reach. Most pipelines use VRL alone. A pipeline that needs `lua`, `aggregate`, `dedupe`, `throttle` or `sample` uses [dfe-transform-vector](https://github.com/hyperi-io/dfe-transform-vector), which keeps the subprocess and pays for it.
+**VRL in process, not Vector.** Vector's buffers have no memory cap of their own, so a pod limit has to cover the worst case Vector might reach. A pipeline that needs `lua`, `aggregate`, `dedupe`, `throttle` or `sample` uses [dfe-transform-vector](https://github.com/hyperi-io/dfe-transform-vector), which keeps the subprocess and pays for it.
+
+The two DFE transforms that run VRL, side by side:
 
 | Aspect | dfe-transform-vrl | dfe-transform-vector |
-|--------|-------------------|---------------------|
+|---|---|---|
 | Transform engine | VRL crate (in-process) | Vector subprocess |
-| Kafka source/sink | scalo's `KafkaTransport` over rdkafka (wrapper-controlled) | Vector-managed |
-| Memory control | Bounded consumer and producer buffers, scalo's memory guard | None (Vector unbounded) |
-| Supported transforms | VRL | All Vector transforms |
-| Container image size | Smaller (Rust binary) | Larger (Rust + Vector) |
+| Kafka source/sink | scalo's `KafkaTransport` over rdkafka | Vector-managed |
+| Memory control | Bounded buffers and scalo's memory guard | None on Vector's buffers |
+| Supported transforms | VRL | Vector's transforms |
+| Container image | One Rust binary | Supervisor plus Vector binary |
 | Process model | Single process | Wrapper + subprocess |
-| Startup time | Fast (compile VRL) | Slower (spawn + healthcheck Vector) |
-| Crash recovery | Restart binary | Restart subprocess + binary |
+| At startup | Compiles VRL | Spawns Vector |
+| Crash recovery | Restart binary | Vector restarts with backoff |
 
-**Compile once.** The program is immutable for the process lifetime. Tables and functions are fixed when it compiles, and a roll is the one way to change either.
+**Compile once.** The program is immutable for the process lifetime. The set of tables and functions is fixed when it compiles, and a roll is the one way to change either. A table's rows can [reload](internals.md#interfaces).
 
-**scalo owns the loop.** The batch engine, governor and Kafka transport are the same in every DFE Rust service, so this crate holds the transform and nothing else.
+**scalo owns the loop.** The batch engine, governor and Kafka transport are scalo's, so this crate has no loop of its own.
 
 **JSON as the one format.** MessagePack was dropped in DFE 2.2. A record that isn't JSON is dead-lettered and counted, never redelivered.
 

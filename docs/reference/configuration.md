@@ -4,17 +4,20 @@ How dfe-transform-vrl reads its config, what each setting needs to change, and t
 
 ## Operating notes
 
-The transform's sections are `pipeline`, `source`, `sink`, `transforms`, `enrichment_tables` and `dlq`, and [config-schema.yaml](../config-schema.yaml) lists every key in them. `--config` or `DFE_TRANSFORM_VRL_CONFIG` names the file, and it is the only file read. With neither, the wrapper reads scalo's cascade: `./.env`, and `settings.yaml` or `defaults.yaml` in the working directory. A `config.yaml` there is not read.
+The transform's sections are `pipeline`, `source`, `sink`, `transforms`, `enrichment_tables` and `dlq`, and [config-schema.yaml](../config-schema.yaml) lists every key in them. `--config` or `DFE_TRANSFORM_VRL_CONFIG` names the file, and it is the only file read. With neither, the wrapper reads scalo's cascade: `./.env`, then `defaults`, `settings` and `settings.<env>` files (`.yaml` or `.yml`) from the working directory, `./config/`, `/config/` and `~/.config/<APP_NAME>/`. A `config.yaml` in any of them is not read.
 
 The big dials have flat env var overrides for K8s. These are every flat name `apply_flat_env` in `src/config/loader.rs` reads:
 
+<details>
+<summary>Flat env var names</summary>
+
 | Env Var | Config Field |
-|---------|-------------|
+|---|---|
 | `DFE_TRANSFORM_VRL_PIPELINE_NAME` | `pipeline.name` |
 | `DFE_TRANSFORM_VRL_KAFKA_SASL_USERNAME` | `source.sasl.username` + `sink.sasl.username` |
 | `DFE_TRANSFORM_VRL_KAFKA_SASL_PASSWORD` | `source.sasl.password` + `sink.sasl.password` |
 | `DFE_TRANSFORM_VRL_KAFKA_SASL_MECHANISM` | `source.sasl.mechanism` + `sink.sasl.mechanism` |
-| `DFE_TRANSFORM_VRL_KAFKA_SECURITY_PROTOCOL` | `source.tls.enabled` + `sink.tls.enabled`, set true when the value contains `SSL`, never set false |
+| `DFE_TRANSFORM_VRL_KAFKA_SECURITY_PROTOCOL` | `source.tls.enabled` + `sink.tls.enabled` |
 | `DFE_TRANSFORM_VRL_SOURCE_TRANSPORT` | `source.transport` (`bus`, `kafka`, `direct` or `grpc`) |
 | `DFE_TRANSFORM_VRL_SOURCE_LISTEN` | `source.listen` |
 | `DFE_TRANSFORM_VRL_SOURCE_BROKERS` | `source.brokers` |
@@ -32,7 +35,7 @@ The big dials have flat env var overrides for K8s. These are every flat name `ap
 | `DFE_TRANSFORM_VRL_SINK_SASL_PASSWORD` | `sink.sasl.password` |
 | `DFE_TRANSFORM_VRL_TRANSFORMS_DIR` | `transforms.dir` |
 | `DFE_TRANSFORM_VRL_DLQ_ENABLED` | `dlq.enabled` |
-| `DFE_TRANSFORM_VRL_DLQ_MODE` | `dlq.mode` (`cascade`, `fan_out`, `file_only` or `kafka_only`) |
+| `DFE_TRANSFORM_VRL_DLQ_MODE` | `dlq.mode` |
 | `DFE_TRANSFORM_VRL_DLQ_QUEUE_CAPACITY` | `dlq.queue_capacity` |
 | `DFE_TRANSFORM_VRL_DLQ_BATCH_SIZE` | `dlq.batch_size` |
 | `DFE_TRANSFORM_VRL_DLQ_FLUSH_INTERVAL_MS` | `dlq.flush_interval_ms` |
@@ -50,13 +53,19 @@ The big dials have flat env var overrides for K8s. These are every flat name `ap
 | `DFE_TRANSFORM_VRL_DLQ_KAFKA_TOPIC_SUFFIX` | `dlq.kafka.topic_suffix` |
 | `DFE_TRANSFORM_VRL_DLQ_KAFKA_COMMON_TOPIC` | `dlq.kafka.common_topic` |
 | `DFE_TRANSFORM_VRL_DLQ_KAFKA_SEND_TIMEOUT_MS` | `dlq.kafka.send_timeout_ms` |
-| `DFE_TRANSFORM_VRL_DLQ_TOPIC` | `dlq.kafka.common_topic`, and sets `dlq.kafka.routing` to `common`. It outranks `_DLQ_KAFKA_COMMON_TOPIC` |
+| `DFE_TRANSFORM_VRL_DLQ_TOPIC` | `dlq.kafka.common_topic` |
+
+</details>
+
+`KAFKA_SECURITY_PROTOCOL` turns TLS on when its value contains `SSL`, and no value turns it off. `DLQ_TOPIC` also sets `dlq.kafka.routing` to `common`, and outranks `_DLQ_KAFKA_COMMON_TOPIC`.
 
 An empty value reads as unset. Every other key of the same sections takes the double-underscore form, `DFE_TRANSFORM_VRL_SINK__TOPIC` for `sink.topic`, and a flat name outranks it.
 
-The chart mounts the Kafka Secret's `username` and `password` into both endpoint pairs, and its `sasl.mechanism` (`PLAIN`, `SCRAM-SHA-512`) into `KAFKA_SASL_MECHANISM`. Outside the chart the shared `KAFKA_SASL_*` names reach both endpoints, and the per-endpoint names override them.
+The chart mounts the Kafka Secret's `username` and `password` into both endpoint pairs, and its `sasl.mechanism` (`PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`) into `KAFKA_SASL_MECHANISM`. Outside the chart the shared `KAFKA_SASL_*` names reach both endpoints, and the per-endpoint names override them.
 
 Either half turns SASL on, an enabled block still missing one once the env layer has run stops startup, and the password is redacted on every output path (`x-scalo-secret` + `writeOnly` in the emitted schema).
+
+`librdkafka_options` is shown as plain text, so a key that names a password or a secret stops startup, as do `*key.pem` and `sasl.oauthbearer.config`.
 
 For Kafka over TLS with a private CA: `tls.ca_paths` takes paths, and the chart mounts no certificate file. Put the CA's PEM text in the rendered config instead:
 
@@ -74,7 +83,7 @@ config:
 
 The same two keys go under `sink`. A CA is public, so a ConfigMap can hold it. Mutual TLS is not supported through the chart, which mounts no client key. KEDA scales on CPU and opens no Kafka connection, so it needs no CA.
 
-In production (`APP_ENV=production`) a Kafka `source` or `sink` without TLS stops startup unless that side's `allow_insecure_transport` is `true` (default `false`, env `DFE_TRANSFORM_VRL_SOURCE__ALLOW_INSECURE_TRANSPORT` or `DFE_TRANSFORM_VRL_SINK__ALLOW_INSECURE_TRANSPORT`), for in-cluster traffic a mesh already encrypts. SASL PLAIN needs TLS in every environment.
+In production (`APP_ENV=production`) a Kafka `source` or `sink` without TLS stops startup unless that side's `allow_insecure_transport` is `true` (default `false`, env `DFE_TRANSFORM_VRL_SOURCE__ALLOW_INSECURE_TRANSPORT` or `DFE_TRANSFORM_VRL_SINK__ALLOW_INSECURE_TRANSPORT`), for in-cluster traffic a mesh already encrypts. SASL PLAIN needs TLS in every environment. Production also stops on `tls.skip_verify: true`, which `allow_insecure_transport` doesn't lift.
 
 On the direct transport `source.tls` and `sink.tls` do nothing. `source.listen_tls` serves the Push listener over TLS and takes scalo's server `tls` section (`profile`, `cert_file`, `key_file`, `ca_files`, `client_auth`). `sink.endpoint_tls` is scalo's client `tls` section for an `https://` `sink.endpoint` (`profile`, `trust`, `ca_paths`, `server_name`). Both are in scalo-rs `docs/api/tls.md`. Unset, the listener serves plaintext and an `https://` endpoint takes scalo's client defaults:
 
@@ -121,22 +130,150 @@ DFE_TRANSFORM_VRL_METRICS__OTEL__ENABLED=false   # OTLP metric push, on by defau
 
 A single underscore (`DFE_TRANSFORM_VRL_METRICS_ADDRESS`) produces a flat key that matches no section and is ignored, and scalo warns for that spelling at startup. The memory guard is the exception: scalo reads `DFE_TRANSFORM_VRL_MEMORY_LIMIT_BYTES`, `DFE_TRANSFORM_VRL_MEMORY_PRESSURE_THRESHOLD` and `DFE_TRANSFORM_VRL_MEMORY_CGROUP_HEADROOM` on a single underscore.
 
+## Keys and defaults
+
+The keys of the transform's sections, with the value each has when unset. `-` means no value. [config-schema.yaml](../config-schema.yaml) has each type, and the keys inside `listen_tls` and `endpoint_tls`.
+
+The pipeline identity and the VRL files:
+
+| Key | Default |
+|---|---|
+| `pipeline.name` | `default` |
+| `pipeline.batch_size` | `1000`, not applied |
+| `pipeline.batch_timeout_ms` | `100`, not applied |
+| `transforms.dir` | - |
+| `transforms.files` | - |
+
+The source, on either transport:
+
+<details>
+<summary>Source keys</summary>
+
+| Key | Default |
+|---|---|
+| `source.transport` | `bus` |
+| `source.listen` | `0.0.0.0:6000` |
+| `source.listen_tls` | - |
+| `source.allow_insecure_transport` | `false` |
+| `source.brokers` | `localhost:9092` |
+| `source.topics` | `events` |
+| `source.group_id` | `dfe-transform-vrl` |
+| `source.auto_offset_reset` | `latest` |
+| `source.session_timeout_ms` | `30000` |
+| `source.statistics_interval_ms` | `5000` |
+| `source.commit_interval_ms` | `5000`, not applied |
+| `source.max_buffer_bytes` | `67108864` (64 MiB) |
+| `source.librdkafka_options` | `{}` |
+| `source.acknowledgements.enabled` | `true` |
+
+</details>
+
+The sink, on either transport:
+
+<details>
+<summary>Sink keys</summary>
+
+| Key | Default |
+|---|---|
+| `sink.transport` | `bus` |
+| `sink.endpoint` | `http://dfe-loader:6000` |
+| `sink.endpoint_tls` | - |
+| `sink.allow_insecure_transport` | `false` |
+| `sink.brokers` | `localhost:9092` |
+| `sink.topic` | `""`, required on `bus` |
+| `sink.key_field` | `""`, not applied |
+| `sink.compression` | `zstd` |
+| `sink.max_buffer_bytes` | `67108864` (64 MiB) |
+| `sink.message_timeout_ms` | `300000` |
+| `sink.librdkafka_options` | `{}` |
+
+</details>
+
+`source.statistics_interval_ms: 0` turns librdkafka statistics off, which leaves the lag that `/scaling/pressure` reads at zero. A direct source that holds acknowledgements caps the producer's `message.timeout.ms` at 15 s, unless `sink.librdkafka_options` sets it.
+
+Kafka credentials and TLS take the same keys under `source` and under `sink`:
+
+| Key | Default |
+|---|---|
+| `sasl.enabled` | `false` |
+| `sasl.mechanism` | `scram_sha_512` |
+| `sasl.username`, `sasl.password` | `""` |
+| `tls.enabled` | `false` |
+| `tls.skip_verify` | `false` |
+| `tls.profile` | `cnsa2` |
+| `tls.exception` | - |
+| `tls.trust` | `native`, or `bundle` with `ca_paths` |
+| `tls.ca_paths` | `[]` |
+| `tls.client_cert_path`, `tls.client_key_path` | - |
+
+Kafka takes no `tls.pin_sha256` or `tls.server_name`.
+
+Each entry of `enrichment_tables` describes one table, and the list is empty by default:
+
+| Key | Default |
+|---|---|
+| `name` | `""` |
+| `key_columns` | `[]` |
+| `path` | `""`, the flat form of a file table |
+| `source.type` | - (`file`, `mmdb`, `stix` or `sqlite`) |
+| `source.path` | - |
+| `source.format` | `auto` (`csv`, `json` or `yaml`), `file` only |
+| `source.query` | -, required for `sqlite` |
+| `schema` | `{}` |
+| `refresh.interval_secs` | -, at least 60 |
+| `max_bytes` | - |
+
+`schema` maps a column to `int`, `integer`, `float`, `bool`, `boolean`, `date`, `timestamp`, `date|<format>` or `timestamp|<format>`, and `asis`, `bytes` and `string` leave the text alone. Without it a CSV cell is a string. A table over `max_bytes` stops startup, and a reload over it keeps the rows the table has.
+
+The dead-letter queue, which [Dead letters](../internals.md#dead-letters) explains:
+
+<details>
+<summary>Dead-letter queue keys</summary>
+
+| Key | Default |
+|---|---|
+| `dlq.enabled` | `true` |
+| `dlq.mode` | `cascade` (`fan_out`, `file_only`, `kafka_only`) |
+| `dlq.queue_capacity` | `10000` |
+| `dlq.batch_size` | `256` |
+| `dlq.flush_interval_ms` | `100` |
+| `dlq.max_payload_bytes` | `524288` (512 KiB) |
+| `dlq.file.enabled` | `true` |
+| `dlq.file.path` | `/var/spool/scalo/dlq` |
+| `dlq.file.rotation` | `hourly` |
+| `dlq.file.max_age_days` | - (30 under `stamped` naming) |
+| `dlq.file.compress_rotated.codec` | `gzip` |
+| `dlq.file.max_bytes` | - |
+| `dlq.file.max_files` | - |
+| `dlq.file.naming` | `stamped` |
+| `dlq.file.durable` | `false` |
+| `dlq.file.file_mode`, `dlq.file.dir_mode` | - |
+| `dlq.kafka.enabled` | `true` |
+| `dlq.kafka.routing` | `common` |
+| `dlq.kafka.topic_suffix` | `.dlq` |
+| `dlq.kafka.common_topic` | `dfe_transform_dlq` |
+| `dlq.kafka.send_timeout_ms` | `5000` |
+
+</details>
+
 ## Reload
 
-`ConfigReloader` (file polling + SIGHUP) re-reads and re-validates the file and swaps `SharedConfig<HotConfig>`. A bad edit logs `Config reload failed, keeping current config` and counts in `config_reloads_total{result="error"}`, and the service keeps running. The reloadable subset has three fields, and the pipeline reads none of them:
+With `--config`, `ConfigReloader` (file polling + SIGHUP) re-reads and re-validates the file and swaps `SharedConfig<HotConfig>`. A bad edit logs `Config reload failed, keeping current config` and counts in `config_reloads_total{result="error"}`, and the service keeps running. The reloadable subset has three fields, and the pipeline reads none of them:
 
-| Field | What it would control | State |
-|-------|----------------------|-------|
-| `pipeline.batch_size` | Events per transform chunk | not applied -- the chunk size is `batch_processing.max_chunk_size`, a scalo section |
+| Field | Would control | State |
+|---|---|---|
+| `pipeline.batch_size` | Events per transform chunk | not applied, see below |
 | `pipeline.batch_timeout_ms` | Max wait before flushing partial batch | not applied -- no such timer |
 | `sink.key_field` | Kafka partition key path | not applied -- scalo-rs#78 |
+
+The chunk size is `batch_processing.max_chunk_size`, a scalo section.
 
 `config::INERT_SETTINGS` lists those three and `source.commit_interval_ms`, which the production Kafka profile leaves unread because librdkafka auto-commit is off and the engine commits after each sink ack. The wrapper warns at startup for each one a deployment has moved off its default.
 
 The fields below are bound to connections, compiled programs, or server sockets set up at startup. Changing them needs a pod restart, and the chart rolls the pods: a config change alters the `checksum/config` annotation on the pod template.
 
 | Field | Why |
-|-------|-----|
+|---|---|
 | `pipeline.name` | The producer's `client.id` and the log fields. The consumer group is `source.group_id` |
 | `source.*` | rdkafka consumer or Push listener: connection, subscription, auth, TLS, buffers |
 | `sink.transport`, `sink.endpoint`, `sink.endpoint_tls` | The sink built at startup |
@@ -156,6 +293,6 @@ No chart is committed here. At release, hyperi-ci runs the binary's `generate-ar
 
 To see the chart a release would ship, build the binary and run `hyperi-ci chart assemble --binary target/debug/dfe-transform-vrl --image ghcr.io/hyperi-io/dfe-transform-vrl:<tag>@sha256:<digest> --version <version>`. It prints the chart directory it wrote.
 
-The ScaledObject scales on CPU alone, because `contract()` sets `KafkaLagTrigger::disabled()`. Consumer-group lag rises when a downstream stage breaks, and more replicas cannot fix that. A deployment adds a trigger with the library's `keda.extraTriggers` value.
+The ScaledObject scales on CPU alone, because `contract()` sets `KafkaLagTrigger::disabled()`. Consumer-group lag rises when a downstream stage breaks, and more replicas can't fix that. A deployment adds a trigger with the library's `keda.extraTriggers` value.
 
-Rotating the Kafka credential does not roll the pods by default, because the env it lands in resolves at pod start. The library chart's `reload.enabled` and `reload.secrets` values add the Stakater Reloader annotations that roll them, on a cluster that runs Reloader.
+Rotating the Kafka credential doesn't roll the pods by default, because the env it lands in resolves at pod start. The library chart's `reload.enabled` and `reload.secrets` values add the Stakater Reloader annotations that roll them, on a cluster that runs Reloader.
