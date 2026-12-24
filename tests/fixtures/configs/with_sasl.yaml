@@ -1,6 +1,5 @@
 pipeline:
   name: prod-pipeline
-  batch_size: 5000
 
 source:
   brokers:
@@ -23,7 +22,6 @@ sink:
     - kafka-2.prod:9092
   topic: enriched_events
   compression: zstd
-  key_field: .org_id
   sasl:
     enabled: true
     mechanism: scram_sha_512

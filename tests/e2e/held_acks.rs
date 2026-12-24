@@ -24,12 +24,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use dfe_transform_vrl::config::hot::HotConfig;
 use dfe_transform_vrl::config::{Config, Transport};
 use dfe_transform_vrl::engine::compiler::compile_vrl;
 use dfe_transform_vrl::metrics::TransformMetrics;
 use dfe_transform_vrl::pipeline;
-use scalo::config::shared::SharedConfig;
 use scalo::memory::{MemoryGuard, MemoryGuardConfig};
 use scalo::transport::grpc::{GrpcConfig, GrpcTransport};
 use scalo::transport::kafka::{KafkaAdmin, KafkaConfig, KafkaProfile, KafkaTransport};
@@ -128,7 +126,6 @@ impl Transform {
             pool,
             BatchProcessingConfig::default(),
         ));
-        let hot_config = SharedConfig::new(HotConfig::from_config(&config));
         let shutdown = CancellationToken::new();
 
         let task = tokio::spawn({
@@ -139,7 +136,6 @@ impl Transform {
                     &listener,
                     &sender,
                     program,
-                    hot_config,
                     &Arc::new(TransformMetrics::default()),
                     Arc::new(AtomicBool::new(false)),
                     shutdown,

@@ -27,11 +27,9 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::dlq::dlq_entries;
-use dfe_transform_vrl::config::hot::HotConfig;
 use dfe_transform_vrl::engine::compiler::compile_vrl;
 use dfe_transform_vrl::metrics::TransformMetrics;
 use dfe_transform_vrl::pipeline::run_governed_pipeline;
-use scalo::config::shared::SharedConfig;
 use scalo::transport::{MemoryConfig, MemoryTransport, TransportReceiver, TransportSender};
 use scalo::worker::engine::BatchProcessingConfig;
 use scalo::worker::{AdaptiveWorkerPool, BatchEngine, WorkerPoolConfig};
@@ -42,12 +40,11 @@ use tokio_util::sync::CancellationToken;
 struct Harness {
     source: Arc<MemoryTransport>,
     sink: Arc<MemoryTransport>,
-    hot_config: SharedConfig<HotConfig>,
     shutdown: CancellationToken,
 }
 
 impl Harness {
-    fn new(batch_size: usize, batch_timeout_ms: u64, key_field: &str) -> Self {
+    fn new() -> Self {
         let cfg = MemoryConfig {
             buffer_size: 10_000,
             recv_timeout_ms: 10,
@@ -56,17 +53,9 @@ impl Harness {
         let source = Arc::new(MemoryTransport::new(&cfg).expect("memory transport"));
         let sink = Arc::new(MemoryTransport::new(&cfg).expect("memory transport"));
 
-        let hot = HotConfig {
-            batch_size,
-            batch_timeout_ms,
-            key_field: key_field.to_string(),
-        };
-        let hot_config = SharedConfig::new(hot);
-
         Self {
             source,
             sink,
-            hot_config,
             shutdown: CancellationToken::new(),
         }
     }
@@ -125,7 +114,7 @@ fn engine() -> Arc<BatchEngine> {
 
 #[tokio::test]
 async fn test_pipeline_passes_json_through_identity_vrl() {
-    let h = Harness::new(10, 50, ".id");
+    let h = Harness::new();
     h.send_json(r#"{"id": "evt-1", "value": 42}"#).await;
     h.send_json(r#"{"id": "evt-2", "value": 100}"#).await;
 
@@ -135,7 +124,6 @@ async fn test_pipeline_passes_json_through_identity_vrl() {
     // Run the pipeline in the background
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
-    let hot = h.hot_config.clone();
     let shutdown = h.shutdown.clone();
     let eng = engine();
     let pipeline = tokio::spawn(async move {
@@ -146,7 +134,6 @@ async fn test_pipeline_passes_json_through_identity_vrl() {
             &*source,
             &*sink,
             prog,
-            hot,
             &metrics,
             ready,
             shutdown,
@@ -177,7 +164,7 @@ async fn test_pipeline_passes_json_through_identity_vrl() {
 
 #[tokio::test]
 async fn test_pipeline_transforms_events_with_vrl_mutation() {
-    let h = Harness::new(5, 50, ".id");
+    let h = Harness::new();
     h.send_json(r#"{"id": "a", "level": "info", "msg": "hello"}"#)
         .await;
     h.send_json(r#"{"id": "b", "level": "warn", "msg": "careful"}"#)
@@ -188,7 +175,6 @@ async fn test_pipeline_transforms_events_with_vrl_mutation() {
 
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
-    let hot = h.hot_config.clone();
     let shutdown = h.shutdown.clone();
     let eng = engine();
     let pipeline = tokio::spawn(async move {
@@ -199,7 +185,6 @@ async fn test_pipeline_transforms_events_with_vrl_mutation() {
             &*source,
             &*sink,
             prog,
-            hot,
             &metrics,
             ready,
             shutdown,
@@ -228,7 +213,7 @@ async fn test_pipeline_transforms_events_with_vrl_mutation() {
 
 #[tokio::test]
 async fn test_pipeline_vrl_abort_drops_message() {
-    let h = Harness::new(5, 50, ".id");
+    let h = Harness::new();
     // Three events: two should pass, one should abort
     h.send_json(r#"{"id": "keep-1", "drop": false}"#).await;
     h.send_json(r#"{"id": "drop-1", "drop": true}"#).await;
@@ -238,7 +223,6 @@ async fn test_pipeline_vrl_abort_drops_message() {
 
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
-    let hot = h.hot_config.clone();
     let shutdown = h.shutdown.clone();
     let eng = engine();
     let pipeline = tokio::spawn(async move {
@@ -249,7 +233,6 @@ async fn test_pipeline_vrl_abort_drops_message() {
             &*source,
             &*sink,
             prog,
-            hot,
             &metrics,
             ready,
             shutdown,
@@ -279,7 +262,7 @@ async fn test_pipeline_vrl_abort_drops_message() {
 
 #[tokio::test]
 async fn test_pipeline_skips_malformed_json_but_continues() {
-    let h = Harness::new(10, 50, ".id");
+    let h = Harness::new();
     h.send_json(r#"{"id": "good-1", "value": 1}"#).await;
     // Intentional malformed JSON
     h.source
@@ -291,7 +274,6 @@ async fn test_pipeline_skips_malformed_json_but_continues() {
 
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
-    let hot = h.hot_config.clone();
     let shutdown = h.shutdown.clone();
     let eng = engine();
     let pipeline = tokio::spawn(async move {
@@ -302,7 +284,6 @@ async fn test_pipeline_skips_malformed_json_but_continues() {
             &*source,
             &*sink,
             prog,
-            hot,
             &metrics,
             ready,
             shutdown,
@@ -331,7 +312,7 @@ async fn test_pipeline_skips_malformed_json_but_continues() {
 
 #[tokio::test]
 async fn test_pipeline_vrl_runtime_error_skips_event() {
-    let h = Harness::new(10, 50, ".id");
+    let h = Harness::new();
     // Second event triggers string! on an integer -> runtime error
     h.send_json(r#"{"id": "s1", "name": "alice"}"#).await;
     h.send_json(r#"{"id": "s2", "name": 42}"#).await;
@@ -342,7 +323,6 @@ async fn test_pipeline_vrl_runtime_error_skips_event() {
 
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
-    let hot = h.hot_config.clone();
     let shutdown = h.shutdown.clone();
     let eng = engine();
     let pipeline = tokio::spawn(async move {
@@ -353,7 +333,6 @@ async fn test_pipeline_vrl_runtime_error_skips_event() {
             &*source,
             &*sink,
             prog,
-            hot,
             &metrics,
             ready,
             shutdown,
@@ -383,7 +362,7 @@ async fn test_pipeline_vrl_runtime_error_skips_event() {
 
 #[tokio::test]
 async fn test_pipeline_large_batch_of_mixed_events() {
-    let h = Harness::new(50, 100, ".id");
+    let h = Harness::new();
 
     // 100 events: 50 normal, 25 with abort, 25 with runtime errors
     for i in 0..100 {
@@ -406,7 +385,6 @@ async fn test_pipeline_large_batch_of_mixed_events() {
 
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
-    let hot = h.hot_config.clone();
     let shutdown = h.shutdown.clone();
     let eng = engine();
     let pipeline = tokio::spawn(async move {
@@ -417,7 +395,6 @@ async fn test_pipeline_large_batch_of_mixed_events() {
             &*source,
             &*sink,
             prog,
-            hot,
             &metrics,
             ready,
             shutdown,
@@ -449,7 +426,7 @@ const MESSAGEPACK_RECORD: &[u8] = b"\x81\xa2id\xa4mp-1";
 
 #[tokio::test]
 async fn test_pipeline_refuses_a_messagepack_record() {
-    let h = Harness::new(10, 50, ".id");
+    let h = Harness::new();
     h.send_json(r#"{"id": "json-1"}"#).await;
     let sent = h
         .source
@@ -466,7 +443,6 @@ async fn test_pipeline_refuses_a_messagepack_record() {
 
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
-    let hot = h.hot_config.clone();
     let shutdown = h.shutdown.clone();
     let eng = engine();
     let pipeline = tokio::spawn(async move {
@@ -476,7 +452,6 @@ async fn test_pipeline_refuses_a_messagepack_record() {
             &*source,
             &*sink,
             prog,
-            hot,
             &transform_metrics,
             ready,
             shutdown,
@@ -529,12 +504,11 @@ async fn test_pipeline_refuses_a_messagepack_record() {
 
 #[tokio::test]
 async fn test_pipeline_shutdown_stops_loop_promptly() {
-    let h = Harness::new(10, 100, ".id");
+    let h = Harness::new();
     let prog = compile_program(".");
 
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
-    let hot = h.hot_config.clone();
     let shutdown = h.shutdown.clone();
     let eng = engine();
     let pipeline = tokio::spawn(async move {
@@ -545,7 +519,6 @@ async fn test_pipeline_shutdown_stops_loop_promptly() {
             &*source,
             &*sink,
             prog,
-            hot,
             &metrics,
             ready,
             shutdown,
@@ -572,65 +545,10 @@ async fn test_pipeline_shutdown_stops_loop_promptly() {
 }
 
 #[tokio::test]
-async fn test_pipeline_hot_reload_batch_size_picked_up() {
-    let h = Harness::new(2, 50, ".id");
-
-    // Send 10 events
-    for i in 0..10 {
-        h.send_json(&format!(r#"{{"id":"e{i}","n":{i}}}"#)).await;
-    }
-
-    let prog = compile_program(".");
-
-    let source = Arc::clone(&h.source);
-    let sink = Arc::clone(&h.sink);
-    let hot = h.hot_config.clone();
-    let shutdown = h.shutdown.clone();
-    let eng = engine();
-    let pipeline = tokio::spawn(async move {
-        let metrics = Arc::new(TransformMetrics::default());
-        let ready = Arc::new(AtomicBool::new(false));
-        run_governed_pipeline(
-            &eng,
-            &*source,
-            &*sink,
-            prog,
-            hot,
-            &metrics,
-            ready,
-            shutdown,
-            None,
-            "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await
-    });
-
-    // Let some batches drain.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    // Update hot config (the driver owns batch sizing now via the engine's
-    // chunk size / governor, so this is a no-op for throughput -- the update
-    // path must still apply cleanly without disturbing delivery).
-    h.hot_config.update(HotConfig {
-        batch_size: 100,
-        batch_timeout_ms: 50,
-        key_field: ".id".to_string(),
-    });
-
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let out = h.drain_sink(50).await;
-    h.shutdown();
-    pipeline.await.unwrap().unwrap();
-
-    assert_eq!(out.len(), 10, "all events should drain");
-}
-
-#[tokio::test]
 async fn test_pipeline_routes_to_sink_topic() {
-    // The sender's `key` is the destination topic (scalo-rs#78), so every
-    // record routes on the sink topic, never on `key_field`.
-    let h = Harness::new(5, 50, ".org_id");
+    // The sender's `key` is the destination topic, so every record routes on
+    // the sink topic, whatever it holds.
+    let h = Harness::new();
     h.send_json(r#"{"id":"e1","org_id":"tenant-a","x":1}"#)
         .await;
     h.send_json(r#"{"id":"e2","org_id":"tenant-b","x":2}"#)
@@ -640,7 +558,6 @@ async fn test_pipeline_routes_to_sink_topic() {
 
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
-    let hot = h.hot_config.clone();
     let shutdown = h.shutdown.clone();
     let eng = engine();
     let pipeline = tokio::spawn(async move {
@@ -651,7 +568,6 @@ async fn test_pipeline_routes_to_sink_topic() {
             &*source,
             &*sink,
             prog,
-            hot,
             &metrics,
             ready,
             shutdown,
@@ -689,12 +605,11 @@ async fn test_pipeline_routes_to_sink_topic() {
 
 #[tokio::test]
 async fn test_pipeline_empty_source_idles_quietly() {
-    let h = Harness::new(10, 50, ".id");
+    let h = Harness::new();
     let prog = compile_program(".");
 
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
-    let hot = h.hot_config.clone();
     let shutdown = h.shutdown.clone();
     let eng = engine();
     let pipeline = tokio::spawn(async move {
@@ -705,7 +620,6 @@ async fn test_pipeline_empty_source_idles_quietly() {
             &*source,
             &*sink,
             prog,
-            hot,
             &metrics,
             ready,
             shutdown,
@@ -728,7 +642,7 @@ async fn test_pipeline_empty_source_idles_quietly() {
 
 #[tokio::test]
 async fn test_pipeline_stress_1000_events() {
-    let h = Harness::new(100, 50, ".id");
+    let h = Harness::new();
 
     for i in 0..1_000 {
         h.send_json(&format!(
@@ -746,7 +660,6 @@ async fn test_pipeline_stress_1000_events() {
 
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
-    let hot = h.hot_config.clone();
     let shutdown = h.shutdown.clone();
     let eng = engine();
     let pipeline = tokio::spawn(async move {
@@ -757,7 +670,6 @@ async fn test_pipeline_stress_1000_events() {
             &*source,
             &*sink,
             prog,
-            hot,
             &metrics,
             ready,
             shutdown,
@@ -800,7 +712,7 @@ async fn test_pipeline_stress_1000_events() {
 async fn test_pipeline_with_worker_pool_parallel_processing() {
     use scalo::worker::{AdaptiveWorkerPool, WorkerPoolConfig};
 
-    let h = Harness::new(20, 50, ".id");
+    let h = Harness::new();
     for i in 0..50 {
         h.send_json(&format!(r#"{{"id":"e{i}","n":{i}}}"#)).await;
     }
@@ -824,7 +736,6 @@ async fn test_pipeline_with_worker_pool_parallel_processing() {
 
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
-    let hot = h.hot_config.clone();
     let shutdown = h.shutdown.clone();
     let eng = engine();
     let pipeline = tokio::spawn(async move {
@@ -835,7 +746,6 @@ async fn test_pipeline_with_worker_pool_parallel_processing() {
             &*source,
             &*sink,
             prog,
-            hot,
             &metrics,
             ready,
             shutdown,
@@ -876,11 +786,6 @@ async fn test_pipeline_burst_drains_with_concurrent_reader() {
     let source = Arc::new(MemoryTransport::new(&cfg).expect("memory transport"));
     let sink = Arc::new(MemoryTransport::new(&cfg).expect("memory transport"));
 
-    let hot_config = SharedConfig::new(HotConfig {
-        batch_size: 20,
-        batch_timeout_ms: 50,
-        key_field: ".id".to_string(),
-    });
     let shutdown = CancellationToken::new();
 
     // Send a burst
@@ -905,7 +810,6 @@ async fn test_pipeline_burst_drains_with_concurrent_reader() {
             &*source_pipeline,
             &*sink_pipeline,
             prog,
-            hot_config,
             &metrics,
             ready,
             shutdown_pipeline,
@@ -944,7 +848,7 @@ async fn test_pipeline_with_real_metrics_recorder() {
     // Exercise the ServiceMetrics / layered-groups recording branches by using
     // TransformMetrics::new() with a real MetricsManager rather than the
     // test-default (which has all layers as None).
-    let h = Harness::new(10, 50, ".id");
+    let h = Harness::new();
     for i in 0..5 {
         h.send_json(&format!(r#"{{"id":"m{i}","level":"info"}}"#))
             .await;
@@ -957,7 +861,6 @@ async fn test_pipeline_with_real_metrics_recorder() {
 
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
-    let hot = h.hot_config.clone();
     let shutdown = h.shutdown.clone();
     let eng = engine();
     let pipeline = tokio::spawn(async move {
@@ -967,7 +870,6 @@ async fn test_pipeline_with_real_metrics_recorder() {
             &*source,
             &*sink,
             prog,
-            hot,
             &transform_metrics,
             ready,
             shutdown,
@@ -1010,20 +912,18 @@ async fn a_record_the_sink_refuses_for_good_goes_to_the_dlq() {
         .await
         .unwrap();
 
-    let h = Harness::new(10, 50, ".id");
+    let h = Harness::new();
     let big = format!(r#"{{"id":"too-big","pad":"{}"}}"#, "x".repeat(1024));
     h.send_json(&big).await;
 
     let source = Arc::clone(&h.source);
     let shutdown = h.shutdown.clone();
-    let hot = h.hot_config.clone();
     let pipeline = tokio::spawn(async move {
         run_governed_pipeline(
             &eng,
             &*source,
             &sink,
             compile_program("."),
-            hot,
             &Arc::new(TransformMetrics::default()),
             Arc::new(AtomicBool::new(false)),
             shutdown,

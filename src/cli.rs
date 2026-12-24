@@ -24,7 +24,6 @@ use scalo::config::shared::SharedConfig;
 use scalo::scaling::ScalingComponent;
 use tracing::{debug, error, info};
 
-use crate::config::hot::HotConfig;
 use crate::config::{Config, ENV_PREFIX};
 use crate::engine::{budget, compiler};
 use crate::{metrics, pipeline};
@@ -73,12 +72,6 @@ impl ServiceApp for App {
             .map_err(|e| CliError::Config(format!("validation failed: {e}")))?;
         config.register_sections();
         Ok(config)
-    }
-
-    /// Say so for every dial this deployment has turned that reaches nothing,
-    /// before the idle gate, so an idle pipeline reports it too.
-    fn on_config_loaded(&self, config: &Config) {
-        config.warn_inert_settings();
     }
 
     /// Not ready until `run_service` installs the pipeline's check.
@@ -186,9 +179,6 @@ async fn run_transform_service(
         topics = ?config.source.topics,
         sink_brokers = ?config.sink.brokers,
         sink_topic = %config.sink.topic,
-        key_field = %config.sink.key_field,
-        batch_size = config.pipeline.batch_size,
-        batch_timeout_ms = config.pipeline.batch_timeout_ms,
         transform_dir = ?config.transforms.dir,
         transform_files = ?config.transforms.files,
         enrichment_tables = config.enrichment_tables.len(),
@@ -275,18 +265,9 @@ async fn run_transform_service(
     });
     info!("readiness check wired into scalo metrics server");
 
-    // Reloadable config subset. Every field in it is on `INERT_SETTINGS`, so a
-    // reload re-validates the file and changes no pipeline behaviour. Logged at
-    // debug: `warn_inert_settings` in `on_config_loaded` is what an operator needs to see.
-    let hot_config = SharedConfig::new(HotConfig::from_config(&config));
-    debug!(
-        batch_size = config.pipeline.batch_size,
-        batch_timeout_ms = config.pipeline.batch_timeout_ms,
-        key_field = %config.sink.key_field,
-        "reloadable config subset initialised"
-    );
-
-    // Config reloader: file polling + SIGHUP -> reload hot-config subset
+    // Config reloader: file polling + SIGHUP. A reload re-reads and re-validates
+    // the file and re-registers its sections, and the pipeline keeps what it
+    // started with.
     let resolved_config_path = config_path.map(PathBuf::from);
 
     let _reloader_handle = {
@@ -299,7 +280,7 @@ async fn run_transform_service(
                 enable_sighup: true,
                 ..Default::default()
             },
-            hot_config.clone(),
+            SharedConfig::new(()),
             move || {
                 let full = scalo::config::load_typed::<Config>(
                     reload_path.as_ref().and_then(|p| p.to_str()),
@@ -309,26 +290,16 @@ async fn run_transform_service(
                 full.validate()
                     .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
                 full.register_sections();
-                Ok(HotConfig::from_config(&full))
-            },
-            |hot| {
-                if hot.batch_size == 0 {
-                    return Err("batch_size must be > 0".into());
-                }
                 Ok(())
             },
+            |()| Ok(()),
         )
-        .with_post_reload_hook(|hot| {
-            debug!(
-                batch_size = hot.batch_size,
-                batch_timeout_ms = hot.batch_timeout_ms,
-                key_field = %hot.key_field,
-                "config reload applied"
-            );
+        .with_post_reload_hook(|()| {
+            debug!("config file re-read");
             scalo::logger::security::config_changed(
                 "config_reload",
                 "system",
-                "pipeline config reloaded",
+                "config file re-read",
             );
         });
         reloader.start()
@@ -387,7 +358,6 @@ async fn run_transform_service(
     let result = pipeline::run(
         &config,
         program,
-        hot_config.clone(),
         Arc::clone(&transform_metrics),
         ready_flag,
         shutdown_token,
@@ -576,7 +546,6 @@ mod tests {
         let yaml = r#"
 pipeline:
   name: "test-pipeline"
-  batch_size: 100
 source:
   brokers: ["localhost:9092"]
   group_id: "test-group"
@@ -585,7 +554,6 @@ source:
 sink:
   brokers: ["localhost:9092"]
   topic: "out"
-  key_field: ".id"
   compression: "none"
 transforms:
   files: ["transform.vrl"]
@@ -595,6 +563,5 @@ transforms:
         let app = parse(&["run"]);
         let config = app.load_config(Some(path.to_str().unwrap())).unwrap();
         assert_eq!(config.pipeline.name, "test-pipeline");
-        assert_eq!(config.pipeline.batch_size, 100);
     }
 }

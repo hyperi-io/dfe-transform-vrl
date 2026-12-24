@@ -53,7 +53,6 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use scalo::SelfRegulationGovernor;
-use scalo::config::shared::SharedConfig;
 use scalo::dlq::{Dlq, DlqConfig};
 use scalo::logger::log_sampled;
 use scalo::memory::MemoryGuard;
@@ -139,7 +138,6 @@ type DeserResult = Result<(Value, Input), (Input, String)>;
 /// apart by the [`crate::Error`] variant.
 type VrlOutcome = (Input, Result<Value, crate::Error>);
 
-use crate::config::hot::HotConfig;
 use crate::config::{Config, SinkConfig};
 use crate::engine::runner::run_vrl;
 use crate::kafka;
@@ -159,7 +157,6 @@ use crate::metrics::TransformMetrics;
 pub async fn run(
     config: &Config,
     program: Arc<Program>,
-    hot_config: SharedConfig<HotConfig>,
     transform_metrics: Arc<TransformMetrics>,
     ready_flag: Arc<AtomicBool>,
     shutdown: CancellationToken,
@@ -193,7 +190,6 @@ pub async fn run(
             &listener,
             &producer,
             program,
-            hot_config,
             &transform_metrics,
             ready_flag,
             shutdown,
@@ -271,7 +267,6 @@ pub async fn run(
         consumer.as_ref(),
         &producer,
         program,
-        hot_config,
         &transform_metrics,
         ready_flag,
         shutdown,
@@ -471,7 +466,6 @@ pub async fn run_governed_pipeline<R, S>(
     receiver: &R,
     sender: &S,
     program: Arc<Program>,
-    hot_config: SharedConfig<HotConfig>,
     transform_metrics: &Arc<TransformMetrics>,
     ready_flag: Arc<AtomicBool>,
     shutdown: CancellationToken,
@@ -496,8 +490,6 @@ where
     // counted in a marker record the sink takes back out. The commit_tokens flow
     // through untouched via `map_records`, so a fan-in never under-acks the
     // source offsets.
-    // Every `hot_config` field is on `INERT_SETTINGS`, so nothing here reads it.
-    let _ = &hot_config;
     let process = {
         let program = Arc::clone(&program);
         let transform_metrics = Arc::clone(transform_metrics);
@@ -903,8 +895,7 @@ fn transform_records(
         .record(vrl_start.elapsed().as_secs_f64());
 
     // Phase 3: serialise the surviving events back to JSON and build the
-    // output records, each keyed by the sink topic. The sender has no slot for
-    // a partition key (scalo-rs#78), so `sink.key_field` is not applied.
+    // output records, each keyed by the sink topic.
     let ser_start = Instant::now();
     // Each event and its input are dropped as soon as its bytes are built.
     let mut out_records: Vec<Record> = Vec::with_capacity(transformed.len());
@@ -1674,11 +1665,6 @@ mod tests {
                     &listener,
                     &sink,
                     Arc::new(abort_unkept()),
-                    SharedConfig::new(HotConfig {
-                        batch_size: 10,
-                        batch_timeout_ms: 50,
-                        key_field: String::new(),
-                    }),
                     &transform_metrics,
                     Arc::new(AtomicBool::new(false)),
                     shutdown.clone(),
@@ -1762,11 +1748,6 @@ mod tests {
                 .expect("VRL compile")
                 .program,
         );
-        let hot_config = SharedConfig::new(HotConfig {
-            batch_size: 10,
-            batch_timeout_ms: 50,
-            key_field: ".id".to_string(),
-        });
         let metrics = Arc::new(TransformMetrics::new(manager, "0.1.0", "ffff"));
         let shutdown = CancellationToken::new();
 
@@ -1775,7 +1756,6 @@ mod tests {
             &source,
             sink,
             program,
-            hot_config,
             &metrics,
             Arc::new(AtomicBool::new(false)),
             shutdown.clone(),

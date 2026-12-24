@@ -164,11 +164,6 @@ fn removed_key_file<'de, D: serde::Deserializer<'de>>(
 /// - `sink.librdkafka_options` -- passed to `ClientConfig` at creation
 /// - `transforms.*` -- VRL programs compiled at startup, immutable for process lifetime
 /// - `dlq.*` -- the dead-letter queue is spawned at startup
-///
-/// ## Accepted but not applied
-///
-/// [`Config::inert_settings`] is the list, and the wrapper warns at startup for
-/// each one a deployment has actually set.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Config {
@@ -389,18 +384,12 @@ pub struct RefreshConfig {
 pub struct PipelineConfig {
     /// Pipeline name, used in the producer's `client.id` and the log fields.
     pub name: String,
-    /// Events per transform batch.
-    pub batch_size: usize,
-    /// Max wait (ms) for a full batch before processing a partial batch.
-    pub batch_timeout_ms: u64,
 }
 
 impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
             name: "default".to_string(),
-            batch_size: 1000,
-            batch_timeout_ms: 100,
         }
     }
 }
@@ -488,7 +477,6 @@ pub struct SourceConfig {
     pub tls: TlsConfig,
     pub auto_offset_reset: String,
     pub session_timeout_ms: u32,
-    pub commit_interval_ms: u32,
     /// librdkafka statistics emission interval (ms). 0 = disabled.
     /// The statistics carry the broker RTT, consumer lag and queue depth
     /// metrics on `/metrics`, and the lag `/scaling/pressure` reports, so 0
@@ -518,7 +506,6 @@ impl Default for SourceConfig {
             tls: TlsConfig::default(),
             auto_offset_reset: "latest".to_string(),
             session_timeout_ms: 30_000,
-            commit_interval_ms: 5_000,
             statistics_interval_ms: 5_000,
             librdkafka_options: BTreeMap::new(),
             acknowledgements: AcknowledgementsConfig::default(),
@@ -541,8 +528,6 @@ pub struct SinkConfig {
     pub endpoint_tls: Option<scalo::tls::ClientTlsConfig>,
     pub brokers: Vec<String>,
     pub topic: String,
-    /// Event field path for Kafka partition key (e.g., ".`org_id`").
-    pub key_field: String,
     /// Compression: none, gzip, lz4, snappy, zstd.
     pub compression: String,
     /// Maximum producer buffer size in bytes.
@@ -569,7 +554,6 @@ impl Default for SinkConfig {
             endpoint_tls: None,
             brokers: vec!["localhost:9092".to_string()],
             topic: String::new(),
-            key_field: String::new(),
             compression: "zstd".to_string(),
             max_buffer_bytes: 67_108_864, // 64 MiB
             sasl: SaslConfig::default(),
@@ -590,52 +574,6 @@ pub struct TransformConfig {
     /// Explicit list of .vrl file paths (loaded in order).
     pub files: Option<Vec<String>>,
 }
-
-// =============================================================================
-// Settings the wrapper accepts but does not apply
-// =============================================================================
-
-/// A setting the config schema accepts, that parses, and that reaches nothing.
-///
-/// An entry here makes the wrapper warn at startup when a deployment sets it,
-/// and gives `every_inert_setting_is_detectable` a surface to walk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InertSetting {
-    /// Dotted key, spelled as a deployment writes it.
-    pub key: &'static str,
-    /// What it fails to reach.
-    pub why: &'static str,
-    /// The key that does the job, where one exists.
-    pub instead: Option<&'static str>,
-}
-
-/// Every setting in that state. See [`Config::inert_settings`].
-pub const INERT_SETTINGS: &[InertSetting] = &[
-    InertSetting {
-        key: "pipeline.batch_size",
-        why: "the batch engine is built by the scalo runtime before run_service, \
-              and takes its chunk size from batch_processing.max_chunk_size",
-        instead: Some("batch_processing.max_chunk_size"),
-    },
-    InertSetting {
-        key: "pipeline.batch_timeout_ms",
-        why: "the governed engine driver has no partial-batch timer -- it blocks \
-              on the consumer and processes whatever the fetch returned",
-        instead: None,
-    },
-    InertSetting {
-        key: "sink.key_field",
-        why: "the producer's key argument carries the destination topic, not a \
-              partition key, so no key is derived from the event (scalo-rs#78)",
-        instead: None,
-    },
-    InertSetting {
-        key: "source.commit_interval_ms",
-        why: "the production profile disables librdkafka auto-commit -- the \
-              engine commits at the at-least-once barrier after each sink ack",
-        instead: None,
-    },
-];
 
 // =============================================================================
 // Config loading cascade -- uses scalo flat_env helpers
@@ -720,9 +658,6 @@ impl ApplyFlatEnv for Config {
         if let Some(v) = flat_env_string(prefix, "SINK_TOPIC") {
             self.sink.topic = v;
         }
-        if let Some(v) = flat_env_string(prefix, "SINK_KEY_FIELD") {
-            self.sink.key_field = v;
-        }
         if let Some(v) = flat_env_string(prefix, "SINK_COMPRESSION") {
             self.sink.compression = v;
         }
@@ -784,46 +719,6 @@ impl Normalize for Config {
 }
 
 impl Config {
-    /// The [`INERT_SETTINGS`] this config has actually moved off their defaults.
-    ///
-    /// A deployment that leaves one alone is not told about it. One that has
-    /// turned the dial is.
-    #[must_use]
-    pub fn inert_settings(&self) -> Vec<InertSetting> {
-        let default = Self::default();
-        INERT_SETTINGS
-            .iter()
-            .copied()
-            .filter(|setting| match setting.key {
-                "pipeline.batch_size" => self.pipeline.batch_size != default.pipeline.batch_size,
-                "pipeline.batch_timeout_ms" => {
-                    self.pipeline.batch_timeout_ms != default.pipeline.batch_timeout_ms
-                }
-                "sink.key_field" => !self.sink.key_field.is_empty(),
-                "source.commit_interval_ms" => {
-                    self.source.commit_interval_ms != default.source.commit_interval_ms
-                }
-                // An entry with no arm here is unreportable;
-                // `every_inert_setting_is_detectable` fails on it at test time.
-                _ => false,
-            })
-            .collect()
-    }
-
-    /// Warn once per inert setting a deployment has set.
-    pub fn warn_inert_settings(&self) {
-        for setting in self.inert_settings() {
-            tracing::warn!(
-                key = setting.key,
-                instead = setting
-                    .instead
-                    .unwrap_or("nothing -- the capability is absent"),
-                "config setting is accepted but not applied: {}",
-                setting.why
-            );
-        }
-    }
-
     /// Register all config sections in the global config registry.
     ///
     /// Enables redacted config dump via `registry::dump_effective()` and
@@ -848,50 +743,10 @@ mod tests {
         scalo::config::load_typed::<Config>(path, ENV_PREFIX).map_err(|e| e.to_string())
     }
 
-    /// Turn each dial in turn and confirm the setting is reported.
-    ///
-    /// Walks [`INERT_SETTINGS`] rather than naming the keys, so an entry added
-    /// without a matching arm in [`Config::inert_settings`] fails here rather
-    /// than going unreported at runtime.
-    #[test]
-    fn every_inert_setting_is_detectable() {
-        for setting in INERT_SETTINGS {
-            let mut config = Config::default();
-            match setting.key {
-                "pipeline.batch_size" => config.pipeline.batch_size += 1,
-                "pipeline.batch_timeout_ms" => config.pipeline.batch_timeout_ms += 1,
-                "sink.key_field" => config.sink.key_field = ".org_id".to_string(),
-                "source.commit_interval_ms" => config.source.commit_interval_ms += 1,
-                other => panic!(
-                    "INERT_SETTINGS carries `{other}` but this test does not know \
-                     how to set it -- add an arm here and in Config::inert_settings"
-                ),
-            }
-            let reported = config.inert_settings();
-            assert!(
-                reported.contains(setting),
-                "setting `{}` was turned but inert_settings() did not report it; \
-                 reported: {:?}",
-                setting.key,
-                reported.iter().map(|s| s.key).collect::<Vec<_>>()
-            );
-        }
-    }
-
-    #[test]
-    fn inert_settings_are_silent_on_an_untouched_config() {
-        assert!(
-            Config::default().inert_settings().is_empty(),
-            "a deployment that has not turned an inert dial must not be warned"
-        );
-    }
-
     #[test]
     fn default_config_has_sensible_defaults() {
         let config = Config::default();
         assert_eq!(config.pipeline.name, "default");
-        assert_eq!(config.pipeline.batch_size, 1000);
-        assert_eq!(config.pipeline.batch_timeout_ms, 100);
         assert_eq!(config.sink.compression, "zstd");
         assert_eq!(config.source.transport, Transport::Bus);
         assert_eq!(config.sink.transport, Transport::Bus);
@@ -1023,7 +878,6 @@ mod tests {
             r#"
 pipeline:
   name: "test-pipeline"
-  batch_size: 5000
 source:
   brokers: ["kafka-1:9092", "kafka-2:9092"]
   topics: ["events"]
@@ -1031,18 +885,15 @@ source:
 sink:
   brokers: ["kafka-1:9092"]
   topic: "output"
-  key_field: ".tenant_id"
 "#,
         )
         .unwrap();
 
         let config = load(Some(path.to_str().unwrap())).unwrap();
         assert_eq!(config.pipeline.name, "test-pipeline");
-        assert_eq!(config.pipeline.batch_size, 5000);
         assert_eq!(config.source.brokers, vec!["kafka-1:9092", "kafka-2:9092"]);
         assert_eq!(config.source.topics, vec!["events"]);
         assert_eq!(config.sink.topic, "output");
-        assert_eq!(config.sink.key_field, ".tenant_id");
     }
 
     #[test]
@@ -1142,7 +993,7 @@ sink:
         let deserialized: Config =
             scalo::yaml::from_str(&yaml, "config.yaml", scalo::yaml::Profile::Config).unwrap();
         assert_eq!(config.pipeline.name, deserialized.pipeline.name);
-        assert_eq!(config.pipeline.batch_size, deserialized.pipeline.batch_size);
+        assert_eq!(config.pipeline.name, deserialized.pipeline.name);
         assert_eq!(config.source.group_id, deserialized.source.group_id);
     }
 
@@ -1386,7 +1237,6 @@ enrichment_tables:
             ("DFE_TRANSFORM_VRL_SOURCE_SASL_PASSWORD", Some("src-pass")),
             ("DFE_TRANSFORM_VRL_SINK_BROKERS", Some("b3:9092")),
             ("DFE_TRANSFORM_VRL_SINK_TOPIC", Some("out")),
-            ("DFE_TRANSFORM_VRL_SINK_KEY_FIELD", Some(".tenant_id")),
             ("DFE_TRANSFORM_VRL_SINK_COMPRESSION", Some("lz4")),
             ("DFE_TRANSFORM_VRL_SINK_SASL_USERNAME", Some("sink-user")),
             ("DFE_TRANSFORM_VRL_SINK_SASL_PASSWORD", Some("sink-pass")),
@@ -1407,7 +1257,6 @@ enrichment_tables:
         assert_eq!(config.source.sasl.password.expose(), "src-pass");
         assert_eq!(config.sink.brokers, vec!["b3:9092"]);
         assert_eq!(config.sink.topic, "out");
-        assert_eq!(config.sink.key_field, ".tenant_id");
         assert_eq!(config.sink.compression, "lz4");
         assert_eq!(config.sink.sasl.username, "sink-user");
         assert_eq!(config.sink.sasl.password.expose(), "sink-pass");
@@ -1786,12 +1635,11 @@ source:
     /// the emitted schema, so the next credential field fails here instead of
     /// shipping as plain config. `*_env`, `*_file` and `*_path` hold the name
     /// of a variable or a path, not the value. The exceptions below are
-    /// columns, field paths and a TLS setting that happen to say `key`, and
+    /// columns and a TLS setting that happen to say `key`, and
     /// the listener TLS secret specs, which name where a PEM lives.
     #[test]
     fn a_secret_named_property_in_the_schema_is_marked_secret() {
-        const NOT_A_VALUE: [&str; 6] = [
-            "key_field",
+        const NOT_A_VALUE: [&str; 5] = [
             "key_columns",
             "key_share",
             "cert_secret",

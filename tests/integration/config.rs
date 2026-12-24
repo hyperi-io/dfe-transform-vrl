@@ -24,8 +24,6 @@ fn load(path: &str) -> Result<Config, String> {
 fn test_load_minimal_config() {
     let config = load(&fixture_path("minimal.yaml")).unwrap();
     assert_eq!(config.pipeline.name, "test-pipeline");
-    assert_eq!(config.pipeline.batch_size, 100);
-    assert_eq!(config.pipeline.batch_timeout_ms, 50);
     assert_eq!(config.source.brokers, vec!["localhost:9092"]);
     assert_eq!(config.source.topics, vec!["test-input"]);
     assert_eq!(config.source.group_id, "test-group");
@@ -36,7 +34,6 @@ fn test_load_minimal_config() {
 fn test_load_sasl_config() {
     let config = load(&fixture_path("with_sasl.yaml")).unwrap();
     assert_eq!(config.pipeline.name, "prod-pipeline");
-    assert_eq!(config.pipeline.batch_size, 5000);
     assert!(config.source.sasl.enabled);
     assert_eq!(config.source.sasl.mechanism, "scram_sha_512");
     // The file-sourced password arrives as written, not as the redaction constant.
@@ -48,7 +45,6 @@ fn test_load_sasl_config() {
     assert!(config.sink.sasl.enabled);
     assert!(config.sink.tls.enabled);
     assert_eq!(config.sink.compression, "zstd");
-    assert_eq!(config.sink.key_field, ".org_id");
 }
 
 #[test]

@@ -21,11 +21,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dfe_transform_vrl::config::Config;
-use dfe_transform_vrl::config::hot::HotConfig;
 use dfe_transform_vrl::engine::compiler::compile_vrl;
 use dfe_transform_vrl::metrics::TransformMetrics;
 use dfe_transform_vrl::pipeline;
-use scalo::config::shared::SharedConfig;
 use scalo::deployment::test_support::shared_service::docker;
 use scalo::transport::kafka::{KafkaAdmin, KafkaConfig, KafkaProfile, KafkaTransport};
 use scalo::transport::{TransportBase, TransportReceiver, TransportSender};
@@ -77,14 +75,6 @@ fn apply_sasl(config: &mut KafkaConfig, kf: &KafkaTestConfig) {
         config.sasl_username = kf.sasl_user.clone();
         config.sasl_password = kf.sasl_password.clone().map(scalo::SensitiveString::from);
     }
-}
-
-fn default_hot_config() -> SharedConfig<HotConfig> {
-    SharedConfig::new(HotConfig {
-        batch_size: 10,
-        batch_timeout_ms: 5000,
-        key_field: String::new(),
-    })
 }
 
 /// A stand-alone batch engine with no byte budget wired, so the pipeline loop
@@ -187,7 +177,6 @@ async fn round_trip(
                 &consumer,
                 &producer,
                 program,
-                default_hot_config(),
                 &Arc::new(TransformMetrics::default()),
                 ready,
                 shutdown,
@@ -364,7 +353,6 @@ impl DlqRun {
                 &consumer,
                 &sender,
                 program,
-                default_hot_config(),
                 &Arc::new(TransformMetrics::default()),
                 Arc::new(AtomicBool::new(false)),
                 shutdown,

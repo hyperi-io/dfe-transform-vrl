@@ -19,13 +19,11 @@
 //! scalo's own cascade (`metrics`, `logger`, `memory`, `scaling` and the other
 //! runtime sections) with the same file as its settings layer.
 
-pub mod hot;
 pub mod loader;
 pub mod validate;
 
-pub use hot::HotConfig;
 pub use loader::{
-    Config, ENV_PREFIX, EnrichmentSourceConfig, EnrichmentTableConfig, FileFormat, INERT_SETTINGS,
-    InertSetting, PipelineConfig, RefreshConfig, SaslConfig, SaslMechanism, SinkConfig,
-    SourceConfig, TlsConfig, TransformConfig, Transport,
+    Config, ENV_PREFIX, EnrichmentSourceConfig, EnrichmentTableConfig, FileFormat, PipelineConfig,
+    RefreshConfig, SaslConfig, SaslMechanism, SinkConfig, SourceConfig, TlsConfig, TransformConfig,
+    Transport,
 };

@@ -19,14 +19,12 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use dfe_transform_vrl::config::hot::HotConfig;
 use dfe_transform_vrl::config::{Config, Transport};
 use dfe_transform_vrl::engine::compiler::compile_vrl;
 use dfe_transform_vrl::metrics::TransformMetrics;
 use dfe_transform_vrl::pipeline::{self, run_governed_pipeline};
 use scalo::SelfRegulationConfig;
 use scalo::SelfRegulationGovernor;
-use scalo::config::shared::SharedConfig;
 use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
 use scalo::transport::grpc::proto::transport_client::TransportClient;
 use scalo::transport::grpc::proto::{Format, PushRequest};
@@ -157,7 +155,6 @@ async fn start_transform(
             .expect("VRL compile")
             .program,
     );
-    let hot_config = SharedConfig::new(HotConfig::from_config(&config));
     let shutdown = CancellationToken::new();
     let task = tokio::spawn({
         let shutdown = shutdown.clone();
@@ -167,7 +164,6 @@ async fn start_transform(
                 &listener,
                 &sender,
                 program,
-                hot_config,
                 &Arc::new(TransformMetrics::default()),
                 Arc::new(AtomicBool::new(false)),
                 shutdown,
@@ -225,11 +221,6 @@ async fn a_batch_pushed_over_grpc_comes_out_the_grpc_sink_transformed() {
         .expect("VRL compile")
         .program,
     );
-    let hot_config = SharedConfig::new(HotConfig {
-        batch_size: 10,
-        batch_timeout_ms: 50,
-        key_field: ".id".to_string(),
-    });
     let shutdown = CancellationToken::new();
 
     let pipeline_shutdown = shutdown.clone();
@@ -239,7 +230,6 @@ async fn a_batch_pushed_over_grpc_comes_out_the_grpc_sink_transformed() {
             &transform_listener,
             &sink,
             program,
-            hot_config,
             &Arc::new(TransformMetrics::default()),
             Arc::new(AtomicBool::new(false)),
             pipeline_shutdown,
