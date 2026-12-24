@@ -31,6 +31,7 @@ use scalo::worker::engine::BatchProcessingConfig;
 use scalo::worker::{AdaptiveWorkerPool, BatchEngine, WorkerPoolConfig};
 use tokio_util::sync::CancellationToken;
 
+use super::common::dlq::dlq_entries;
 use super::common::{self, KafkaTestConfig, ensure_kafka_or_skip};
 
 /// How long a round trip gets to put every expected record on the sink topic,
@@ -277,4 +278,236 @@ async fn test_vrl_abort_drops_events() {
         let value: serde_json::Value = serde_json::from_slice(payload).unwrap();
         assert_eq!(value["keep"], true);
     }
+}
+
+// ---- dead letters ----
+
+/// Aborts on `drop`, and fails on an `n` that is not a number.
+const FAILING_PROGRAM: &str = r#"
+if .drop == true { abort }
+.n = to_int!(.n)
+"#;
+
+/// The transform over a fresh one-partition source, with a file DLQ under `dlq_dir`.
+struct DlqRun {
+    source: String,
+    sink: String,
+    group: String,
+    admin: KafkaAdmin,
+    producer: KafkaTransport,
+    produced: i64,
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<dfe_transform_vrl::Result<()>>,
+    dlq: scalo::dlq::Dlq,
+}
+
+impl DlqRun {
+    /// Seed `inputs`, then start the transform over them.
+    async fn start(
+        kf: &KafkaTestConfig,
+        name: &str,
+        inputs: &[&str],
+        dlq_dir: &std::path::Path,
+    ) -> Self {
+        let source = common::test_topic(&format!("{name}-src"));
+        let sink = common::test_topic(&format!("{name}-sink"));
+        let group = common::test_topic(&format!("{name}-cg"));
+        let topics = std::slice::from_ref(&source);
+        let admin =
+            KafkaAdmin::new(&consumer_kafka_config(kf, topics, &format!("{name}-admin"))).unwrap();
+        admin
+            .create_topics(&[(&source, 1, 1), (&sink, 1, 1)])
+            .await
+            .unwrap();
+        let producer = KafkaTransport::new(&producer_kafka_config(kf, &source))
+            .await
+            .unwrap();
+        let consumer = KafkaTransport::new(&consumer_kafka_config(kf, topics, &group))
+            .await
+            .unwrap();
+        let sender = KafkaTransport::new(&producer_kafka_config(kf, &sink))
+            .await
+            .unwrap();
+
+        let engine = default_engine();
+        let mut config = scalo::dlq::DlqConfig::default();
+        config.file.path = dlq_dir.to_path_buf();
+        let dlq = pipeline::with_dead_letter_queue(&engine, &config).unwrap();
+        let shutdown = CancellationToken::new();
+
+        let mut run = Self {
+            source,
+            sink: sink.clone(),
+            group,
+            admin,
+            producer,
+            produced: 0,
+            shutdown: shutdown.clone(),
+            task: tokio::spawn(async { Ok(()) }),
+            dlq,
+        };
+        for input in inputs {
+            run.seed(input).await;
+        }
+        let program = Arc::new(compile_vrl(FAILING_PROGRAM, None).unwrap().program);
+        run.task = tokio::spawn(async move {
+            pipeline::run_governed_pipeline(
+                &engine,
+                &consumer,
+                &sender,
+                program,
+                default_hot_config(),
+                &Arc::new(TransformMetrics::default()),
+                Arc::new(AtomicBool::new(false)),
+                shutdown,
+                None,
+                sink,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        });
+        run
+    }
+
+    async fn seed(&mut self, input: &str) {
+        let sent = self
+            .producer
+            .send(&self.source, Bytes::copy_from_slice(input.as_bytes()))
+            .await;
+        assert!(sent.is_ok(), "seeding {input} failed: {sent:?}");
+        self.produced += 1;
+    }
+
+    /// The offset the transform's group has committed on the source, or `None`
+    /// while a freshly started broker has no coordinator for the group.
+    async fn committed(&self) -> Option<i64> {
+        let lag = self
+            .admin
+            .get_consumer_lag(&self.group, &self.source)
+            .await
+            .ok()?;
+        Some(self.produced - lag[&0])
+    }
+
+    async fn wait_committed(&self, want: i64) {
+        let deadline = Instant::now() + ROUND_TRIP_TIMEOUT;
+        while self.committed().await.is_none_or(|at| at < want) {
+            assert!(
+                Instant::now() < deadline,
+                "the source offset never reached {want}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(30), self.task)
+            .await
+            .expect("the transform stops within 30s of shutdown")
+            .expect("the transform task joins")
+            .expect("the transform stops cleanly");
+        self.dlq.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_record_that_fails_its_transform_is_dead_lettered_before_its_offset_is_committed() {
+    let Some(env) = common::KafkaTestEnv::hermetic("dlq-reasons").await else {
+        common::require_service_in_ci("Kafka", "no Docker to start a broker container");
+        return;
+    };
+    let kf = env.config();
+    let dlq_dir = tempfile::tempdir().unwrap();
+    let good = r#"{"n":"1"}"#;
+    let vrl_error = r#"{"n":"x"}"#;
+    let not_json = "{oops";
+    let abort = r#"{"drop":true}"#;
+    let run = DlqRun::start(
+        kf,
+        "dlq-reasons",
+        &[good, vrl_error, not_json, abort],
+        dlq_dir.path(),
+    )
+    .await;
+
+    run.wait_committed(4).await;
+    // Read at once: a committed offset means the DLQ already holds its failures.
+    let entries = dlq_entries(dlq_dir.path());
+
+    for entry in &entries {
+        assert_eq!(entry.destination.as_deref(), Some(run.source.as_str()));
+    }
+    let mut held: Vec<(String, &str)> = entries
+        .iter()
+        .map(|e| {
+            let payload = String::from_utf8_lossy(&e.payload).into_owned();
+            (payload, e.reason.as_str())
+        })
+        .collect();
+    held.sort_unstable();
+    let mut want = [
+        (vrl_error, "VRL runtime error"),
+        (not_json, "payload is not JSON"),
+    ];
+    want.sort_unstable();
+    assert_eq!(
+        held.len(),
+        want.len(),
+        "the abort is no dead letter: {held:?}"
+    );
+    for ((payload, reason), (input, why)) in held.iter().zip(want) {
+        assert_eq!(
+            payload, input,
+            "the dead letter is the record as it arrived"
+        );
+        assert!(reason.contains(why), "{input}: {reason}");
+    }
+
+    let delivered = read_topic(kf, &run.sink, 2, Duration::from_secs(10)).await;
+    assert_eq!(delivered, [Bytes::from_static(br#"{"n":1}"#)]);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn while_the_dlq_refuses_nothing_is_committed_past_the_failed_record() {
+    let Some(env) = common::KafkaTestEnv::hermetic("dlq-refusing").await else {
+        common::require_service_in_ci("Kafka", "no Docker to start a broker container");
+        return;
+    };
+    let kf = env.config();
+    let root = tempfile::tempdir().unwrap();
+    let dlq_dir = root.path().join("dlq");
+    let mut run = DlqRun::start(kf, "dlq-refusing", &[r#"{"n":"1"}"#], &dlq_dir).await;
+    run.wait_committed(1).await;
+
+    // The file backend refuses every write while its directory is gone.
+    std::fs::remove_dir_all(&dlq_dir).unwrap();
+    run.seed("{oops").await;
+    run.seed(r#"{"n":"3"}"#).await;
+    let watched = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < watched {
+        let committed = run.committed().await;
+        assert_eq!(
+            committed,
+            Some(1),
+            "committed past a record the DLQ does not hold"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    std::fs::create_dir_all(dlq_dir.join("dfe-transform-vrl")).unwrap();
+    run.wait_committed(3).await;
+    let entries = dlq_entries(&dlq_dir);
+    assert!(
+        entries.iter().any(|e| e.payload == b"{oops"),
+        "the held record must land once the DLQ takes writes: {entries:?}"
+    );
+    let delivered = read_topic(kf, &run.sink, 2, Duration::from_secs(10)).await;
+    assert_eq!(
+        delivered.len(),
+        2,
+        "both good records arrive: {delivered:?}"
+    );
+    run.stop().await;
 }

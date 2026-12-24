@@ -24,11 +24,12 @@
 //!    pressure).
 //! 2. `process` parses each record's JSON into a VRL `Value`, runs the
 //!    compiled VRL program in parallel on the worker pool, and serialises the
-//!    surviving events back to JSON. Records that are not JSON, or that a VRL
-//!    `abort` or a transform error drops, are removed from the block, which
-//!    then releases `Dropped`. The block's `commit_tokens`
-//!    (the source acks) flow through untouched, so a fan-in NEVER under-acks
-//!    the source.
+//!    surviving events back to JSON. A record that is not JSON, that the
+//!    program fails on or that cannot be serialised is handed to the loop as a
+//!    dead letter, as it arrived, and the loop writes it to the DLQ before
+//!    anything else. One the program `abort`s is removed, and its block
+//!    releases `Dropped`. The block's `commit_tokens` (the source acks) flow
+//!    through untouched, so a fan-in NEVER under-acks the source.
 //! 3. The loop sends the whole out-batch via the sender's
 //!    [`TransportSender::send_batch`].
 //! 4. Only once the send returns `Ok` does the loop release the block's
@@ -57,6 +58,7 @@ use scalo::dlq::{Dlq, DlqConfig};
 use scalo::logger::log_sampled;
 use scalo::memory::MemoryGuard;
 use scalo::scaling::ScalingPressure;
+use scalo::transport::filter::FilteredDlqEntry;
 use scalo::transport::grpc::{GrpcConfig, GrpcTransport};
 use scalo::transport::kafka::{KafkaConfig, KafkaTransport, total_consumer_lag};
 use scalo::transport::{
@@ -112,14 +114,30 @@ static FILTERED_BLOCKS: AtomicU64 = AtomicU64::new(0);
 use vrl::compiler::Program;
 use vrl::value::Value;
 
-/// Per-record deserialise outcome: `(value, index)` on success, or
-/// `(index, error)` on failure.
-type DeserResult = Result<(Value, usize), (usize, String)>;
+/// A record as it arrived, held until its output is built so a failure can dead-letter it.
+struct Input {
+    index: usize,
+    payload: Bytes,
+    key: Option<Arc<str>>,
+}
 
-/// Per-record VRL outcome: `(value, index)` on success, or `(index, error)` on
-/// failure (abort vs runtime error discriminated by the [`crate::Error`]
-/// variant).
-type VrlResult = Result<(Value, usize), (usize, crate::Error)>;
+impl Input {
+    /// This record as a dead letter, refused for `reason`.
+    fn dead_letter(self, reason: String) -> FilteredDlqEntry {
+        FilteredDlqEntry {
+            payload: self.payload.into(),
+            key: self.key,
+            reason,
+        }
+    }
+}
+
+/// Per-record deserialise outcome, with the record it came from.
+type DeserResult = Result<(Value, Input), (Input, String)>;
+
+/// Per-record VRL outcome beside its record, abort and runtime error told
+/// apart by the [`crate::Error`] variant.
+type VrlOutcome = (Input, Result<Value, crate::Error>);
 
 use crate::config::Config;
 use crate::config::hot::HotConfig;
@@ -273,12 +291,13 @@ pub async fn run(
 
 /// Spawn the DLQ `config` describes and give `engine` its dead letters.
 ///
-/// A record the sink would refuse for good, over its size ceiling or matched
-/// by an outbound `dlq` filter, goes there, and its block is released only
-/// once the DLQ holds it. The DLQ runs on its own token, so it outlives the
-/// pipeline loop and takes the dead letters of the blocks drained at
-/// shutdown: shut it down after the loop returns. With `enabled: false` such a
-/// record is dropped and counted.
+/// A record that is not JSON, fails its transform or cannot be serialised goes
+/// there, as does one the sink would refuse for good (over its size ceiling or
+/// matched by an outbound `dlq` filter). Its block is released only once the
+/// DLQ holds it. The DLQ runs on its own token, so it outlives the pipeline
+/// loop and takes the dead letters of the blocks drained at shutdown: shut it
+/// down after the loop returns. With `enabled: false` such a record is dropped
+/// and counted.
 ///
 /// # Errors
 ///
@@ -286,6 +305,12 @@ pub async fn run(
 pub fn with_dead_letter_queue(engine: &BatchEngine, config: &DlqConfig) -> crate::Result<Dlq> {
     let dlq = Dlq::spawn(config, "dfe-transform-vrl", None, CancellationToken::new())
         .map_err(|e| crate::Error::Config(format!("dlq: {e}")))?;
+    if !config.enabled {
+        warn!(
+            "dlq.enabled is false: a record that fails to parse, transform or serialise, \
+             or that the sink refuses for good, is dropped and counted"
+        );
+    }
     engine.set_dlq(Arc::new(dlq.clone()));
     Ok(dlq)
 }
@@ -396,11 +421,13 @@ fn producer_config(config: &Config) -> KafkaConfig {
 ///
 /// Exposed `pub` so the e2e integration tests can drive a real Kafka round-trip
 /// with pre-built transports + a stand-alone engine, without going through the
-/// full `ServiceRuntime` bootstrap.
+/// full `ServiceRuntime` bootstrap. `engine` needs a DLQ, from
+/// [`with_dead_letter_queue`], before a record can fail.
 ///
 /// # Errors
 ///
-/// Returns an error when the pipeline loop fails.
+/// Returns an error when the pipeline loop fails, or when a record fails on an
+/// `engine` with no DLQ.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_governed_pipeline<R, S>(
     engine: &BatchEngine,
@@ -427,11 +454,11 @@ where
 
     // ---- process: bytes -> VRL Value -> bytes, in parallel on the pool -------
     //
-    // Runs the compiled VRL program across the block. Records dropped by a VRL
-    // `abort` or a transform/(de)serialise error are removed from the block and
+    // Runs the compiled VRL program across the block. A record that fails goes
+    // to the loop as a dead letter. One the program aborts is removed and
     // counted in a marker record the sink takes back out. The commit_tokens flow
     // through untouched via `map_records`, so a fan-in never under-acks the
-    // source offsets (at-least-once on the surviving set).
+    // source offsets.
     // Every `hot_config` field is on `INERT_SETTINGS`, so nothing here reads it.
     let _ = &hot_config;
     let process = {
@@ -440,16 +467,20 @@ where
         let worker_pool = worker_pool.clone();
         let sink_topic = Arc::<str>::from(sink_topic.as_str());
         move |batch: WorkBatch<R::Token>,
-              _scope: &scalo::worker::BatchScope<'_>|
+              scope: &scalo::worker::BatchScope<'_>|
               -> Result<WorkBatch<R::Token>, EngineError> {
             Ok(batch.map_records(|records| {
-                transform_block(
+                let (records, dead) = transform_block(
                     records,
                     &program,
                     &sink_topic,
                     &transform_metrics,
                     worker_pool.as_ref(),
-                )
+                );
+                for entry in dead {
+                    scope.dead_letter(entry);
+                }
+                records
             }))
         }
     };
@@ -476,7 +507,7 @@ where
             // bumps, NOT N payload copies. Zero-copy on the wire is preserved.
             let (records, dropped) = split_dropped(&out.records);
             if dropped > 0 {
-                // Records `process` removed: the block releases `Dropped`.
+                // Records the program aborted: the block releases `Dropped`.
                 pieces.piece().report(DeliveryStatus::Dropped);
             }
             // A piece per attempt, so the block's source is released only once
@@ -657,15 +688,15 @@ fn settle_send(
 }
 
 /// Header of the marker record [`transform_block`] appends, carrying how many
-/// records the transform removed from the block.
+/// records the program aborted.
 const DROPPED_HEADER: &str = "x-dfe-transform-vrl-dropped";
 
 /// [`transform_records`] over one block, with a marker record appended when
-/// the transform removed any.
+/// the program aborted any.
 ///
 /// `process` has no way to report a status of its own, so the count rides in
 /// the block to the sink, which takes the marker out and releases the block
-/// `Dropped`. A block whose every record was removed still reaches the sink
+/// `Dropped`. A block whose every record was aborted still reaches the sink
 /// that way.
 fn transform_block(
     records: Vec<Record>,
@@ -673,10 +704,11 @@ fn transform_block(
     sink_topic: &Arc<str>,
     transform_metrics: &TransformMetrics,
     worker_pool: Option<&Arc<AdaptiveWorkerPool>>,
-) -> Vec<Record> {
+) -> (Vec<Record>, Vec<FilteredDlqEntry>) {
     let received = records.len();
-    let mut out = transform_records(records, program, sink_topic, transform_metrics, worker_pool);
-    let dropped = received.saturating_sub(out.len());
+    let (mut out, dead) =
+        transform_records(records, program, sink_topic, transform_metrics, worker_pool);
+    let dropped = received.saturating_sub(out.len() + dead.len());
     if dropped > 0 {
         out.push(Record {
             payload: Bytes::new(),
@@ -688,10 +720,10 @@ fn transform_block(
             },
         });
     }
-    out
+    (out, dead)
 }
 
-/// The records of a block to send, and how many [`transform_block`] removed.
+/// The records of a block to send, and how many the program aborted.
 fn split_dropped(records: &[Record]) -> (Vec<Record>, u64) {
     let mut dropped = 0_u64;
     let send = records
@@ -714,11 +746,11 @@ fn split_dropped(records: &[Record]) -> (Vec<Record>, u64) {
 /// Transform a block of [`Record`]s through the VRL program.
 ///
 /// JSON parse -> VRL eval (parallel on the worker pool when available) ->
-/// JSON serialise. Returns ONLY the surviving records. A record that is not
-/// JSON, or that a VRL `abort`, a transform error or a serialise error drops,
-/// is removed (and metered). Each surviving record's `key` is set to the sink
-/// topic, because the sender reads `key` as the destination topic
-/// (scalo-rs#78).
+/// JSON serialise. Returns the surviving records and the dead letters: a
+/// record that is not JSON, that a transform error fails or that cannot be
+/// serialised. One a VRL `abort` drops is in neither, and each failure and
+/// abort is metered. Each surviving record's `key` is set to the sink topic,
+/// because the sender reads `key` as the destination topic (scalo-rs#78).
 #[allow(
     clippy::too_many_lines,
     clippy::cast_precision_loss,
@@ -730,10 +762,10 @@ fn transform_records(
     sink_topic: &Arc<str>,
     transform_metrics: &TransformMetrics,
     worker_pool: Option<&Arc<AdaptiveWorkerPool>>,
-) -> Vec<Record> {
+) -> (Vec<Record>, Vec<FilteredDlqEntry>) {
     let batch_len = records.len();
     if batch_len == 0 {
-        return records;
+        return (records, Vec::new());
     }
 
     let batch_bytes: u64 = records.iter().map(|r| r.payload.len() as u64).sum();
@@ -751,18 +783,22 @@ fn transform_records(
     transform_metrics.batch_size.record(batch_len as f64);
 
     // Phase 1: parse JSON (CPU-bound) -- parallel via the pool. Each payload
-    // moves into its closure, so its bytes go once the event is parsed.
+    // moves along with its event, so a later failure can dead-letter it.
     let deser_start = Instant::now();
-    let indexed: Vec<(usize, Bytes)> = records
+    let indexed: Vec<Input> = records
         .into_iter()
         .enumerate()
-        .map(|(idx, rec)| (idx, rec.payload))
+        .map(|(index, rec)| Input {
+            index,
+            payload: rec.payload,
+            key: rec.key,
+        })
         .collect();
 
-    let deser = |(idx, payload): (usize, Bytes)| -> DeserResult {
-        match deserialize_event(&payload) {
-            Ok(v) => Ok((v, idx)),
-            Err(e) => Err((idx, e.to_string())),
+    let deser = |input: Input| -> DeserResult {
+        match deserialize_event(&input.payload) {
+            Ok(v) => Ok((v, input)),
+            Err(e) => Err((input, e.to_string())),
         }
     };
     let deser_results: Vec<DeserResult> = match worker_pool {
@@ -771,15 +807,17 @@ fn transform_records(
     };
 
     // The error text can quote the record, so it is logged at debug only.
-    let mut events: Vec<(Value, usize)> = Vec::with_capacity(batch_len);
+    let mut events: Vec<(Value, Input)> = Vec::with_capacity(batch_len);
+    let mut dead = Vec::new();
     for result in deser_results {
         match result {
             Ok(item) => events.push(item),
-            Err((_idx, e)) => {
+            Err((input, e)) => {
                 if log_sampled(&DESER_ERRORS, 1000) {
                     debug!(error = %e, total = DESER_ERRORS.load(Ordering::Relaxed), "deserialise failure (sampled 1/1000)");
                 }
                 transform_metrics.record_deser_error();
+                dead.push(input.dead_letter(e));
             }
         }
     }
@@ -793,34 +831,33 @@ fn transform_records(
     // Phase 2: VRL transform (CPU-bound) -- parallel via the pool. Each event
     // is moved into its closure and transformed in place, never copied.
     let vrl_start = Instant::now();
-    let vrl = |(mut value, idx): (Value, usize)| -> VrlResult {
-        match run_vrl(program, &mut value) {
-            Ok(_) => Ok((value, idx)),
-            Err(e) => Err((idx, e)),
-        }
+    let vrl = |(mut value, input): (Value, Input)| -> VrlOutcome {
+        let ran = run_vrl(program, &mut value);
+        (input, ran.map(|_| value))
     };
-    let vrl_results: Vec<VrlResult> = match worker_pool {
+    let vrl_results: Vec<VrlOutcome> = match worker_pool {
         Some(pool) => pool.map_owned(events, vrl),
         None => events.into_iter().map(vrl).collect(),
     };
 
-    let mut transformed: Vec<(Value, usize)> = Vec::with_capacity(vrl_results.len());
+    let mut transformed: Vec<(Value, Input)> = Vec::with_capacity(vrl_results.len());
     for result in vrl_results {
         match result {
-            Ok(item) => transformed.push(item),
-            Err((idx, crate::Error::VrlAbort(ref reason))) => {
-                debug!(reason = %reason, index = idx, "event dropped by VRL abort");
+            (input, Ok(value)) => transformed.push((value, input)),
+            (input, Err(crate::Error::VrlAbort(ref reason))) => {
+                debug!(reason = %reason, index = input.index, "event dropped by VRL abort");
                 transform_metrics.abort_total.increment(1);
                 if let Some(ref dfe) = transform_metrics.dfe {
                     dfe.records_filtered(1);
                 }
             }
-            Err((idx, e)) => {
+            (input, Err(e)) => {
                 if log_sampled(&VRL_ERRORS, 1000) {
                     debug!(error = %e, total = VRL_ERRORS.load(Ordering::Relaxed), "VRL transform error (sampled 1/1000)");
                 }
-                trace!(stage = "vrl_transform", error = %e, index = idx, "message error routing");
+                trace!(stage = "vrl_transform", error = %e, index = input.index, "message error routing");
                 transform_metrics.record_transform_error();
+                dead.push(input.dead_letter(e.to_string()));
             }
         }
     }
@@ -832,9 +869,9 @@ fn transform_records(
     // output records, each keyed by the sink topic. The sender has no slot for
     // a partition key (scalo-rs#78), so `sink.key_field` is not applied.
     let ser_start = Instant::now();
-    // Each event is dropped as soon as its bytes are built.
+    // Each event and its input are dropped as soon as its bytes are built.
     let mut out_records: Vec<Record> = Vec::with_capacity(transformed.len());
-    for (value, _idx) in transformed {
+    for (value, input) in transformed {
         match serialize_event(&value) {
             Ok(serialized) => {
                 out_records.push(Record {
@@ -852,6 +889,7 @@ fn transform_records(
                     warn!(error = %e, total = SER_ERRORS.load(Ordering::Relaxed), "serialise failure (sampled 1/1000)");
                 }
                 transform_metrics.record_serialise_error();
+                dead.push(input.dead_letter(e.to_string()));
             }
         }
     }
@@ -859,7 +897,7 @@ fn transform_records(
         .serialise_duration
         .record(ser_start.elapsed().as_secs_f64());
 
-    out_records
+    (out_records, dead)
 }
 
 /// Parse a JSON payload into a VRL Value.
@@ -1047,7 +1085,7 @@ mod tests {
         let sink_topic: Arc<str> = Arc::from("out");
 
         let out = batch
-            .map_records(|recs| transform_records(recs, &program, &sink_topic, &metrics, None));
+            .map_records(|recs| transform_records(recs, &program, &sink_topic, &metrics, None).0);
 
         // 2 survived the abort fan-in...
         assert_eq!(out.records.len(), 2, "two records dropped by abort");
@@ -1064,40 +1102,56 @@ mod tests {
         }
     }
 
-    /// A deserialise failure drops the bad record but keeps the good ones. The
-    /// run never aborts the whole block on one bad payload.
+    /// A record that fails to parse or transform is a dead letter, as it arrived,
+    /// and the rest of its block is transformed. An aborted record is neither.
     #[test]
-    fn test_transform_records_drops_unparseable() {
-        let fns = vrl::stdlib::all();
-        let program = vrl::compiler::compile(r#".ok = true"#, &fns)
-            .expect("VRL compile failed")
-            .program;
-
-        let records = vec![
-            Record {
-                payload: Bytes::from_static(br#"{"a":1}"#),
-                key: None,
-                headers: Vec::new(),
-                metadata: RecordMeta {
-                    timestamp_ms: None,
-                    format: PayloadFormat::Json,
-                },
-            },
-            Record {
-                payload: Bytes::from_static(b"{not json"),
-                key: None,
-                headers: Vec::new(),
-                metadata: RecordMeta {
-                    timestamp_ms: None,
-                    format: PayloadFormat::Json,
-                },
-            },
+    fn a_failed_record_is_a_dead_letter_and_an_aborted_one_is_not() {
+        let program = crate::engine::compiler::compile_vrl(
+            "if .drop == true { abort }\n.n = to_int!(.n)",
+            None,
+        )
+        .expect("VRL compile")
+        .program;
+        let cases = [
+            (r#"{"n":"1"}"#, None),
+            (r#"{"n":"x"}"#, Some("VRL runtime error")),
+            ("{not json", Some("payload is not JSON")),
+            (r#"{"drop":true}"#, None),
         ];
+        let topic: Arc<str> = Arc::from("in");
+        let records = cases
+            .iter()
+            .map(|(payload, _)| Record {
+                payload: Bytes::from_static(payload.as_bytes()),
+                key: Some(Arc::clone(&topic)),
+                headers: Vec::new(),
+                metadata: RecordMeta {
+                    timestamp_ms: None,
+                    format: PayloadFormat::Json,
+                },
+            })
+            .collect();
 
         let metrics = TransformMetrics::default();
         let sink_topic: Arc<str> = Arc::from("out");
-        let out = transform_records(records, &program, &sink_topic, &metrics, None);
-        assert_eq!(out.len(), 1, "only the valid record survives");
+        let (out, dead) = transform_records(records, &program, &sink_topic, &metrics, None);
+
+        assert_eq!(out.len(), 1, "only the good record survives");
+        assert_eq!(out[0].payload.as_ref(), br#"{"n":1}"#);
+        let mut want: Vec<(&str, &str)> = cases
+            .iter()
+            .filter_map(|(payload, why)| why.map(|why| (*payload, why)))
+            .collect();
+        want.sort_unstable();
+        let mut held: Vec<(&[u8], &FilteredDlqEntry)> =
+            dead.iter().map(|d| (d.payload.as_slice(), d)).collect();
+        held.sort_unstable_by_key(|(payload, _)| *payload);
+        assert_eq!(held.len(), want.len(), "{dead:?}");
+        for ((payload, entry), (input, why)) in held.into_iter().zip(want) {
+            assert_eq!(payload, input.as_bytes());
+            assert_eq!(entry.key.as_deref(), Some("in"));
+            assert!(entry.reason.contains(why), "{input}: {}", entry.reason);
+        }
     }
 
     /// scalo's loop retries an `EngineError::Transport` whose error is
@@ -1438,7 +1492,7 @@ mod tests {
 
         let out = metrics::with_local_recorder(&capture, || {
             let m = TransformMetrics::new(&manager, "0.1.0", "ffff");
-            transform_records(json_records(3), &program, &sink_topic, &m, None)
+            transform_records(json_records(3), &program, &sink_topic, &m, None).0
         });
 
         assert_eq!(out.len(), 3);
@@ -1472,15 +1526,17 @@ mod tests {
             .program
     }
 
-    /// The marker carries exactly the records the transform removed, and never
+    /// The marker carries exactly the records the program aborted, and never
     /// reaches the records the sink sends.
     #[test]
-    fn a_block_counts_the_records_the_transform_removed() {
+    fn a_block_counts_the_records_the_program_aborted() {
         let program = abort_unkept();
         let metrics = TransformMetrics::default();
         let sink_topic: Arc<str> = Arc::from("out");
         let block = |keep: &[bool]| {
-            let out = transform_block(keep_records(keep), &program, &sink_topic, &metrics, None);
+            let (out, dead) =
+                transform_block(keep_records(keep), &program, &sink_topic, &metrics, None);
+            assert!(dead.is_empty(), "an abort is no dead letter: {dead:?}");
             (out.len(), split_dropped(&out))
         };
 
@@ -1811,13 +1867,14 @@ mod tests {
         let security = SecurityLines::default();
         let transform_metrics = TransformMetrics::default();
         let sink_topic: Arc<str> = Arc::from("out");
-        let out = tracing::subscriber::with_default(security.clone(), || {
+        let (out, dead) = tracing::subscriber::with_default(security.clone(), || {
             metrics::with_local_recorder(&capture, || {
                 transform_records(records, &program, &sink_topic, &transform_metrics, None)
             })
         });
 
         assert!(out.is_empty(), "every record was rejected");
+        assert_eq!(dead.len(), 2 * REJECTED, "and every one is a dead letter");
         let lines = security.lines();
         assert_eq!(lines.len(), 2, "one security line per reason: {lines:#?}");
         assert!(
@@ -1900,10 +1957,10 @@ mod tests {
         });
     }
 
-    /// A deep record is counted on the deserialise error and removed, and the
-    /// rest of its block is transformed.
+    /// A deep record is counted on the deserialise error and dead-lettered, and
+    /// the rest of its block is transformed.
     #[test]
-    fn a_deeply_nested_record_is_dropped_and_the_rest_transformed() {
+    fn a_deeply_nested_record_is_dead_lettered_and_the_rest_transformed() {
         on_stack(BOUND_STACK, || {
             let capture = Capture::default();
             let program = crate::engine::compiler::compile_vrl(".ok = true", None)
@@ -1926,7 +1983,7 @@ mod tests {
                 );
             }
 
-            let out = metrics::with_local_recorder(&capture, || {
+            let (out, dead) = metrics::with_local_recorder(&capture, || {
                 transform_records(
                     records,
                     &program,
@@ -1935,6 +1992,7 @@ mod tests {
                     None,
                 )
             });
+            assert_eq!(dead.len(), 2);
 
             let ids: Vec<Value> = out
                 .iter()

@@ -25,6 +25,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use bytes::Bytes;
+
+use crate::dlq::dlq_entries;
 use dfe_transform_vrl::config::hot::HotConfig;
 use dfe_transform_vrl::engine::compiler::compile_vrl;
 use dfe_transform_vrl::metrics::TransformMetrics;
@@ -117,10 +119,8 @@ fn engine() -> Arc<BatchEngine> {
         max_threads: 1,
         ..Default::default()
     }));
-    Arc::new(BatchEngine::with_pool(
-        pool,
-        BatchProcessingConfig::default(),
-    ))
+    let engine = BatchEngine::with_pool(pool, BatchProcessingConfig::default());
+    Arc::new(engine.with_dlq(Arc::new(scalo::dlq::Dlq::disabled())))
 }
 
 #[tokio::test]
@@ -988,23 +988,6 @@ async fn test_pipeline_with_real_metrics_recorder() {
         5,
         "all events should be metricated and delivered"
     );
-}
-
-/// Every DLQ entry written under `dir`, decoded from its NDJSON files.
-fn dlq_entries(dir: &std::path::Path) -> Vec<scalo::dlq::DlqEntry> {
-    let mut entries = Vec::new();
-    let mut dirs = vec![dir.to_path_buf()];
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else if let Ok(text) = std::fs::read_to_string(&path) {
-                entries.extend(text.lines().filter_map(|l| serde_json::from_str(l).ok()));
-            }
-        }
-    }
-    entries
 }
 
 /// A record the sink would refuse for good goes to the DLQ the config names.

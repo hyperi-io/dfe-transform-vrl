@@ -19,6 +19,7 @@ use scalo::deployment::test_support::shared_service::{
 };
 use scalo::transport::kafka::test_support::{KAFKA_PORT, docker_answers, kafka_spec, shared_kafka};
 
+pub mod dlq;
 pub mod offline;
 pub mod ports;
 
