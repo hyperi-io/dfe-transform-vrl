@@ -31,6 +31,9 @@ The big dials have flat env var overrides for K8s. These are every flat name `ap
 | `DFE_TRANSFORM_VRL_SINK_SASL_USERNAME` | `sink.sasl.username` |
 | `DFE_TRANSFORM_VRL_SINK_SASL_PASSWORD` | `sink.sasl.password` |
 | `DFE_TRANSFORM_VRL_TRANSFORMS_DIR` | `transforms.dir` |
+| `DFE_TRANSFORM_VRL_DLQ_ENABLED` | `dlq.enabled` |
+| `DFE_TRANSFORM_VRL_DLQ_TOPIC` | `dlq.kafka.common_topic`, and sets `dlq.kafka.routing` to `common` |
+| `DFE_TRANSFORM_VRL_DLQ_MODE` | `dlq.mode` (`cascade`, `fan_out`, `file_only` or `kafka_only`) |
 
 An empty value reads as unset. Every other key of the same sections takes the double-underscore form, `DFE_TRANSFORM_VRL_SINK__TOPIC` for `sink.topic`, and a flat name outranks it.
 

@@ -49,8 +49,9 @@ scalo = { version = ">=2.14.84, <3", features = [
     "config-reload",
     "config-schema",
     "deployment",
-    # A record the sink refuses for good goes to the file DLQ, never dropped.
+    # A record no retry can deliver goes to the DLQ: its Kafka topic, with the files as the fallback.
     "dlq",
+    "dlq-kafka",
     "governor",
     # src/engine/grippo: replace and parse_timestamp on grippo's matcher and
     # strptime, parse_key_value and parse_csv on its kv and CSV readers,

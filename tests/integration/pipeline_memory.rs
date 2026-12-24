@@ -996,10 +996,13 @@ async fn test_pipeline_with_real_metrics_recorder() {
 #[tokio::test]
 async fn a_record_the_sink_refuses_for_good_goes_to_the_dlq() {
     let dir = tempfile::tempdir().unwrap();
-    let mut dlq_config = scalo::dlq::DlqConfig::default();
-    dlq_config.file.path = dir.path().to_path_buf();
+    let mut config = dfe_transform_vrl::config::Config::default();
+    // No broker here, so the DLQ is its files.
+    config.source.transport = dfe_transform_vrl::config::Transport::Direct;
+    config.sink.transport = dfe_transform_vrl::config::Transport::Direct;
+    config.dlq.file.path = dir.path().to_path_buf();
     let eng = engine();
-    let dlq = dfe_transform_vrl::pipeline::with_dead_letter_queue(&eng, &dlq_config).unwrap();
+    let dlq = dfe_transform_vrl::pipeline::with_dead_letter_queue(&eng, &config).unwrap();
 
     let mut grpc = scalo::transport::grpc::GrpcConfig::client("http://127.0.0.1:1");
     grpc.max_message_size = 256;

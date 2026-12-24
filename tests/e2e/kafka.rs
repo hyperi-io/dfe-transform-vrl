@@ -20,11 +20,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use dfe_transform_vrl::config::Config;
 use dfe_transform_vrl::config::hot::HotConfig;
 use dfe_transform_vrl::engine::compiler::compile_vrl;
 use dfe_transform_vrl::metrics::TransformMetrics;
 use dfe_transform_vrl::pipeline;
 use scalo::config::shared::SharedConfig;
+use scalo::deployment::test_support::shared_service::docker;
 use scalo::transport::kafka::{KafkaAdmin, KafkaConfig, KafkaProfile, KafkaTransport};
 use scalo::transport::{TransportBase, TransportReceiver, TransportSender};
 use scalo::worker::engine::BatchProcessingConfig;
@@ -33,6 +35,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::common::dlq::dlq_entries;
 use super::common::{self, KafkaTestConfig, ensure_kafka_or_skip};
+
+/// The topic an unconfigured deployment dead-letters to.
+const DLQ_TOPIC: &str = "dfe_transform_dlq";
 
 /// How long a round trip gets to put every expected record on the sink topic,
 /// consumer group join included.
@@ -288,7 +293,17 @@ if .drop == true { abort }
 .n = to_int!(.n)
 "#;
 
-/// The transform over a fresh one-partition source, with a file DLQ under `dlq_dir`.
+/// The deployment the DLQ is built from: both stages on `kf`'s broker, and the
+/// file fallback under `dir`.
+fn dlq_deployment(kf: &KafkaTestConfig, dir: &std::path::Path) -> Config {
+    let mut config = Config::default();
+    config.sink.brokers = kf.brokers.split(',').map(String::from).collect();
+    config.sink.allow_insecure_transport = true;
+    config.dlq.file.path = dir.to_path_buf();
+    config
+}
+
+/// The transform over a fresh one-partition source, with the DLQ `config` names.
 struct DlqRun {
     source: String,
     sink: String,
@@ -303,12 +318,7 @@ struct DlqRun {
 
 impl DlqRun {
     /// Seed `inputs`, then start the transform over them.
-    async fn start(
-        kf: &KafkaTestConfig,
-        name: &str,
-        inputs: &[&str],
-        dlq_dir: &std::path::Path,
-    ) -> Self {
+    async fn start(kf: &KafkaTestConfig, name: &str, inputs: &[&str], config: &Config) -> Self {
         let source = common::test_topic(&format!("{name}-src"));
         let sink = common::test_topic(&format!("{name}-sink"));
         let group = common::test_topic(&format!("{name}-cg"));
@@ -330,9 +340,7 @@ impl DlqRun {
             .unwrap();
 
         let engine = default_engine();
-        let mut config = scalo::dlq::DlqConfig::default();
-        config.file.path = dlq_dir.to_path_buf();
-        let dlq = pipeline::with_dead_letter_queue(&engine, &config).unwrap();
+        let dlq = pipeline::with_dead_letter_queue(&engine, config).unwrap();
         let shutdown = CancellationToken::new();
 
         let mut run = Self {
@@ -423,21 +431,36 @@ async fn a_record_that_fails_its_transform_is_dead_lettered_before_its_offset_is
     let vrl_error = r#"{"n":"x"}"#;
     let not_json = "{oops";
     let abort = r#"{"drop":true}"#;
+    // Created up front, as a deployment does, so the first write is not refused.
+    KafkaAdmin::new(&consumer_kafka_config(
+        kf,
+        &[DLQ_TOPIC.to_string()],
+        "dlq-reasons-setup",
+    ))
+    .unwrap()
+    .create_topics(&[(DLQ_TOPIC, 1, 1)])
+    .await
+    .unwrap();
+    let config = dlq_deployment(kf, dlq_dir.path());
     let run = DlqRun::start(
         kf,
         "dlq-reasons",
         &[good, vrl_error, not_json, abort],
-        dlq_dir.path(),
+        &config,
     )
     .await;
 
     run.wait_committed(4).await;
-    // Read at once: a committed offset means the DLQ already holds its failures.
-    let entries = dlq_entries(dlq_dir.path());
-
-    for entry in &entries {
-        assert_eq!(entry.destination.as_deref(), Some(run.source.as_str()));
-    }
+    // Other tests share the broker and the topic, so only this source's entries count.
+    let entries: Vec<scalo::dlq::DlqEntry> =
+        read_topic(kf, DLQ_TOPIC, 100, Duration::from_secs(10))
+            .await
+            .iter()
+            .map(|record| serde_json::from_slice(record).unwrap())
+            .filter(|entry: &scalo::dlq::DlqEntry| {
+                entry.destination.as_deref() == Some(run.source.as_str())
+            })
+            .collect();
     let mut held: Vec<(String, &str)> = entries
         .iter()
         .map(|e| {
@@ -466,22 +489,68 @@ async fn a_record_that_fails_its_transform_is_dead_lettered_before_its_offset_is
 
     let delivered = read_topic(kf, &run.sink, 2, Duration::from_secs(10)).await;
     assert_eq!(delivered, [Bytes::from_static(br#"{"n":1}"#)]);
+    assert!(
+        dlq_entries(dlq_dir.path()).is_empty(),
+        "the topic took them, so the files stay empty"
+    );
     run.stop().await;
 }
 
+/// Make the broker in `container` refuse every record written to `topic`.
+fn refuse_writes(container: &str, topic: &str) {
+    let out = docker(&[
+        "exec",
+        container,
+        "/opt/kafka/bin/kafka-configs.sh",
+        "--bootstrap-server",
+        "localhost:9093",
+        "--alter",
+        "--entity-type",
+        "topics",
+        "--entity-name",
+        topic,
+        "--add-config",
+        "max.message.bytes=1",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[tokio::test]
-async fn while_the_dlq_refuses_nothing_is_committed_past_the_failed_record() {
+async fn a_dead_letter_the_topic_refuses_lands_in_the_files_before_its_offset_is_committed() {
     let Some(env) = common::KafkaTestEnv::hermetic("dlq-refusing").await else {
         common::require_service_in_ci("Kafka", "no Docker to start a broker container");
         return;
     };
     let kf = env.config();
+    let topic = common::test_topic("dlq-refusing-dlq");
+    KafkaAdmin::new(&consumer_kafka_config(
+        kf,
+        std::slice::from_ref(&topic),
+        "dlq-refusing-setup",
+    ))
+    .unwrap()
+    .create_topics(&[(&topic, 1, 1)])
+    .await
+    .unwrap();
+    refuse_writes(env.container_name().unwrap(), &topic);
+
     let root = tempfile::tempdir().unwrap();
     let dlq_dir = root.path().join("dlq");
-    let mut run = DlqRun::start(kf, "dlq-refusing", &[r#"{"n":"1"}"#], &dlq_dir).await;
+    let mut config = dlq_deployment(kf, &dlq_dir);
+    config.dlq.kafka.common_topic = Some(topic);
+    let mut run = DlqRun::start(kf, "dlq-refusing", &["{first"], &config).await;
     run.wait_committed(1).await;
+    let entries = dlq_entries(&dlq_dir);
+    assert!(
+        entries.iter().any(|e| e.payload == b"{first"),
+        "what the topic refuses lands in the files: {entries:?}"
+    );
 
-    // The file backend refuses every write while its directory is gone.
+    // With the directory gone too, neither backend holds the record.
     std::fs::remove_dir_all(&dlq_dir).unwrap();
     run.seed("{oops").await;
     run.seed(r#"{"n":"3"}"#).await;
@@ -503,11 +572,7 @@ async fn while_the_dlq_refuses_nothing_is_committed_past_the_failed_record() {
         entries.iter().any(|e| e.payload == b"{oops"),
         "the held record must land once the DLQ takes writes: {entries:?}"
     );
-    let delivered = read_topic(kf, &run.sink, 2, Duration::from_secs(10)).await;
-    assert_eq!(
-        delivered.len(),
-        2,
-        "both good records arrive: {delivered:?}"
-    );
+    let delivered = read_topic(kf, &run.sink, 1, Duration::from_secs(10)).await;
+    assert_eq!(delivered, [Bytes::from_static(br#"{"n":3}"#)]);
     run.stop().await;
 }

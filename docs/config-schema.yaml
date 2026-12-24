@@ -120,10 +120,12 @@ properties:
       Where a record goes that no retry can deliver: one that is not JSON,
       that the program fails on or that cannot be serialised, and one over the
       sink's size ceiling or matched by an outbound `dlq` filter. scalo's type
-      verbatim. The default writes NDJSON files under `/var/spool/scalo/dlq`,
-      which the deployment contract declares writable. With `enabled: false`
-      such a record is dropped and counted on
-      `pipeline_dead_letters_dropped_total`.
+      verbatim. With a broker in the deployment the default writes to the
+      `dfe_transform_dlq` topic and falls back to NDJSON files under
+      `/var/spool/scalo/dlq`, which the deployment contract declares writable.
+      With both transports `direct` it writes the files alone. A field a `dlq:`
+      block leaves out keeps this default. With `enabled: false` such a record
+      is dropped and counted on `pipeline_dead_letters_dropped_total`.
     $ref: "#/$defs/DlqConfig"
     default:
       enabled: true
@@ -145,6 +147,12 @@ properties:
         durable: false
         file_mode: null
         dir_mode: null
+      kafka:
+        enabled: true
+        routing: common
+        topic_suffix: .dlq
+        common_topic: dfe_transform_dlq
+        send_timeout_ms: 5000
 $defs:
   PipelineConfig:
     description: Pipeline identity and processing settings.
@@ -1051,6 +1059,15 @@ $defs:
           durable: false
           file_mode: null
           dir_mode: null
+      kafka:
+        description: Kafka backend configuration.
+        $ref: "#/$defs/KafkaDlqConfig"
+        default:
+          enabled: true
+          routing: per_table
+          topic_suffix: .dlq
+          common_topic: null
+          send_timeout_ms: 5000
   DlqMode:
     description: How backends are used when multiple are enabled.
     oneOf:
@@ -1207,3 +1224,51 @@ $defs:
     description: Unix permission mode in octal, such as "0600". Ignored on Windows.
     type: string
     pattern: ^(0o)?[0-7]{1,4}$
+  KafkaDlqConfig:
+    description: Kafka-based DLQ configuration.
+    type: object
+    properties:
+      enabled:
+        description: Enable the Kafka backend.
+        type: boolean
+        default: true
+      routing:
+        description: Topic routing strategy.
+        $ref: "#/$defs/DlqRouting"
+        default: per_table
+      topic_suffix:
+        description: Suffix appended to destination for per-table routing.
+        type: string
+        default: .dlq
+      common_topic:
+        description: |-
+          Common topic when routing is `Common` or destination is unknown. Unset
+          by default, which names it after the service the DLQ is spawned for:
+          `<service>.dlq`, like the per-table `<destination>.dlq`, or `dlq` when
+          the service has no name. A value that is set is used as it is.
+        type:
+        - string
+        - "null"
+        default: null
+      send_timeout_ms:
+        description: |-
+          How long a `flush` or the shutdown waits for the broker to ack the
+          entries queued to Kafka, in milliseconds. Entries still unacked then
+          are purged and counted as dropped. The purge adds a wait of up to 5 s
+          for the purged entries' delivery reports, so `0` skips the ack wait
+          but not that one. Default 5000.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 5000
+  DlqRouting:
+    description: Kafka DLQ topic routing strategy.
+    oneOf:
+    - description: |-
+        Route to topic matching destination with suffix.
+        e.g. "acme.auth" -> "acme.auth.dlq"
+      type: string
+      const: per_table
+    - description: Route all failures to a single common topic.
+      type: string
+      const: common

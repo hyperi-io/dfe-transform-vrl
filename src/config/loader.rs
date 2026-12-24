@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 
 use scalo::SensitiveString;
+use scalo::dlq::{DlqConfig, DlqMode, DlqRouting};
 use scalo::transport::AcknowledgementsConfig;
 use serde::{Deserialize, Serialize};
 
@@ -166,7 +167,7 @@ fn removed_key_file<'de, D: serde::Deserializer<'de>>(
 ///
 /// [`Config::inert_settings`] is the list, and the wrapper warns at startup for
 /// each one a deployment has actually set.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Config {
     pub pipeline: PipelineConfig,
@@ -178,11 +179,72 @@ pub struct Config {
     /// Where a record goes that no retry can deliver: one that is not JSON,
     /// that the program fails on or that cannot be serialised, and one over the
     /// sink's size ceiling or matched by an outbound `dlq` filter. scalo's type
-    /// verbatim. The default writes NDJSON files under `/var/spool/scalo/dlq`,
-    /// which the deployment contract declares writable. With `enabled: false`
-    /// such a record is dropped and counted on
-    /// `pipeline_dead_letters_dropped_total`.
-    pub dlq: scalo::dlq::DlqConfig,
+    /// verbatim. With a broker in the deployment the default writes to the
+    /// `dfe_transform_dlq` topic and falls back to NDJSON files under
+    /// `/var/spool/scalo/dlq`, which the deployment contract declares writable.
+    /// With both transports `direct` it writes the files alone. A field a `dlq:`
+    /// block leaves out keeps this default. With `enabled: false` such a record
+    /// is dropped and counted on `pipeline_dead_letters_dropped_total`.
+    #[serde(deserialize_with = "dlq_over_defaults")]
+    pub dlq: DlqConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            pipeline: PipelineConfig::default(),
+            source: SourceConfig::default(),
+            sink: SinkConfig::default(),
+            transforms: TransformConfig::default(),
+            enrichment_tables: Vec::new(),
+            dlq: dlq_defaults(),
+        }
+    }
+}
+
+/// The topic every DFE transform dead-letters to.
+const DLQ_TOPIC: &str = "dfe_transform_dlq";
+
+/// scalo's DLQ defaults with one fixed topic, because its per-destination routing
+/// would name a `.dlq` topic after each source topic that nothing creates.
+fn dlq_defaults() -> DlqConfig {
+    let mut dlq = DlqConfig::default();
+    dlq.kafka.routing = DlqRouting::Common;
+    dlq.kafka.common_topic = Some(DLQ_TOPIC.to_string());
+    dlq
+}
+
+/// Read a `dlq:` block over [`dlq_defaults`], so a field it leaves out keeps
+/// this app's value rather than scalo's.
+fn dlq_over_defaults<'de, D>(deserializer: D) -> Result<DlqConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let set = serde_json::Value::deserialize(deserializer)?;
+    let mut merged = serde_json::to_value(dlq_defaults()).map_err(D::Error::custom)?;
+    if !set.is_null() {
+        overlay(&mut merged, set);
+    }
+    serde_json::from_value(merged).map_err(D::Error::custom)
+}
+
+/// Write `set` over `base`, merging objects key by key.
+fn overlay(base: &mut serde_json::Value, set: serde_json::Value) {
+    use serde_json::Value;
+    match (base, set) {
+        (Value::Object(base), Value::Object(set)) => {
+            for (key, value) in set {
+                match base.get_mut(&key) {
+                    Some(slot) => overlay(slot, value),
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+        }
+        (base, set) => *base = set,
+    }
 }
 
 /// Enrichment table configuration.
@@ -549,7 +611,8 @@ pub const INERT_SETTINGS: &[InertSetting] = &[
 // =============================================================================
 
 use scalo::config::flat_env::{
-    ApplyFlatEnv, Normalize, flat_env_list, flat_env_string, flat_env_string_sensitive,
+    ApplyFlatEnv, Normalize, flat_env_bool, flat_env_list, flat_env_string,
+    flat_env_string_sensitive,
 };
 
 /// The prefix of every env var this app reads, before the `_` that joins a setting.
@@ -643,7 +706,30 @@ impl ApplyFlatEnv for Config {
         if let Some(v) = flat_env_string(prefix, "TRANSFORMS_DIR") {
             self.transforms.dir = Some(v);
         }
+        // DLQ, by the names every DFE app takes. A topic means that one topic.
+        if let Some(v) = flat_env_bool(prefix, "DLQ_ENABLED") {
+            self.dlq.enabled = v;
+        }
+        if let Some(v) = flat_env_string(prefix, "DLQ_TOPIC") {
+            self.dlq.kafka.routing = DlqRouting::Common;
+            self.dlq.kafka.common_topic = Some(v);
+        }
+        if let Some(v) = flat_env_string(prefix, "DLQ_MODE") {
+            self.dlq.mode = parse_dlq_mode(&v, self.dlq.mode);
+        }
     }
+}
+
+/// Parse a DLQ mode from the environment, keeping `current` on anything
+/// unrecognised so a typo cannot silently move dead letters elsewhere.
+fn parse_dlq_mode(value: &str, current: DlqMode) -> DlqMode {
+    use serde::de::{IntoDeserializer, value::Error};
+    let value = value.trim().to_ascii_lowercase();
+    let parsed: Result<DlqMode, Error> = DlqMode::deserialize(value.as_str().into_deserializer());
+    parsed.unwrap_or_else(|_| {
+        tracing::warn!(value, "unknown dlq mode, keeping the configured one");
+        current
+    })
 }
 
 /// Parse a transport name from the environment, keeping `current` on anything
@@ -820,6 +906,59 @@ mod tests {
         )
         .unwrap();
         assert!(!off.source.acknowledgements.enabled);
+    }
+
+    /// A `dlq:` block that leaves the topic out still writes to the fleet's
+    /// transform topic, and one that names its own is left alone.
+    #[test]
+    fn dead_letters_keep_the_transform_topic_unless_the_config_names_another() {
+        for (yaml, topic, routing) in [
+            ("", "dfe_transform_dlq", DlqRouting::Common),
+            (
+                "dlq:\n  file:\n    path: /tmp/dead\n",
+                "dfe_transform_dlq",
+                DlqRouting::Common,
+            ),
+            (
+                "dlq:\n  kafka:\n    common_topic: mine\n",
+                "mine",
+                DlqRouting::Common,
+            ),
+            (
+                "dlq:\n  kafka:\n    routing: per_table\n",
+                "dfe_transform_dlq",
+                DlqRouting::PerTable,
+            ),
+        ] {
+            let config: Config =
+                scalo::yaml::from_str(yaml, "config.yaml", scalo::yaml::Profile::Config).unwrap();
+            assert_eq!(
+                config.dlq.kafka.common_topic.as_deref(),
+                Some(topic),
+                "{yaml}"
+            );
+            assert_eq!(config.dlq.kafka.routing, routing, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn the_dlq_dials_the_other_apps_take_reach_the_config_from_the_env() {
+        let config = temp_env::with_vars(
+            [
+                ("DFE_TRANSFORM_VRL_DLQ_ENABLED", Some("false")),
+                ("DFE_TRANSFORM_VRL_DLQ_TOPIC", Some("mine")),
+                ("DFE_TRANSFORM_VRL_DLQ_MODE", Some("kafka_only")),
+            ],
+            || load(None).unwrap(),
+        );
+        assert!(!config.dlq.enabled);
+        assert_eq!(config.dlq.kafka.common_topic.as_deref(), Some("mine"));
+        assert_eq!(config.dlq.kafka.routing, DlqRouting::Common);
+        assert_eq!(config.dlq.mode, DlqMode::KafkaOnly);
+        assert_eq!(
+            parse_dlq_mode("nonsense", DlqMode::FileOnly),
+            DlqMode::FileOnly
+        );
     }
 
     #[test]

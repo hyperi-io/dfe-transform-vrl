@@ -350,8 +350,8 @@ async fn run_transform_service(
         .batch_engine
         .take()
         .ok_or_else(|| anyhow::anyhow!("batch engine unavailable (worker pool not configured)"))?;
-    let dlq = pipeline::with_dead_letter_queue(&engine, &config.dlq)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let dlq =
+        pipeline::with_dead_letter_queue(&engine, &config).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     // Self-regulation governor (default-ON, opt-out). Cloned into the pipeline
     // so the Kafka pause-partitions inbound gate can be attached to the consumer.
