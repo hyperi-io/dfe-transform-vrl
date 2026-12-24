@@ -475,7 +475,7 @@ pub fn load_sqlite(
         .query_map([], |row| {
             let mut obj = ObjectMap::new();
             for (i, col_name) in column_names.iter().enumerate() {
-                let val = sqlite_value_to_vrl(row, i);
+                let val = sqlite_value_to_vrl(row, i)?;
                 obj.insert(KeyString::from(col_name.as_str()), val);
             }
             Ok(obj)
@@ -504,18 +504,18 @@ pub fn load_sqlite(
 
 /// Convert a `SQLite` column value to VRL `Value`.
 #[cfg(feature = "enrichment-sqlite")]
-fn sqlite_value_to_vrl(row: &rusqlite::Row<'_>, idx: usize) -> Value {
+fn sqlite_value_to_vrl(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Value> {
     use rusqlite::types::ValueRef;
-    match row.get_ref(idx) {
-        Ok(ValueRef::Integer(i)) => Value::Integer(i),
-        Ok(ValueRef::Real(f)) => {
+    Ok(match row.get_ref(idx)? {
+        ValueRef::Integer(i) => Value::Integer(i),
+        ValueRef::Real(f) => {
             // Convert via serde_json to get proper VRL Float wrapping
             Value::from(serde_json::Value::from(f))
         }
-        Ok(ValueRef::Text(t)) => Value::from(String::from_utf8_lossy(t).as_ref()),
-        Ok(ValueRef::Blob(b)) => Value::from(b),
-        Ok(ValueRef::Null) | Err(_) => Value::Null,
-    }
+        ValueRef::Text(t) => Value::from(String::from_utf8_lossy(t).as_ref()),
+        ValueRef::Blob(b) => Value::from(b),
+        ValueRef::Null => Value::Null,
+    })
 }
 
 // ---------------------------------------------------------------------------
