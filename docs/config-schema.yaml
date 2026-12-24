@@ -25,19 +25,12 @@ description: |-
   - `sink.librdkafka_options` -- passed to `ClientConfig` at creation
   - `transforms.*` -- VRL programs compiled at startup, immutable for process lifetime
   - `dlq.*` -- the dead-letter queue is spawned at startup
-
-  ## Accepted but not applied
-
-  [`Config::inert_settings`] is the list, and the wrapper warns at startup for
-  each one a deployment has actually set.
 type: object
 properties:
   pipeline:
     $ref: "#/$defs/PipelineConfig"
     default:
       name: default
-      batch_size: 1000
-      batch_timeout_ms: 100
   source:
     $ref: "#/$defs/SourceConfig"
     default:
@@ -69,7 +62,6 @@ properties:
         key_share: profile
       auto_offset_reset: latest
       session_timeout_ms: 30000
-      commit_interval_ms: 5000
       statistics_interval_ms: 5000
       librdkafka_options: {}
       acknowledgements:
@@ -83,7 +75,6 @@ properties:
       brokers:
       - localhost:9092
       topic: ""
-      key_field: ""
       compression: zstd
       max_buffer_bytes: 67108864
       sasl:
@@ -162,18 +153,6 @@ $defs:
         description: Pipeline name, used in the producer's `client.id` and the log fields.
         type: string
         default: default
-      batch_size:
-        description: Events per transform batch.
-        type: integer
-        format: uint
-        minimum: 0
-        default: 1000
-      batch_timeout_ms:
-        description: Max wait (ms) for a full batch before processing a partial batch.
-        type: integer
-        format: uint64
-        minimum: 0
-        default: 100
   SourceConfig:
     description: |-
       Source configuration: the bus topics to consume, or the Push listener to
@@ -258,11 +237,6 @@ $defs:
         format: uint32
         minimum: 0
         default: 30000
-      commit_interval_ms:
-        type: integer
-        format: uint32
-        minimum: 0
-        default: 5000
       statistics_interval_ms:
         description: |-
           librdkafka statistics emission interval (ms). 0 = disabled.
@@ -704,10 +678,6 @@ $defs:
         default:
         - localhost:9092
       topic:
-        type: string
-        default: ""
-      key_field:
-        description: Event field path for Kafka partition key (e.g., ".`org_id`").
         type: string
         default: ""
       compression:

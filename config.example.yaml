@@ -13,16 +13,10 @@
 #   5. Hard-coded defaults
 
 # -----------------------------------------------------------------------------
-# Pipeline identity and processing
+# Pipeline identity
 # -----------------------------------------------------------------------------
 pipeline:
   name: "my-pipeline"
-  # NOT APPLIED. Parsed and validated, then read by nothing -- the batch engine
-  # takes its chunk size from batch_processing.max_chunk_size (see the bottom of
-  # this file), and the governed driver has no partial-batch timer. Changing
-  # either from its default logs a warning at startup.
-  batch_size: 1000
-  batch_timeout_ms: 100
 
 # -----------------------------------------------------------------------------
 # Source: the bus (Kafka topics) or direct (a Push listener)
@@ -41,9 +35,6 @@ pipeline:
 #   max_buffer_bytes: 67108864         # 64 MiB consumer buffer
 #   auto_offset_reset: "latest"        # latest, earliest
 #   session_timeout_ms: 30000
-#   # NOT APPLIED: librdkafka auto-commit is off in the production profile --
-#   # the engine commits at the at-least-once barrier after each sink ack.
-#   commit_interval_ms: 5000
 #   sasl:
 #     enabled: true
 #     mechanism: "scram_sha_512"       # plain, scram_sha_256, scram_sha_512, or PLAIN, SCRAM-SHA-256, SCRAM-SHA-512
@@ -90,9 +81,6 @@ pipeline:
 #   brokers:
 #     - "localhost:9092"
 #   topic: "enriched_events_land"
-#   # NOT APPLIED: the producer's key argument carries the destination topic,
-#   # not a partition key, so nothing is derived from the event (scalo-rs#78).
-#   key_field: ".org_id"
 #   compression: "zstd"                # none, gzip, lz4, snappy, zstd
 #   max_buffer_bytes: 67108864         # 64 MiB producer buffer
 #   # Producer delivery timeout. Capped at 15000 while a direct source holds
@@ -209,6 +197,4 @@ pipeline:
 #   DFE_TRANSFORM_VRL_OTEL_TRACING__ENABLED=false
 #   DFE_TRANSFORM_VRL_METRICS__OTEL__ENABLED=false
 #
-# batch_processing.max_chunk_size is the events-per-chunk dial the batch engine
-# actually reads. pipeline.batch_size above is NOT it -- see Reload in
-# docs/internals.md.
+# batch_processing.max_chunk_size is the events-per-chunk dial.

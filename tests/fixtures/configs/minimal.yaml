@@ -1,7 +1,5 @@
 pipeline:
   name: test-pipeline
-  batch_size: 100
-  batch_timeout_ms: 50
 
 source:
   brokers:

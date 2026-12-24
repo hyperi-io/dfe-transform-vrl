@@ -28,12 +28,6 @@ impl Config {
                 "pipeline.name must not be empty".into(),
             ));
         }
-        if self.pipeline.batch_size == 0 {
-            return Err(crate::Error::Validation(
-                "pipeline.batch_size must be > 0".into(),
-            ));
-        }
-
         // Source. Structural problems refuse. A valid config with no topics is
         // a transform whose source has not been written yet, which idles
         // instead (see `work_state`).
@@ -217,7 +211,6 @@ mod tests {
         Config {
             pipeline: crate::config::PipelineConfig {
                 name: "test".to_string(),
-                ..Default::default()
             },
             source: crate::config::SourceConfig {
                 brokers: vec!["localhost:9092".to_string()],
@@ -444,13 +437,6 @@ mod tests {
         config.sink.tls.enabled = false;
 
         assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn test_zero_batch_size() {
-        let mut config = minimal_config();
-        config.pipeline.batch_size = 0;
-        assert!(config.validate().is_err());
     }
 
     /// A config with topics and one program on disk, which is a working transform.

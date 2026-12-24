@@ -21,11 +21,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use dfe_transform_vrl::config::Config;
-use dfe_transform_vrl::config::hot::HotConfig;
 use dfe_transform_vrl::engine::compiler::compile_vrl;
 use dfe_transform_vrl::metrics::TransformMetrics;
 use dfe_transform_vrl::pipeline;
-use scalo::config::shared::SharedConfig;
 use scalo::memory::{MemoryGuard, MemoryGuardConfig};
 use scalo::transport::kafka::{KafkaAdmin, KafkaConfig, KafkaProfile, KafkaTransport};
 use scalo::transport::{TransportBase, TransportSender};
@@ -61,8 +59,6 @@ fn build_test_config(
 
     let mut config = Config::default();
     config.pipeline.name = "cli-e2e-test".to_string();
-    config.pipeline.batch_size = 5;
-    config.pipeline.batch_timeout_ms = 1000;
 
     config.source.brokers = kf.brokers.split(',').map(String::from).collect();
     config.source.group_id = group.to_string();
@@ -73,7 +69,6 @@ fn build_test_config(
 
     config.sink.brokers = kf.brokers.split(',').map(String::from).collect();
     config.sink.topic = sink_topic.to_string();
-    config.sink.key_field = ".id".to_string();
     config.sink.compression = "none".to_string();
     config.sink.sasl = sasl;
     config.sink.tls = tls;
@@ -160,7 +155,6 @@ async fn test_pipeline_run_end_to_end_with_live_kafka() {
     //    driver, metrics. Governor is None (self-regulation off) -> whole-batch
     //    loop. Engine carries no byte budget.
     let metrics = Arc::new(TransformMetrics::default());
-    let hot_config = SharedConfig::new(HotConfig::from_config(&config));
     let ready_flag = Arc::new(AtomicBool::new(false));
     // Explicit 1-thread pool (valid on any core count); `BatchEngine::new`
     // derives the pool bounds from `available_parallelism` and panics on a
@@ -183,7 +177,6 @@ async fn test_pipeline_run_end_to_end_with_live_kafka() {
         pipeline::run(
             &pipeline_config,
             program,
-            hot_config,
             pipeline_metrics,
             ready_flag,
             pipeline_shutdown,

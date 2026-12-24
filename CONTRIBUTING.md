@@ -28,7 +28,7 @@ A single Rust binary that runs VRL transforms over records in the DFE data path 
 |---|---|
 | `src/pipeline.rs` | The `process` closure and sink handed to scalo's batch engine |
 | `src/engine/` | `compiler.rs` builds one program from the transform files, `runner.rs` runs it per event, `budget.rs` holds the compile memory floor |
-| `src/config/` | `Config`, validation, `HotConfig`, `INERT_SETTINGS` |
+| `src/config/` | `Config` and its validation |
 | `src/enrichment/` | Table loading (CSV, JSON, YAML, MMDB, STIX, SQLite), refresh, the custom VRL functions |
 | `src/deployment.rs` | `contract()` -- the single source the Dockerfile and the released chart are generated from |
 | `Dockerfile` | Generator output, not hand-authored |
@@ -66,7 +66,6 @@ One more: the push trigger in `.github/workflows/ci.yml` has `paths-ignore: docs
 | Bump scalo and leave `release.helm.library` behind | Move `release.helm.library` in `.hyperi-ci.yaml` to the same scalo version | A scalo-service release renders the contract version its scalo release writes and no other |
 | Turn the Kafka lag trigger back on in `contract()` | Leave `KafkaLagTrigger::disabled()`, so the contract scales on CPU and a deployment adds the scaling-pressure trigger | Lag rises when a downstream stage breaks, so a lag trigger adds pods that wait on the same broken stage. The lag trigger reads `config.kafka.*` as well, which this app's values do not have |
 | Put a scalo section (`metrics`, `logger`, `memory`, `scaling`, `worker_pool`, `batch_processing`, `self_regulation`, `version_check`, `otel_tracing`) in a `config.yaml` and expect the binary to find it in its working directory | Pass the file with `--config` or `DFE_TRANSFORM_VRL_CONFIG`, or set the section through the env layer on a **double** underscore | The binary reads the file it is named, and with none reads scalo's cascade, which finds files by fixed base name alone (`settings.yaml`, `defaults.yaml`), so a working-directory `config.yaml` is not read. Full list under [Operating notes](docs/reference/configuration.md#operating-notes) |
-| Trust `pipeline.batch_size`, `pipeline.batch_timeout_ms`, `sink.key_field` or `source.commit_interval_ms` | Size a chunk with `batch_processing.max_chunk_size` | `config::INERT_SETTINGS` -- accepted, validated, reaching nothing. Table under [Reload](docs/reference/configuration.md#reload) |
 | Call a bare `cargo nextest run` a pass | Pass `--features enrichment-mmdb,enrichment-sqlite` | `default = []`, so the MMDB and SQLite tests are not compiled in and the run passes without having tested them |
 | Set `sasl.enabled` with an empty username or password | Supply both, or neither | librdkafka's SCRAM check is a NULL check that an empty string passes, so the pod would authenticate against nothing and still report Ready. `validate` refuses it at startup |
 | Add a serialise path that redacts by field name | Keep the password a `scalo::SensitiveString` | Redaction is by type on every path -- `Debug`, the `config-check` dump, the emitted schema. scalo's `load_typed` exposes it for its env round trip, and a `Serialize` path of your own has to do the same or a file-sourced password reaches the broker as the literal `***REDACTED***` |

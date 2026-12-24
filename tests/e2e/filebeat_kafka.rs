@@ -103,8 +103,6 @@ fn write_config(dir: &std::path::Path, brokers: &str) -> std::path::PathBuf {
     let config = serde_json::json!({
         "pipeline": {
             "name": SOURCE,
-            "batch_size": 50,
-            "batch_timeout_ms": 500,
         },
         "source": {
             "brokers": [brokers],

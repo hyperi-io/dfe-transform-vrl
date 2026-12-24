@@ -117,17 +117,14 @@ pub fn contract() -> DeploymentContract {
 
 /// The config keys the contract advertises as the deployment default, read
 /// from `Config::default()` so the two cannot drift.
-const DEFAULT_CONFIG_KEYS: [&str; 12] = [
+const DEFAULT_CONFIG_KEYS: [&str; 9] = [
     "/pipeline/name",
-    "/pipeline/batch_size",
-    "/pipeline/batch_timeout_ms",
     "/source/transport",
     "/source/listen",
     "/source/tls/enabled",
     "/source/acknowledgements/enabled",
     "/sink/transport",
     "/sink/endpoint",
-    "/sink/key_field",
     "/sink/compression",
     "/sink/tls/enabled",
 ];

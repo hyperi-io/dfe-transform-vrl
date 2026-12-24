@@ -29,7 +29,6 @@ The big dials have flat env var overrides for K8s. These are every flat name `ap
 | `DFE_TRANSFORM_VRL_SINK_ENDPOINT` | `sink.endpoint` |
 | `DFE_TRANSFORM_VRL_SINK_BROKERS` | `sink.brokers` |
 | `DFE_TRANSFORM_VRL_SINK_TOPIC` | `sink.topic` |
-| `DFE_TRANSFORM_VRL_SINK_KEY_FIELD` | `sink.key_field` |
 | `DFE_TRANSFORM_VRL_SINK_COMPRESSION` | `sink.compression` |
 | `DFE_TRANSFORM_VRL_SINK_SASL_USERNAME` | `sink.sasl.username` |
 | `DFE_TRANSFORM_VRL_SINK_SASL_PASSWORD` | `sink.sasl.password` |
@@ -139,8 +138,6 @@ The pipeline identity and the VRL files:
 | Key | Default |
 |---|---|
 | `pipeline.name` | `default` |
-| `pipeline.batch_size` | `1000`, not applied |
-| `pipeline.batch_timeout_ms` | `100`, not applied |
 | `transforms.dir` | - |
 | `transforms.files` | - |
 
@@ -161,7 +158,6 @@ The source, on either transport:
 | `source.auto_offset_reset` | `latest` |
 | `source.session_timeout_ms` | `30000` |
 | `source.statistics_interval_ms` | `5000` |
-| `source.commit_interval_ms` | `5000`, not applied |
 | `source.max_buffer_bytes` | `67108864` (64 MiB) |
 | `source.librdkafka_options` | `{}` |
 | `source.acknowledgements.enabled` | `true` |
@@ -181,7 +177,6 @@ The sink, on either transport:
 | `sink.allow_insecure_transport` | `false` |
 | `sink.brokers` | `localhost:9092` |
 | `sink.topic` | `""`, required on `bus` |
-| `sink.key_field` | `""`, not applied |
 | `sink.compression` | `zstd` |
 | `sink.max_buffer_bytes` | `67108864` (64 MiB) |
 | `sink.message_timeout_ms` | `300000` |
@@ -258,19 +253,9 @@ The dead-letter queue, which [Dead letters](../internals.md#dead-letters) explai
 
 ## Reload
 
-With `--config`, `ConfigReloader` (file polling + SIGHUP) re-reads and re-validates the file and swaps `SharedConfig<HotConfig>`. A bad edit logs `Config reload failed, keeping current config` and counts in `config_reloads_total{result="error"}`, and the service keeps running. The reloadable subset has three fields, and the pipeline reads none of them:
+With `--config`, `ConfigReloader` (file polling + SIGHUP) re-reads and re-validates the file. A bad edit logs `Config reload failed, keeping current config` and counts in `config_reloads_total{result="error"}`, and the service keeps running. A good edit changes nothing the pipeline does.
 
-| Field | Would control | State |
-|---|---|---|
-| `pipeline.batch_size` | Events per transform chunk | not applied, see below |
-| `pipeline.batch_timeout_ms` | Max wait before flushing partial batch | not applied -- no such timer |
-| `sink.key_field` | Kafka partition key path | not applied -- scalo-rs#78 |
-
-The chunk size is `batch_processing.max_chunk_size`, a scalo section.
-
-`config::INERT_SETTINGS` lists those three and `source.commit_interval_ms`, which the production Kafka profile leaves unread because librdkafka auto-commit is off and the engine commits after each sink ack. The wrapper warns at startup for each one a deployment has moved off its default.
-
-The fields below are bound to connections, compiled programs, or server sockets set up at startup. Changing them needs a pod restart, and the chart rolls the pods: a config change alters the `checksum/config` annotation on the pod template.
+Every setting of the transform's sections is bound to a connection, a compiled program or a server socket at startup. Changing one needs a pod restart, and the chart rolls the pods: a config change alters the `checksum/config` annotation on the pod template. The chunk size is `batch_processing.max_chunk_size`, a scalo section.
 
 | Field | Why |
 |---|---|
