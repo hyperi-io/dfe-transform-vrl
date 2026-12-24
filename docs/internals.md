@@ -124,7 +124,7 @@ With a transport on `bus`, a dead letter goes to the `dfe_transform_dlq` topic o
 
 `dlq.mode` is `cascade` by default. `file_only` skips the topic, and `kafka_only` skips the files, so a refused write then holds the block, as it always does with both transports `direct`.
 
-A dead letter in the files lives only under `dlq.file.path`, so mount a volume that outlives the container to keep them. `dlq.file.max_bytes` and `dlq.file.max_files` bound the space they take.
+A dead letter in the files lives only under `dlq.file.path`, and is lost with the pod unless that path is a persistent volume. `dlq.file.max_bytes` and `dlq.file.max_files` bound the space they take.
 
 ## Interfaces
 

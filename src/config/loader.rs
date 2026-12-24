@@ -15,9 +15,11 @@
 use std::collections::BTreeMap;
 
 use scalo::SensitiveString;
-use scalo::dlq::{DlqConfig, DlqMode, DlqRouting};
+use scalo::dlq::{DlqConfig, DlqRouting};
 use scalo::transport::AcknowledgementsConfig;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// SASL authentication for Kafka.
 ///
@@ -218,32 +220,61 @@ fn dlq_defaults() -> DlqConfig {
 /// this app's value rather than scalo's.
 fn dlq_over_defaults<'de, D>(deserializer: D) -> Result<DlqConfig, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    D: Deserializer<'de>,
 {
     use serde::de::Error as _;
-    let set = serde_json::Value::deserialize(deserializer)?;
     let mut merged = serde_json::to_value(dlq_defaults()).map_err(D::Error::custom)?;
-    if !set.is_null() {
-        overlay(&mut merged, set);
-    }
+    Overlay(&mut merged).deserialize(deserializer)?;
     serde_json::from_value(merged).map_err(D::Error::custom)
 }
 
-/// Write `set` over `base`, merging objects key by key.
-fn overlay(base: &mut serde_json::Value, set: serde_json::Value) {
-    use serde_json::Value;
-    match (base, set) {
-        (Value::Object(base), Value::Object(set)) => {
-            for (key, value) in set {
-                match base.get_mut(&key) {
-                    Some(slot) => overlay(slot, value),
-                    None => {
-                        base.insert(key, value);
-                    }
+/// Writes the document being read over the value it holds, key by key.
+///
+/// A key with no slot is read as ignored, so the YAML loader reports it by its
+/// dotted path as it does any other misspelt key.
+struct Overlay<'a>(&'a mut Value);
+
+impl<'de> DeserializeSeed<'de> for Overlay<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        if self.0.is_object() {
+            deserializer.deserialize_any(self)
+        } else {
+            *self.0 = Value::deserialize(deserializer)?;
+            Ok(())
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for Overlay<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a dlq section")
+    }
+
+    // An empty block keeps the defaults.
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            match self.0.get_mut(&key) {
+                // scalo reads this one whole, and refuses a key it doesn't know.
+                Some(slot) if key == "compress_rotated" => *slot = map.next_value()?,
+                Some(slot) => map.next_value_seed(Overlay(slot))?,
+                None => {
+                    map.next_value::<IgnoredAny>()?;
                 }
             }
         }
-        (base, set) => *base = set,
+        Ok(())
     }
 }
 
@@ -611,8 +642,7 @@ pub const INERT_SETTINGS: &[InertSetting] = &[
 // =============================================================================
 
 use scalo::config::flat_env::{
-    ApplyFlatEnv, Normalize, flat_env_bool, flat_env_list, flat_env_string,
-    flat_env_string_sensitive,
+    ApplyFlatEnv, Normalize, flat_env_list, flat_env_string, flat_env_string_sensitive,
 };
 
 /// The prefix of every env var this app reads, before the `_` that joins a setting.
@@ -706,30 +736,13 @@ impl ApplyFlatEnv for Config {
         if let Some(v) = flat_env_string(prefix, "TRANSFORMS_DIR") {
             self.transforms.dir = Some(v);
         }
-        // DLQ, by the names every DFE app takes. A topic means that one topic.
-        if let Some(v) = flat_env_bool(prefix, "DLQ_ENABLED") {
-            self.dlq.enabled = v;
-        }
+        // DLQ: scalo's own names, then the short topic name every DFE app takes.
+        self.dlq.apply_flat_env(&format!("{prefix}_DLQ"));
         if let Some(v) = flat_env_string(prefix, "DLQ_TOPIC") {
             self.dlq.kafka.routing = DlqRouting::Common;
             self.dlq.kafka.common_topic = Some(v);
         }
-        if let Some(v) = flat_env_string(prefix, "DLQ_MODE") {
-            self.dlq.mode = parse_dlq_mode(&v, self.dlq.mode);
-        }
     }
-}
-
-/// Parse a DLQ mode from the environment, keeping `current` on anything
-/// unrecognised so a typo cannot silently move dead letters elsewhere.
-fn parse_dlq_mode(value: &str, current: DlqMode) -> DlqMode {
-    use serde::de::{IntoDeserializer, value::Error};
-    let value = value.trim().to_ascii_lowercase();
-    let parsed: Result<DlqMode, Error> = DlqMode::deserialize(value.as_str().into_deserializer());
-    parsed.unwrap_or_else(|_| {
-        tracing::warn!(value, "unknown dlq mode, keeping the configured one");
-        current
-    })
 }
 
 /// Parse a transport name from the environment, keeping `current` on anything
@@ -914,6 +927,7 @@ mod tests {
     fn dead_letters_keep_the_transform_topic_unless_the_config_names_another() {
         for (yaml, topic, routing) in [
             ("", "dfe_transform_dlq", DlqRouting::Common),
+            ("dlq:\n", "dfe_transform_dlq", DlqRouting::Common),
             (
                 "dlq:\n  file:\n    path: /tmp/dead\n",
                 "dfe_transform_dlq",
@@ -941,24 +955,62 @@ mod tests {
         }
     }
 
+    /// `compress_rotated` is read whole, so a level nobody set by default
+    /// still lands.
     #[test]
-    fn the_dlq_dials_the_other_apps_take_reach_the_config_from_the_env() {
+    fn a_compression_level_under_dlq_is_kept() {
+        let config: Config = scalo::yaml::from_str(
+            "dlq:\n  file:\n    compress_rotated:\n      codec: zstd\n      level: 6\n",
+            "config.yaml",
+            scalo::yaml::Profile::Config,
+        )
+        .unwrap();
+        assert_eq!(config.dlq.file.compress_rotated.level, Some(6));
+    }
+
+    /// A field the defaults leave out of their serialised form would be
+    /// reported as misspelt and dropped.
+    #[test]
+    fn every_dlq_field_has_a_slot_in_the_defaults() {
+        let schema = serde_json::to_value(schemars::schema_for!(DlqConfig)).unwrap();
+        let defaults = serde_json::to_value(dlq_defaults()).unwrap();
+        for (section, held) in [
+            (&schema, &defaults),
+            (&schema["$defs"]["FileDlqConfig"], &defaults["file"]),
+            (&schema["$defs"]["KafkaDlqConfig"], &defaults["kafka"]),
+        ] {
+            for field in section["properties"].as_object().unwrap().keys() {
+                assert!(held.get(field).is_some(), "no slot for {field}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_dlq_env_names_reach_the_config() {
         let config = temp_env::with_vars(
             [
                 ("DFE_TRANSFORM_VRL_DLQ_ENABLED", Some("false")),
                 ("DFE_TRANSFORM_VRL_DLQ_TOPIC", Some("mine")),
+                ("DFE_TRANSFORM_VRL_DLQ_KAFKA_COMMON_TOPIC", Some("longer")),
                 ("DFE_TRANSFORM_VRL_DLQ_MODE", Some("kafka_only")),
+                ("DFE_TRANSFORM_VRL_DLQ_FILE_PATH", Some("/tmp/dead")),
             ],
             || load(None).unwrap(),
         );
         assert!(!config.dlq.enabled);
         assert_eq!(config.dlq.kafka.common_topic.as_deref(), Some("mine"));
         assert_eq!(config.dlq.kafka.routing, DlqRouting::Common);
-        assert_eq!(config.dlq.mode, DlqMode::KafkaOnly);
-        assert_eq!(
-            parse_dlq_mode("nonsense", DlqMode::FileOnly),
-            DlqMode::FileOnly
-        );
+        assert_eq!(config.dlq.mode, scalo::dlq::DlqMode::KafkaOnly);
+        assert_eq!(config.dlq.file.path, std::path::Path::new("/tmp/dead"));
+    }
+
+    #[test]
+    fn the_configuration_page_lists_every_dlq_env_name() {
+        let page = include_str!("../../docs/reference/configuration.md");
+        for var in DlqConfig::env_var_docs(&format!("{ENV_PREFIX}_DLQ")) {
+            let row = format!("| `{}` | `dlq.{}`", var.name, var.field_path);
+            assert!(page.contains(&row), "no row {row}");
+        }
     }
 
     #[test]
