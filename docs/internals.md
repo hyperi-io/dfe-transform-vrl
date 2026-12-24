@@ -120,7 +120,11 @@ A record that isn't JSON, that the program fails on or whose result can't be ser
 
 A DLQ that refuses a write is retried with the block held, so its partition stops until the write lands. With `dlq.enabled: false` the record is dropped and counted in `pipeline_dead_letters_dropped_total`, and the service warns once at start.
 
-A dead letter lives only in the files under `dlq.file.path`, so mount a volume that outlives the container to keep them. `dlq.file.max_bytes` and `dlq.file.max_files` bound the space they take.
+With a transport on `bus`, a dead letter goes to the `dfe_transform_dlq` topic on the sink's brokers, or the source's where only the source is on the bus. `dlq.kafka.common_topic` names another topic. A write the topic refuses, or does not acknowledge within `dlq.kafka.send_timeout_ms`, goes to the files. With both transports `direct` there is no Kafka client and the files are the only place.
+
+`dlq.mode` is `cascade` by default. `file_only` skips the topic, and `kafka_only` skips the files, so a refused write then holds the block, as it always does with both transports `direct`.
+
+A dead letter in the files lives only under `dlq.file.path`, and is lost with the pod unless that path is a persistent volume. `dlq.file.max_bytes` and `dlq.file.max_files` bound the space they take.
 
 ## Interfaces
 

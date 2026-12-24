@@ -31,6 +31,26 @@ The big dials have flat env var overrides for K8s. These are every flat name `ap
 | `DFE_TRANSFORM_VRL_SINK_SASL_USERNAME` | `sink.sasl.username` |
 | `DFE_TRANSFORM_VRL_SINK_SASL_PASSWORD` | `sink.sasl.password` |
 | `DFE_TRANSFORM_VRL_TRANSFORMS_DIR` | `transforms.dir` |
+| `DFE_TRANSFORM_VRL_DLQ_ENABLED` | `dlq.enabled` |
+| `DFE_TRANSFORM_VRL_DLQ_MODE` | `dlq.mode` (`cascade`, `fan_out`, `file_only` or `kafka_only`) |
+| `DFE_TRANSFORM_VRL_DLQ_QUEUE_CAPACITY` | `dlq.queue_capacity` |
+| `DFE_TRANSFORM_VRL_DLQ_BATCH_SIZE` | `dlq.batch_size` |
+| `DFE_TRANSFORM_VRL_DLQ_FLUSH_INTERVAL_MS` | `dlq.flush_interval_ms` |
+| `DFE_TRANSFORM_VRL_DLQ_MAX_PAYLOAD_BYTES` | `dlq.max_payload_bytes` |
+| `DFE_TRANSFORM_VRL_DLQ_FILE_ENABLED` | `dlq.file.enabled` |
+| `DFE_TRANSFORM_VRL_DLQ_FILE_PATH` | `dlq.file.path` |
+| `DFE_TRANSFORM_VRL_DLQ_FILE_ROTATION` | `dlq.file.rotation` |
+| `DFE_TRANSFORM_VRL_DLQ_FILE_MAX_AGE_DAYS` | `dlq.file.max_age_days` |
+| `DFE_TRANSFORM_VRL_DLQ_FILE_MAX_BYTES` | `dlq.file.max_bytes` |
+| `DFE_TRANSFORM_VRL_DLQ_FILE_MAX_FILES` | `dlq.file.max_files` |
+| `DFE_TRANSFORM_VRL_DLQ_FILE_NAMING` | `dlq.file.naming` |
+| `DFE_TRANSFORM_VRL_DLQ_FILE_DURABLE` | `dlq.file.durable` |
+| `DFE_TRANSFORM_VRL_DLQ_KAFKA_ENABLED` | `dlq.kafka.enabled` |
+| `DFE_TRANSFORM_VRL_DLQ_KAFKA_ROUTING` | `dlq.kafka.routing` |
+| `DFE_TRANSFORM_VRL_DLQ_KAFKA_TOPIC_SUFFIX` | `dlq.kafka.topic_suffix` |
+| `DFE_TRANSFORM_VRL_DLQ_KAFKA_COMMON_TOPIC` | `dlq.kafka.common_topic` |
+| `DFE_TRANSFORM_VRL_DLQ_KAFKA_SEND_TIMEOUT_MS` | `dlq.kafka.send_timeout_ms` |
+| `DFE_TRANSFORM_VRL_DLQ_TOPIC` | `dlq.kafka.common_topic`, and sets `dlq.kafka.routing` to `common`. It outranks `_DLQ_KAFKA_COMMON_TOPIC` |
 
 An empty value reads as unset. Every other key of the same sections takes the double-underscore form, `DFE_TRANSFORM_VRL_SINK__TOPIC` for `sink.topic`, and a flat name outranks it.
 

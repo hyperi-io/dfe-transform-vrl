@@ -15,8 +15,11 @@
 use std::collections::BTreeMap;
 
 use scalo::SensitiveString;
+use scalo::dlq::{DlqConfig, DlqRouting};
 use scalo::transport::AcknowledgementsConfig;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// SASL authentication for Kafka.
 ///
@@ -166,7 +169,7 @@ fn removed_key_file<'de, D: serde::Deserializer<'de>>(
 ///
 /// [`Config::inert_settings`] is the list, and the wrapper warns at startup for
 /// each one a deployment has actually set.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Config {
     pub pipeline: PipelineConfig,
@@ -178,11 +181,101 @@ pub struct Config {
     /// Where a record goes that no retry can deliver: one that is not JSON,
     /// that the program fails on or that cannot be serialised, and one over the
     /// sink's size ceiling or matched by an outbound `dlq` filter. scalo's type
-    /// verbatim. The default writes NDJSON files under `/var/spool/scalo/dlq`,
-    /// which the deployment contract declares writable. With `enabled: false`
-    /// such a record is dropped and counted on
-    /// `pipeline_dead_letters_dropped_total`.
-    pub dlq: scalo::dlq::DlqConfig,
+    /// verbatim. With a broker in the deployment the default writes to the
+    /// `dfe_transform_dlq` topic and falls back to NDJSON files under
+    /// `/var/spool/scalo/dlq`, which the deployment contract declares writable.
+    /// With both transports `direct` it writes the files alone. A field a `dlq:`
+    /// block leaves out keeps this default. With `enabled: false` such a record
+    /// is dropped and counted on `pipeline_dead_letters_dropped_total`.
+    #[serde(deserialize_with = "dlq_over_defaults")]
+    pub dlq: DlqConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            pipeline: PipelineConfig::default(),
+            source: SourceConfig::default(),
+            sink: SinkConfig::default(),
+            transforms: TransformConfig::default(),
+            enrichment_tables: Vec::new(),
+            dlq: dlq_defaults(),
+        }
+    }
+}
+
+/// The topic every DFE transform dead-letters to.
+const DLQ_TOPIC: &str = "dfe_transform_dlq";
+
+/// scalo's DLQ defaults with one fixed topic, because its per-destination routing
+/// would name a `.dlq` topic after each source topic that nothing creates.
+fn dlq_defaults() -> DlqConfig {
+    let mut dlq = DlqConfig::default();
+    dlq.kafka.routing = DlqRouting::Common;
+    dlq.kafka.common_topic = Some(DLQ_TOPIC.to_string());
+    dlq
+}
+
+/// Read a `dlq:` block over [`dlq_defaults`], so a field it leaves out keeps
+/// this app's value rather than scalo's.
+fn dlq_over_defaults<'de, D>(deserializer: D) -> Result<DlqConfig, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let mut merged = serde_json::to_value(dlq_defaults()).map_err(D::Error::custom)?;
+    Overlay(&mut merged).deserialize(deserializer)?;
+    serde_json::from_value(merged).map_err(D::Error::custom)
+}
+
+/// Writes the document being read over the value it holds, key by key.
+///
+/// A key with no slot is read as ignored, so the YAML loader reports it by its
+/// dotted path as it does any other misspelt key.
+struct Overlay<'a>(&'a mut Value);
+
+impl<'de> DeserializeSeed<'de> for Overlay<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        if self.0.is_object() {
+            deserializer.deserialize_any(self)
+        } else {
+            *self.0 = Value::deserialize(deserializer)?;
+            Ok(())
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for Overlay<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a dlq section")
+    }
+
+    // An empty block keeps the defaults.
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            match self.0.get_mut(&key) {
+                // scalo reads this one whole, and refuses a key it doesn't know.
+                Some(slot) if key == "compress_rotated" => *slot = map.next_value()?,
+                Some(slot) => map.next_value_seed(Overlay(slot))?,
+                None => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Enrichment table configuration.
@@ -643,6 +736,12 @@ impl ApplyFlatEnv for Config {
         if let Some(v) = flat_env_string(prefix, "TRANSFORMS_DIR") {
             self.transforms.dir = Some(v);
         }
+        // DLQ: scalo's own names, then the short topic name every DFE app takes.
+        self.dlq.apply_flat_env(&format!("{prefix}_DLQ"));
+        if let Some(v) = flat_env_string(prefix, "DLQ_TOPIC") {
+            self.dlq.kafka.routing = DlqRouting::Common;
+            self.dlq.kafka.common_topic = Some(v);
+        }
     }
 }
 
@@ -820,6 +919,98 @@ mod tests {
         )
         .unwrap();
         assert!(!off.source.acknowledgements.enabled);
+    }
+
+    /// A `dlq:` block that leaves the topic out still writes to the fleet's
+    /// transform topic, and one that names its own is left alone.
+    #[test]
+    fn dead_letters_keep_the_transform_topic_unless_the_config_names_another() {
+        for (yaml, topic, routing) in [
+            ("", "dfe_transform_dlq", DlqRouting::Common),
+            ("dlq:\n", "dfe_transform_dlq", DlqRouting::Common),
+            (
+                "dlq:\n  file:\n    path: /tmp/dead\n",
+                "dfe_transform_dlq",
+                DlqRouting::Common,
+            ),
+            (
+                "dlq:\n  kafka:\n    common_topic: mine\n",
+                "mine",
+                DlqRouting::Common,
+            ),
+            (
+                "dlq:\n  kafka:\n    routing: per_table\n",
+                "dfe_transform_dlq",
+                DlqRouting::PerTable,
+            ),
+        ] {
+            let config: Config =
+                scalo::yaml::from_str(yaml, "config.yaml", scalo::yaml::Profile::Config).unwrap();
+            assert_eq!(
+                config.dlq.kafka.common_topic.as_deref(),
+                Some(topic),
+                "{yaml}"
+            );
+            assert_eq!(config.dlq.kafka.routing, routing, "{yaml}");
+        }
+    }
+
+    /// `compress_rotated` is read whole, so a level nobody set by default
+    /// still lands.
+    #[test]
+    fn a_compression_level_under_dlq_is_kept() {
+        let config: Config = scalo::yaml::from_str(
+            "dlq:\n  file:\n    compress_rotated:\n      codec: zstd\n      level: 6\n",
+            "config.yaml",
+            scalo::yaml::Profile::Config,
+        )
+        .unwrap();
+        assert_eq!(config.dlq.file.compress_rotated.level, Some(6));
+    }
+
+    /// A field the defaults leave out of their serialised form would be
+    /// reported as misspelt and dropped.
+    #[test]
+    fn every_dlq_field_has_a_slot_in_the_defaults() {
+        let schema = serde_json::to_value(schemars::schema_for!(DlqConfig)).unwrap();
+        let defaults = serde_json::to_value(dlq_defaults()).unwrap();
+        for (section, held) in [
+            (&schema, &defaults),
+            (&schema["$defs"]["FileDlqConfig"], &defaults["file"]),
+            (&schema["$defs"]["KafkaDlqConfig"], &defaults["kafka"]),
+        ] {
+            for field in section["properties"].as_object().unwrap().keys() {
+                assert!(held.get(field).is_some(), "no slot for {field}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_dlq_env_names_reach_the_config() {
+        let config = temp_env::with_vars(
+            [
+                ("DFE_TRANSFORM_VRL_DLQ_ENABLED", Some("false")),
+                ("DFE_TRANSFORM_VRL_DLQ_TOPIC", Some("mine")),
+                ("DFE_TRANSFORM_VRL_DLQ_KAFKA_COMMON_TOPIC", Some("longer")),
+                ("DFE_TRANSFORM_VRL_DLQ_MODE", Some("kafka_only")),
+                ("DFE_TRANSFORM_VRL_DLQ_FILE_PATH", Some("/tmp/dead")),
+            ],
+            || load(None).unwrap(),
+        );
+        assert!(!config.dlq.enabled);
+        assert_eq!(config.dlq.kafka.common_topic.as_deref(), Some("mine"));
+        assert_eq!(config.dlq.kafka.routing, DlqRouting::Common);
+        assert_eq!(config.dlq.mode, scalo::dlq::DlqMode::KafkaOnly);
+        assert_eq!(config.dlq.file.path, std::path::Path::new("/tmp/dead"));
+    }
+
+    #[test]
+    fn the_configuration_page_lists_every_dlq_env_name() {
+        let page = include_str!("../../docs/reference/configuration.md");
+        for var in DlqConfig::env_var_docs(&format!("{ENV_PREFIX}_DLQ")) {
+            let row = format!("| `{}` | `dlq.{}`", var.name, var.field_path);
+            assert!(page.contains(&row), "no row {row}");
+        }
     }
 
     #[test]

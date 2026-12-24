@@ -156,6 +156,30 @@ fn only_the_dfe_transform_vrl_prefix_is_read() {
     }
 }
 
+/// A misspelt key under `dlq:` is reported as one anywhere else is.
+#[test]
+fn a_misspelt_key_is_reported_by_its_dotted_path() {
+    let project = tempfile::TempDir::new().expect("tempdir");
+    let config = project.path().join("config.yaml");
+    std::fs::write(
+        &config,
+        "sink:\n  topic: t\n  topik: t\ntransforms:\n  dir: /etc/transforms\n\
+         dlq:\n  kafka:\n    comon_topic: t\n  file:\n    paht: /tmp/dead\n",
+    )
+    .expect("config file");
+
+    let args = ["--config", config.to_str().expect("utf8 path")];
+    let printed = config_check_with(project.path(), &args, &[]);
+    for key in ["sink.topik", "dlq.kafka.comon_topic", "dlq.file.paht"] {
+        assert!(
+            printed
+                .lines()
+                .any(|line| line.contains("unknown config key ignored") && line.contains(key)),
+            "{key} not reported:\n{printed}"
+        );
+    }
+}
+
 /// With no `--config` the binary reads scalo's cascade, which finds files by
 /// fixed base name, so a `config.yaml` in the working directory is not read.
 #[test]

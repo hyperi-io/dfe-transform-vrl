@@ -128,7 +128,7 @@ This crate supplies the compiler, the closure, the sink, the config and the enri
 |---|---|---|
 | Kafka | The bus transport, in and out | Any broker `source.brokers` and `sink.brokers` reach. The direct transport needs none |
 | A DFE service over gRPC | The direct transport's sink, `http://dfe-loader:6000` by default | Any stage that runs a Push listener |
-| Dead-letter queue | Records that fail their transform, and records the sink refuses for good | A file directory (`dlq.file.path`) |
+| Dead-letter queue | Records that fail their transform, and records the sink refuses for good | The `dfe_transform_dlq` topic where a transport is on the bus, with a file directory (`dlq.file.path`) behind it |
 | Enrichment table files | `get_enrichment_table_record` and `find_enrichment_table_records` | CSV, JSON, YAML, STIX, MMDB and SQLite, mounted as a file set |
 
 ## Deployment variants

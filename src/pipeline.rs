@@ -139,8 +139,8 @@ type DeserResult = Result<(Value, Input), (Input, String)>;
 /// apart by the [`crate::Error`] variant.
 type VrlOutcome = (Input, Result<Value, crate::Error>);
 
-use crate::config::Config;
 use crate::config::hot::HotConfig;
+use crate::config::{Config, SinkConfig};
 use crate::engine::runner::run_vrl;
 use crate::kafka;
 use crate::metrics::TransformMetrics;
@@ -289,7 +289,8 @@ pub async fn run(
     result
 }
 
-/// Spawn the DLQ `config` describes and give `engine` its dead letters.
+/// Spawn the DLQ this deployment's config describes and give `engine` its
+/// dead letters.
 ///
 /// A record that is not JSON, fails its transform or cannot be serialised goes
 /// there, as does one the sink would refuse for good (over its size ceiling or
@@ -302,10 +303,16 @@ pub async fn run(
 /// # Errors
 ///
 /// The DLQ cannot be spawned from `config`.
-pub fn with_dead_letter_queue(engine: &BatchEngine, config: &DlqConfig) -> crate::Result<Dlq> {
-    let dlq = Dlq::spawn(config, "dfe-transform-vrl", None, CancellationToken::new())
-        .map_err(|e| crate::Error::Config(format!("dlq: {e}")))?;
-    if !config.enabled {
+pub fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> crate::Result<Dlq> {
+    let (dlq_config, kafka) = dead_letter_backends(config);
+    let dlq = Dlq::spawn(
+        &dlq_config,
+        "dfe-transform-vrl",
+        kafka.as_ref(),
+        CancellationToken::new(),
+    )
+    .map_err(|e| crate::Error::Config(format!("dlq: {e}")))?;
+    if !dlq_config.enabled {
         warn!(
             "dlq.enabled is false: a record that fails to parse, transform or serialise, \
              or that the sink refuses for good, is dropped and counted"
@@ -313,6 +320,36 @@ pub fn with_dead_letter_queue(engine: &BatchEngine, config: &DlqConfig) -> crate
     }
     engine.set_dlq(Arc::new(dlq.clone()));
     Ok(dlq)
+}
+
+/// The DLQ config, and the producer its Kafka backend is built on: the bus
+/// sink's, else one on the bus source's broker.
+///
+/// With both sides direct there is no broker, so there is no Kafka backend and
+/// no Kafka client, and dead letters go to the files.
+fn dead_letter_backends(config: &Config) -> (DlqConfig, Option<KafkaConfig>) {
+    let mut dlq = config.dlq.clone();
+    let kafka = if !config.sink.transport.is_direct() {
+        Some(producer_config(config))
+    } else if config.source.transport.is_direct() {
+        None
+    } else {
+        let source = &config.source;
+        let cluster = SinkConfig {
+            brokers: source.brokers.clone(),
+            sasl: source.sasl.clone(),
+            tls: source.tls.clone(),
+            allow_insecure_transport: source.allow_insecure_transport,
+            librdkafka_options: source.librdkafka_options.clone(),
+            ..SinkConfig::default()
+        };
+        Some(kafka::build_producer_config(
+            &cluster,
+            &config.pipeline.name,
+        ))
+    };
+    dlq.kafka.enabled &= kafka.is_some();
+    (dlq, kafka)
 }
 
 /// Start the direct transport's Push listener, armed from its first request.
@@ -933,6 +970,34 @@ mod test_ports;
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dlq_takes_a_kafka_backend_only_where_a_side_has_a_broker() {
+        use crate::config::Transport::{Bus, Direct};
+        for (source, sink, broker) in [
+            (Bus, Bus, Some("sink:9092")),
+            (Direct, Bus, Some("sink:9092")),
+            (Bus, Direct, Some("source:9092")),
+            (Direct, Direct, None),
+        ] {
+            let mut config = Config::default();
+            config.source.transport = source;
+            config.source.brokers = vec!["source:9092".to_string()];
+            config.sink.transport = sink;
+            config.sink.brokers = vec!["sink:9092".to_string()];
+            let (dlq, kafka) = dead_letter_backends(&config);
+            assert_eq!(
+                kafka.map(|k| k.brokers.join(",")).as_deref(),
+                broker,
+                "{source:?} to {sink:?}"
+            );
+            assert_eq!(
+                dlq.kafka.enabled,
+                broker.is_some(),
+                "{source:?} to {sink:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_deserialize_json() {
