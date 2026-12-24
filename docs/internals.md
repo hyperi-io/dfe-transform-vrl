@@ -4,11 +4,17 @@ The process closure is the part of [dfe-transform-vrl](architecture.md) that tur
 
 | | |
 |---|---|
-| Repo | [hyperi-io/dfe-transform-vrl](https://github.com/hyperi-io/dfe-transform-vrl), `src/pipeline.rs`, `src/engine/` and `src/enrichment/` |
-| Image and chart | `ghcr.io/hyperi-io/dfe-transform-vrl`, and the thin chart each release assembles from `src/deployment.rs` |
-| Config reference | `transforms`, `enrichment_tables` and `batch_processing` in [config.example.yaml](../config.example.yaml), and [reference/configuration.md](reference/configuration.md) |
-| Endpoints | Push listener on 6000 on the direct transport. Metrics and health on 9090 |
-| Metrics | `records_received_total`, `records_delivered_total`, `records_error_total{stage}`, `abort_total` on `:9090/metrics` |
+| Repo | [hyperi-io/dfe-transform-vrl][repo] |
+| Code | `src/pipeline.rs`, `src/engine/`, `src/enrichment/` |
+| Image | `ghcr.io/hyperi-io/dfe-transform-vrl` |
+| Chart | Thin, assembled at release from `src/deployment.rs` |
+| Config reference | [reference/configuration.md](reference/configuration.md) |
+| Example config | [config.example.yaml](../config.example.yaml) |
+| Config sections | `transforms`, `enrichment_tables`, `batch_processing` |
+| Endpoints | Push on 6000 (`direct`). Health and metrics on 9090 |
+| Metrics | [Key metrics](#key-metrics), on `:9090/metrics` |
+
+[repo]: https://github.com/hyperi-io/dfe-transform-vrl
 
 It runs on the worker pool's threads, so a block's records run in parallel. The batch engine around it decides when a block arrives and when it is released.
 
@@ -116,17 +122,19 @@ The compiler runs once at startup, against VRL's stdlib less the functions [Inte
 
 ## Dead letters
 
-A record that isn't JSON, that the program fails on or whose result can't be serialised goes to the DLQ as it arrived, with its reason and its source topic. The batch engine writes a block's dead letters before it sends the rest, and releases the block only once the DLQ holds them. A payload over `dlq.max_payload_bytes` (512 KiB by default) is cut and marked `truncated`, and `null` keeps it whole.
+A record that isn't JSON, that the program fails on or whose result can't be serialised goes to the DLQ as it arrived, with its reason and, on `bus`, its source topic. A record the sink would reject for good, such as one over its size limit, goes there as transformed, with the sink topic. The batch engine writes a block's dead letters before it sends the rest, and releases the block only once the DLQ holds them. A payload over `dlq.max_payload_bytes` (512 KiB by default) is cut and marked `truncated`, and `null` keeps it whole.
 
-A DLQ that refuses a write is retried with the block held, so its partition stops until the write lands. With `dlq.enabled: false` the record is dropped and counted in `pipeline_dead_letters_dropped_total`, and the service warns once at start.
+A DLQ that rejects a write is retried with the block held, so its partition stops until the write lands. With `dlq.enabled: false` the record is dropped and counted in `pipeline_dead_letters_dropped_total`, and the service warns once at start.
 
-With a transport on `bus`, a dead letter goes to the `dfe_transform_dlq` topic on the sink's brokers, or the source's where only the source is on the bus. `dlq.kafka.common_topic` names another topic. A write the topic refuses, or does not acknowledge within `dlq.kafka.send_timeout_ms`, goes to the files. With both transports `direct` there is no Kafka client and the files are the only place.
+With a transport on `bus`, a dead letter goes to the `dfe_transform_dlq` topic on the sink's brokers, or the source's where only the source is on the bus. `dlq.kafka.common_topic` names another topic, and `dlq.kafka.routing: per_table` writes each record to its topic name plus `dlq.kafka.topic_suffix` instead. A write the topic rejects, or doesn't acknowledge within `dlq.kafka.send_timeout_ms`, goes to the files. With both transports `direct` there is no Kafka client and the files are the only place.
 
-`dlq.mode` is `cascade` by default. `file_only` skips the topic, and `kafka_only` skips the files, so a refused write then holds the block, as it always does with both transports `direct`.
+`dlq.mode` is `cascade` by default. `fan_out` writes both, `file_only` skips the topic, and `kafka_only` skips the files. A rejected write holds the block under `kafka_only`, as it does with both transports `direct`.
 
-A dead letter in the files lives only under `dlq.file.path`, and is lost with the pod unless that path is a persistent volume. `dlq.file.max_bytes` and `dlq.file.max_files` bound the space they take.
+A dead letter in the files lives only under `dlq.file.path`, and is lost with the pod unless that path is a persistent volume. The files rotate hourly and are deleted after 30 days. `dlq.file.max_bytes` and `dlq.file.max_files`, unset by default, bound the space they take.
 
 ## Interfaces
+
+What each transport is at either end:
 
 | Transport | As the source | As the sink |
 |---|---|---|
@@ -147,22 +155,26 @@ del(.message)
 
 `get_env_var`, `get_hostname`, `http_request`, `dns_lookup`, `reverse_dns`, `parse_proto`, `encode_proto`, `validate_json_schema`, `decode_gzip`, `decode_zlib`, `decode_zstd`, `decode_lz4` and `decode_snappy` fail to compile as undefined functions. They read the host or a file the program names, or decompress with no bound on the output. `parse_etld` keeps its built-in suffix list and `parse_groks` its inline aliases, and their file arguments, `psl` and `alias_sources`, fail to compile.
 
-`parse_groks` runs on grippo's grok, which matches in linear time, so a crafted line costs time in step with its length. It gives vrl's object and error text. A call runs on vrl's own grok when its patterns use a Datadog matcher or filter, or a `NUMBER` grippo can't show is atomic, and so does a line with a byte past ASCII.
+`parse_groks` runs on grippo's grok, which matches in linear time, so a crafted line costs time in step with its length. It gives vrl's object and error text. A call runs on vrl's own grok when its patterns use a Datadog matcher or filter, or a `NUMBER` grippo can't show is atomic, and so does a line that isn't UTF-8.
 
-Enrichment tables are read with `get_enrichment_table_record` and `find_enrichment_table_records`. File, STIX and SQLite tables load into a hash map on their key columns and swap atomically, so an equality lookup on the key reads one bucket and any other lookup scans the rows. A lookup that ignores case reads a second map of the keys folded to lower case, built when the program is compiled and again with each reload. A STIX indicator in CIDR notation (`10.0.0.0/8`) is also found by an address inside it: a lookup that pins `indicator` to `10.1.2.3` returns that row beside any row for the address itself, and `get_enrichment_table_record` fails as ambiguous when both exist. MMDB tables use their reader. A table with a `refresh` block reloads in the background, and a `refresh.interval_secs` under 60, or a `refresh` on an MMDB table, is refused at startup. A table can't appear after startup, because the program checks its lookups against the tables when it compiles.
+Enrichment tables are read with `get_enrichment_table_record` and `find_enrichment_table_records`, and [their keys](reference/configuration.md#keys-and-defaults) are in the configuration reference. File, STIX and SQLite tables load into a hash map on their key columns and swap atomically, so an equality lookup on the key reads one bucket and any other lookup scans the rows. A lookup that ignores case reads a second map of the keys folded to lower case, built when the program is compiled and again with each reload.
 
-`pipelines/filebeat/` is a legacy, opt-in bundle that keeps DFE 2.0 and 2.1 filebeat feeds (Cisco Meraki, IOS, Umbrella) working. It is one VRL file plus `timezones.csv`, and the engine has no code for it. Any other feed uses dfe-transform-elastic. [pipelines/filebeat/README.md](../pipelines/filebeat/README.md) has the wiring.
+A STIX indicator in CIDR notation (`10.0.0.0/8`) is also found by an address inside it: a lookup that pins `indicator` to `10.1.2.3` returns that row beside any row for the address itself, and `get_enrichment_table_record` fails as ambiguous when both exist.
+
+MMDB tables use their reader. A table with a `refresh` block reloads in the background, and a `refresh.interval_secs` under 60, or a `refresh` on an MMDB table, stops startup. A table can't appear after startup, because the program checks its lookups against the tables when it compiles.
+
+`pipelines/filebeat/` is a legacy, opt-in bundle that keeps DFE 2.0 and 2.1 filebeat feeds (Cisco Meraki, IOS, Umbrella) working. It is one VRL file plus `timezones.csv`, the engine has no code for it, and the image doesn't ship it. Any other feed uses dfe-transform-elastic. The wiring is in [the bundle's README](../pipelines/filebeat/README.md).
 
 ## Scaling and failure
 
-The wrapper bounds the buffers it holds:
+The wrapper bounds the buffers it holds. A name in brackets is the librdkafka key it sets:
 
 | Buffer | Setting |
 |---|---|
-| Consumer prefetch | `source.max_buffer_bytes`, librdkafka's `queued.max.messages.kbytes` |
+| Consumer prefetch | `source.max_buffer_bytes` (`queued.max.messages.kbytes`) |
 | Transform chunk | `batch_processing.max_chunk_size`, a scalo section |
-| Producer queue | `sink.max_buffer_bytes`, librdkafka's `queue.buffering.max.kbytes` |
-| Pod memory | The container limit, with the chart default in `src/deployment.rs` |
+| Producer queue | `sink.max_buffer_bytes` (`queue.buffering.max.kbytes`) |
+| Pod memory | The container limit, 512 MiB in the chart |
 
 Those buffers, the compiled program and the enrichment tables share the pod's limit. A full producer queue comes back as backpressure, and the loop retries that block before reading another. A single fetch can go past the prefetch threshold. Under memory pressure scalo's governor pauses the assigned partitions without leaving the consumer group, and on the direct transport the listener answers `UNAVAILABLE`.
 
@@ -170,12 +182,16 @@ Compilation is the one startup cost that scales with the data. `engine::budget` 
 
 A Push is answered once its records are delivered. A recoverable send failure is retried for at most this stage's hold on scalo's hold ladder, then answered `UNAVAILABLE`. The next hop gets at most the ladder's next-hop deadline of that. `source.acknowledgements.enabled: false` answers at receipt, and a crash then loses what was answered.
 
+`/scaling/pressure`, on 9090, weighs the assigned partitions' consumer lag (0.7, full at 100,000 records, on `bus` alone) and worker-pool saturation (0.3). Memory at `scaling.memory_gate_threshold` (0.8) of the limit serves 100.
+
 ## Key metrics
+
+The `stage` label of `records_error_total` is `deserialise` for bad input, `transform` for a program error and `serialise` for a result that can't be written. Each of those is a dead letter. `produce` is a send that failed for good.
 
 | Metric | Healthy when |
 |---|---|
-| `records_received_total` and `records_delivered_total` | Delivered tracks received, less what VRL aborts and what fails |
-| `records_error_total{stage}` | Flat. `deserialise` is bad input, `transform` is a program error, and each one is a dead letter |
+| `records_received_total` and `records_delivered_total` | Delivered tracks received, less aborts and failures |
+| `records_error_total{stage}` | Flat |
 | `pipeline_retries_total{stage="dlq"}` | 0. A climb is a DLQ refusing writes |
 | `abort_total` | Matches what the program means to filter |
 | `execute_duration_seconds` | Steady. A climb is a heavier program or bigger records |
