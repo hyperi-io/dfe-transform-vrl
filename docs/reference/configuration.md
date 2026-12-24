@@ -4,7 +4,7 @@ How dfe-transform-vrl reads its config, what each setting needs to change, and t
 
 ## Operating notes
 
-The transform's sections are `pipeline`, `source`, `sink`, `transforms`, `enrichment_tables` and `dlq`, and [config-schema.yaml](../config-schema.yaml) lists every key in them. `--config` or `DFE_TRANSFORM_VRL_CONFIG` names the file, and it is the only file read. With neither, the wrapper reads scalo's cascade: `./.env`, then `defaults`, `settings` and `settings.<env>` files (`.yaml` or `.yml`) from the working directory, `./config/`, `/config/` and `~/.config/<APP_NAME>/`. A `config.yaml` in any of them is not read.
+The transform's sections are `pipeline`, `source`, `sink`, `transforms`, `enrichment_tables` and `dlq`, and [config-schema.yaml](../config-schema.yaml) lists every key in them. `--config` or `DFE_TRANSFORM_VRL_CONFIG` names the file, and it is the only file read. It is watched for changes however it was named, see [Reload](#reload). With neither, the wrapper reads scalo's cascade: `./.env`, then `defaults`, `settings` and `settings.<env>` files (`.yaml` or `.yml`) from the working directory, `./config/`, `/config/` and `~/.config/<APP_NAME>/`. A `config.yaml` in any of them is not read.
 
 The big dials have flat env var overrides for K8s. These are every flat name `apply_flat_env` in `src/config/loader.rs` reads:
 

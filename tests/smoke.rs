@@ -225,13 +225,18 @@ fn write_scaling_probe(dir: &std::path::Path) -> std::path::PathBuf {
     config
 }
 
-/// Start `run` from `dir` with `args`, and read its stderr until a line
+/// Start `run` from `dir` with `args` and `envs`, and read its stderr until a line
 /// satisfies `stop`, the process exits, or 30 s pass.
 ///
 /// Returns whether `stop` matched, and every line read, including those that
 /// arrive in the 200 ms after a match. The run never exits on its own, so it is
 /// killed either way.
-fn run_until(dir: &std::path::Path, args: &[&str], stop: impl Fn(&str) -> bool) -> (bool, String) {
+fn run_until(
+    dir: &std::path::Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stop: impl Fn(&str) -> bool,
+) -> (bool, String) {
     use std::io::{BufRead, BufReader};
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::{Duration, Instant};
@@ -244,6 +249,7 @@ fn run_until(dir: &std::path::Path, args: &[&str], stop: impl Fn(&str) -> bool) 
         // The topology line is logged at info, which a stricter level would hide.
         .env("LOG_LEVEL", "info")
         .env_remove("RUST_LOG")
+        .envs(envs.iter().copied())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -306,6 +312,7 @@ fn memory_section_in_the_config_file_reaches_the_guard() {
     let (reached, seen) = run_until(
         dir.path(),
         &["--config", config.to_str().unwrap()],
+        &[],
         |line| line.contains("memory guard initialised"),
     );
 
@@ -334,6 +341,7 @@ fn binary_helper_switches_telemetry_off() {
     let (reached, seen) = run_until(
         dir.path(),
         &["--config", config.to_str().unwrap()],
+        &[],
         |line| line.contains("DFE topology"),
     );
 
@@ -514,4 +522,35 @@ fn emit_contract_outputs_json() {
         parsed.is_ok(),
         "emit-contract should produce valid JSON: {stdout}",
     );
+}
+
+/// The reloader watches the file the process loaded, whichever way it was named.
+#[test]
+fn a_config_file_named_by_the_env_is_watched() {
+    let dir = tempfile::tempdir().unwrap();
+    let transforms = dir.path().join("vrl");
+    std::fs::create_dir(&transforms).unwrap();
+    std::fs::write(transforms.join("100_transform.vrl"), ".seen = true\n").unwrap();
+    let config = dir.path().join("config.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "pipeline:\n  name: watched\n\
+             source:\n  transport: direct\n  listen: \"127.0.0.1:0\"\n\
+             sink:\n  transport: direct\n  endpoint: \"http://127.0.0.1:1\"\n\
+             transforms:\n  dir: \"{}\"\n",
+            transforms.display()
+        ),
+    )
+    .unwrap();
+
+    let envs = [("DFE_TRANSFORM_VRL_CONFIG", config.to_str().unwrap())];
+    let (reached, seen) = run_until(dir.path(), &[], &envs, |line| {
+        // Broken once the service is up, so only a reload of this file sees it.
+        if line.contains("pipeline ready") {
+            std::fs::write(&config, "sink: [").unwrap();
+        }
+        line.contains("Config reload failed")
+    });
+    assert!(reached, "the edit was never read:\n{seen}");
 }
