@@ -120,6 +120,8 @@ A record that isn't JSON, that the program fails on or whose result can't be ser
 
 A DLQ that refuses a write is retried with the block held, so its partition stops until the write lands. With `dlq.enabled: false` the record is dropped and counted in `pipeline_dead_letters_dropped_total`, and the service warns once at start.
 
+A dead letter lives only in the files under `dlq.file.path`, so mount a volume that outlives the container to keep them. `dlq.file.max_bytes` and `dlq.file.max_files` bound the space they take.
+
 ## Interfaces
 
 | Transport | As the source | As the sink |

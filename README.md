@@ -59,7 +59,7 @@ del(.message)
 
 Health and metrics answer on port 9090: `/livez`, `/readyz` (503 when memory is under pressure or a transport reports itself unhealthy, and 200 once the pipeline runs, an idle one included) and `/metrics`.
 
-Outside the image, set `dlq.file.path` to a writable directory. The default, `/var/spool/scalo/dlq`, is one the image creates, and without a writable one the service logs that the DLQ has no backend and holds any dead letter unacknowledged at its source. A dead letter lives only in that directory, so mount a volume that outlives the container where it must be kept. `dlq.file.max_bytes` and `dlq.file.max_files` bound the space it takes.
+Outside the image, set `dlq.file.path` to a writable directory. The default, `/var/spool/scalo/dlq`, is one the image creates, and without a writable one the service logs that the DLQ has no backend and holds any dead letter unacknowledged at its source.
 
 ## Configuration
 
