@@ -544,13 +544,30 @@ fn a_config_file_named_by_the_env_is_watched() {
     )
     .unwrap();
 
+    // A write made before the reloader's first read becomes its baseline, so the
+    // broken file is rewritten until the run ends.
+    let (ready, rewrite) = std::sync::mpsc::channel::<()>();
+    let path = config.clone();
+    let writer = std::thread::spawn(move || {
+        let pause = std::time::Duration::from_secs(1);
+        if rewrite.recv().is_ok() {
+            for edit in 0u32.. {
+                std::fs::write(&path, format!("sink: [ # {edit}\n")).unwrap();
+                if rewrite.recv_timeout(pause) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    break;
+                }
+            }
+        }
+    });
+
     let envs = [("DFE_TRANSFORM_VRL_CONFIG", config.to_str().unwrap())];
     let (reached, seen) = run_until(dir.path(), &[], &envs, |line| {
-        // Broken once the service is up, so only a reload of this file sees it.
         if line.contains("pipeline ready") {
-            std::fs::write(&config, "sink: [").unwrap();
+            ready.send(()).unwrap();
         }
         line.contains("Config reload failed")
     });
+    drop(ready);
+    writer.join().unwrap();
     assert!(reached, "the edit was never read:\n{seen}");
 }
