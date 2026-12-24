@@ -90,7 +90,7 @@ impl ServiceApp for App {
     ) -> Result<(), CliError> {
         Box::pin(run_transform_service(
             config,
-            self.common.config.clone(),
+            self.common.config_path(ENV_PREFIX),
             runtime,
         ))
         .await
