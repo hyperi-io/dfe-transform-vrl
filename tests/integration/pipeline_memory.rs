@@ -112,12 +112,14 @@ fn engine() -> Arc<BatchEngine> {
 }
 
 /// Give `eng` the DLQ the service builds with no broker: files under `dir`.
-fn file_dlq(eng: &BatchEngine, dir: &std::path::Path) -> scalo::dlq::Dlq {
+async fn file_dlq(eng: &BatchEngine, dir: &std::path::Path) -> scalo::dlq::Dlq {
     let mut config = dfe_transform_vrl::config::Config::default();
     config.source.transport = dfe_transform_vrl::config::Transport::Direct;
     config.sink.transport = dfe_transform_vrl::config::Transport::Direct;
     config.dlq.file.path = dir.to_path_buf();
-    dfe_transform_vrl::pipeline::with_dead_letter_queue(eng, &config).unwrap()
+    dfe_transform_vrl::pipeline::with_dead_letter_queue(eng, &config)
+        .await
+        .unwrap()
 }
 
 /// The payloads dead-lettered under `dir`, sorted.
@@ -295,7 +297,7 @@ async fn test_pipeline_skips_malformed_json_but_continues() {
     let shutdown = h.shutdown.clone();
     let dir = tempfile::tempdir().unwrap();
     let eng = engine();
-    let dlq = file_dlq(&eng, dir.path());
+    let dlq = file_dlq(&eng, dir.path()).await;
     let pipeline = tokio::spawn(async move {
         let metrics = Arc::new(TransformMetrics::default());
         let ready = Arc::new(AtomicBool::new(false));
@@ -347,7 +349,7 @@ async fn test_pipeline_vrl_runtime_error_skips_event() {
     let shutdown = h.shutdown.clone();
     let dir = tempfile::tempdir().unwrap();
     let eng = engine();
-    let dlq = file_dlq(&eng, dir.path());
+    let dlq = file_dlq(&eng, dir.path()).await;
     let pipeline = tokio::spawn(async move {
         let metrics = Arc::new(TransformMetrics::default());
         let ready = Arc::new(AtomicBool::new(false));
@@ -412,7 +414,7 @@ async fn test_pipeline_large_batch_of_mixed_events() {
     let shutdown = h.shutdown.clone();
     let dir = tempfile::tempdir().unwrap();
     let eng = engine();
-    let dlq = file_dlq(&eng, dir.path());
+    let dlq = file_dlq(&eng, dir.path()).await;
     let pipeline = tokio::spawn(async move {
         let metrics = Arc::new(TransformMetrics::default());
         let ready = Arc::new(AtomicBool::new(false));
@@ -926,7 +928,7 @@ async fn test_pipeline_with_real_metrics_recorder() {
 async fn a_record_the_sink_refuses_for_good_goes_to_the_dlq() {
     let dir = tempfile::tempdir().unwrap();
     let eng = engine();
-    let dlq = file_dlq(&eng, dir.path());
+    let dlq = file_dlq(&eng, dir.path()).await;
 
     let mut grpc = scalo::transport::grpc::GrpcConfig::client("http://127.0.0.1:1");
     grpc.max_message_size = 256;

@@ -48,7 +48,7 @@ pipeline:
 #     #   DFE_TRANSFORM_VRL_SOURCE_SASL_PASSWORD
 #     # An enabled block whose username or password is still empty by the time
 #     # the env layer has run refuses to start, rather than authenticating
-#     # against nothing and reporting Ready.
+#     # against nothing.
 #     username: ""
 #     password: ""
 #   tls:

@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use scalo::SelfRegulationGovernor;
-use scalo::dlq::{Dlq, DlqConfig};
+use scalo::dlq::{Dlq, DlqConfig, DlqMode};
 use scalo::logger::log_sampled;
 use scalo::memory::MemoryGuard;
 use scalo::scaling::ScalingPressure;
@@ -302,8 +302,9 @@ pub async fn run(
 ///
 /// # Errors
 ///
-/// The DLQ cannot be spawned from `config`.
-pub fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> crate::Result<Dlq> {
+/// The DLQ cannot be spawned from `config`, or writes to files alone and can't
+/// open them: the first dead letter would hold the pipeline for ever.
+pub async fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> crate::Result<Dlq> {
     let (dlq_config, kafka) = dead_letter_backends(config);
     let dlq = Dlq::spawn(
         &dlq_config,
@@ -312,6 +313,14 @@ pub fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> crate::R
         CancellationToken::new(),
     )
     .map_err(|e| crate::Error::Config(format!("dlq: {e}")))?;
+    if dlq_config.enabled && files_alone(&dlq_config) {
+        dlq.write_confirmed(Vec::new()).await.map_err(|e| {
+            crate::Error::Config(format!(
+                "dlq: cannot write files under {}: {e}",
+                dlq_config.file.path.display()
+            ))
+        })?;
+    }
     if !dlq_config.enabled {
         warn!(
             "dlq.enabled is false: a record that fails to parse, transform or serialise, \
@@ -320,6 +329,11 @@ pub fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> crate::R
     }
     engine.set_dlq(Arc::new(dlq.clone()));
     Ok(dlq)
+}
+
+/// Whether files are the DLQ's one backend, so a start check waits on no broker.
+fn files_alone(dlq: &DlqConfig) -> bool {
+    dlq.mode == DlqMode::FileOnly || !dlq.kafka.enabled
 }
 
 /// The DLQ config, and the producer its Kafka backend is built on: the bus
@@ -996,6 +1010,35 @@ mod tests {
                 broker.is_some(),
                 "{source:?} to {sink:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dlq_on_files_alone_starts_only_where_it_can_write() {
+        use crate::config::Transport::Direct;
+        use scalo::worker::WorkerPoolConfig;
+        use scalo::worker::engine::BatchProcessingConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let taken = dir.path().join("taken");
+        std::fs::write(&taken, b"a file, so no directory can be made here").unwrap();
+        let pool = Arc::new(AdaptiveWorkerPool::new(WorkerPoolConfig {
+            min_threads: 1,
+            max_threads: 1,
+            ..Default::default()
+        }));
+        let engine = BatchEngine::with_pool(pool, BatchProcessingConfig::default());
+        for (label, path, enabled, starts) in [
+            ("writable", dir.path().join("dlq"), true, true),
+            ("not a directory", taken.clone(), true, false),
+            ("disabled", taken, false, true),
+        ] {
+            let mut config = Config::default();
+            config.source.transport = Direct;
+            config.sink.transport = Direct;
+            config.dlq.enabled = enabled;
+            config.dlq.file.path = path;
+            let started = with_dead_letter_queue(&engine, &config).await;
+            assert_eq!(started.is_ok(), starts, "{label}");
         }
     }
 

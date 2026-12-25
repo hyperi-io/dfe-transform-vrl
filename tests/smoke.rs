@@ -534,8 +534,10 @@ fn a_config_file_named_by_the_env_is_watched() {
             "pipeline:\n  name: watched\n\
              source:\n  transport: direct\n  listen: \"127.0.0.1:0\"\n\
              sink:\n  transport: direct\n  endpoint: \"http://127.0.0.1:1\"\n\
-             transforms:\n  dir: \"{}\"\n",
-            transforms.display()
+             transforms:\n  dir: \"{}\"\n\
+             dlq:\n  file:\n    path: \"{}\"\n",
+            transforms.display(),
+            dir.path().join("dlq").display()
         ),
     )
     .unwrap();

@@ -172,7 +172,7 @@ fn validate_sasl(prefix: &str, sasl: &SaslConfig) -> Result<()> {
         return Err(crate::Error::Validation(format!(
             "{prefix}.username and {prefix}.password must both be set when \
              {prefix}.enabled is true -- an empty credential authenticates \
-             against nothing and the pod still reports Ready"
+             against nothing"
         )));
     }
     Ok(())
@@ -399,7 +399,7 @@ mod tests {
     }
 
     /// An empty credential passes librdkafka's NULL check, so the pod
-    /// authenticates against nothing and still reports Ready.
+    /// authenticates against nothing.
     #[test]
     fn sasl_enabled_with_an_empty_credential_is_refused() {
         for (label, blank) in [("username", true), ("password", false)] {

@@ -348,8 +348,7 @@ mod tests {
     }
 
     /// The file DLQ writes under a read-only root filesystem, so its directory
-    /// needs an ungated writable path, or the DLQ starts with no backend and
-    /// holds every block that has a dead letter.
+    /// needs an ungated writable path, or a pod with no broker won't start.
     #[test]
     fn the_file_dlq_has_somewhere_to_write() {
         let c = contract();
