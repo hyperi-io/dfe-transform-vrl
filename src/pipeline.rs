@@ -578,8 +578,12 @@ where
     }
 
     info!("closing transports");
-    let _ = receiver.close().await;
-    let _ = sender.close().await;
+    if let Err(e) = receiver.close().await {
+        warn!(error = %e, "closing the source transport failed");
+    }
+    if let Err(e) = sender.close().await {
+        warn!(error = %e, "closing the sink transport failed");
+    }
 
     run_result.map_err(|e| crate::Error::Kafka(format!("pipeline engine error: {e}")))
 }
