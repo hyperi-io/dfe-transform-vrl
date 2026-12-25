@@ -125,7 +125,7 @@ The compiler runs once at startup, against VRL's stdlib less the functions [Inte
 
 ## Dead letters
 
-A record that isn't JSON, that the program fails on or whose result can't be serialised goes to the DLQ as it arrived, with its reason (and its source topic on `bus`). A record the sink would reject for good, such as one over its size limit, goes there as transformed, with the sink topic where one is set. The first kind is written before the block is sent and the second after. The block is released only once the DLQ holds them all. A payload over `dlq.max_payload_bytes` (512 KiB by default) is cut and marked `truncated`. Set `null` to keep it whole.
+A record that isn't JSON, that the program fails on or whose result can't be serialised goes to the DLQ as it arrived, with its reason (and its source topic on `bus`). A record the sink would reject for good, such as one over its size limit, goes there as transformed, with the sink topic where one is set. All of these are written before the block is sent. A record the sink rejects during the send is written after it. The block is released only once the DLQ holds them all. A payload over `dlq.max_payload_bytes` (512 KiB by default) is cut and marked `truncated`. Set `null` to keep it whole.
 
 A DLQ that rejects a write is retried with the block held. Blocks run one at a time so on `bus` the pipeline stops until the write lands. A `direct` source stops holding at its deadline and the sender retries. With `dlq.enabled: false` the record is dropped and counted in `pipeline_dead_letters_dropped_total` and the service warns once at start.
 
@@ -211,7 +211,7 @@ A Push is answered once its records are delivered. A recoverable send failure is
 
 ## Key metrics
 
-The `stage` label of `records_error_total` is `deserialise` for bad input, `transform` for a program error and `serialise` for a result that can't be written. Each of those is a dead letter. `produce` is a send that failed for good.
+The `stage` label of `records_error_total` is `deserialise` for bad input, `transform` for a program error and `serialise` for a result that can't be written. Each of those is a dead letter. `produce` is a send the transport calls permanent. The process then exits with the block's offsets uncommitted, and the restarted one reads the block again.
 
 | Metric | Healthy when |
 |---|---|

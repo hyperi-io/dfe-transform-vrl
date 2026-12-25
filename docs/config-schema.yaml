@@ -1212,7 +1212,7 @@ $defs:
         type: string
         default: .dlq
       common_topic:
-        description: "The one topic `routing: common` writes, and where a record with no topic of its own goes under `per_table`."
+        description: "The one topic `routing: common` writes, and where a record with no topic of its own goes under `per_table`. `null` names it `dfe-transform-vrl.dlq`."
         type:
         - string
         - "null"

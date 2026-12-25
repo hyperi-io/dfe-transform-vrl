@@ -235,7 +235,8 @@ fn dlq_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         }
         if let Some(topic) = properties.get_mut("common_topic") {
             topic["description"] = "The one topic `routing: common` writes, and where a \
-                                    record with no topic of its own goes under `per_table`."
+                                    record with no topic of its own goes under `per_table`. \
+                                    `null` names it `dfe-transform-vrl.dlq`."
                 .into();
         }
     }
