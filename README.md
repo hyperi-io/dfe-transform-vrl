@@ -59,11 +59,11 @@ del(.message)
 
 Health and metrics answer on port 9090: `/livez`, `/readyz` (503 when memory is under pressure or a transport reports itself unhealthy, and 200 once the pipeline runs, an idle one included) and `/metrics`.
 
-Outside the image, set `dlq.file.path` to a writable directory. The default, `/var/spool/scalo/dlq`, is one the image creates, and without a writable one the service logs that the DLQ has no backend and holds any dead letter unacknowledged at its source.
+Outside the image, set `dlq.file.path` to a writable directory. The image creates the default, `/var/spool/scalo/dlq`. On Kafka the files are the fallback for the `dfe_transform_dlq` topic. If the service can't create the directory at start, it logs a warning and runs with the topic alone until a restart. With both transports `direct` the files are the only place, and the service doesn't start if it can't write them.
 
 ## Configuration
 
-[config.example.yaml](config.example.yaml) is the annotated reference, and [docs/config-schema.yaml](docs/config-schema.yaml) lists every key of the transform's sections with its type and default. The big dials have flat environment overrides for Kubernetes, `DFE_TRANSFORM_VRL_SOURCE_BROKERS`, `DFE_TRANSFORM_VRL_SINK_TOPIC`, `DFE_TRANSFORM_VRL_TRANSFORMS_DIR` and the SASL pair among them. The whole list, Kafka over TLS with a private CA and the scalo sections that share the file on a double underscore are under [Operating notes](docs/reference/configuration.md#operating-notes) in docs/reference/configuration.md, and the settings that parse but reach nothing under [Reload](docs/reference/configuration.md#reload).
+[config.example.yaml](config.example.yaml) is the annotated reference, and [docs/config-schema.yaml](docs/config-schema.yaml) lists every key of the transform's sections with its type and default. The big dials have flat environment overrides for Kubernetes, `DFE_TRANSFORM_VRL_SOURCE_BROKERS`, `DFE_TRANSFORM_VRL_SINK_TOPIC`, `DFE_TRANSFORM_VRL_TRANSFORMS_DIR` and the SASL pair among them. The whole list, Kafka over TLS with a private CA and the scalo sections that share the file on a double underscore are under [Operating notes](docs/reference/configuration.md#operating-notes) in docs/reference/configuration.md. A running pipeline takes a change at its next restart ([Reload](docs/reference/configuration.md#reload)).
 
 `pipelines/filebeat/` ships a legacy pure-VRL port of the DFE 2.1 filebeat templates (Cisco Meraki, IOS, Umbrella) with its `timezones.csv` table, kept for DFE/XDR 2.0 and 2.1 filebeat feeds. Opt in by pointing `transforms.dir` and `enrichment_tables` at it. Any other feed uses dfe-transform-elastic, which has the same sources as compiled Rust.
 
