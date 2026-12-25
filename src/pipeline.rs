@@ -308,18 +308,26 @@ pub async fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> cr
     let (dlq_config, kafka) = dead_letter_backends(config);
     let dlq = Dlq::spawn(
         &dlq_config,
-        "dfe-transform-vrl",
+        SERVICE,
         kafka.as_ref(),
         CancellationToken::new(),
     )
     .map_err(|e| crate::Error::Config(format!("dlq: {e}")))?;
     if dlq_config.enabled && files_alone(&dlq_config) {
-        dlq.write_confirmed(Vec::new()).await.map_err(|e| {
-            crate::Error::Config(format!(
-                "dlq: cannot write files under {}: {e}",
-                dlq_config.file.path.display()
-            ))
-        })?;
+        let dir = dlq_config.file.path.join(SERVICE);
+        let refuse = |e: String| {
+            crate::Error::Config(format!("dlq: cannot write under {}: {e}", dir.display()))
+        };
+        // An empty write fails where no backend started. A file that will not
+        // open is a WARN to scalo, which tries again at the first dead letter.
+        dlq.write_confirmed(Vec::new())
+            .await
+            .map_err(|e| refuse(e.to_string()))?;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join("dlq.ndjson"))
+            .map_err(|e| refuse(e.to_string()))?;
     }
     if !dlq_config.enabled {
         warn!(
@@ -330,6 +338,9 @@ pub async fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> cr
     engine.set_dlq(Arc::new(dlq.clone()));
     Ok(dlq)
 }
+
+/// The directory the file DLQ keeps under `dlq.file.path`.
+const SERVICE: &str = "dfe-transform-vrl";
 
 /// Whether files are the DLQ's one backend, so a start check waits on no broker.
 fn files_alone(dlq: &DlqConfig) -> bool {
@@ -1027,8 +1038,11 @@ mod tests {
             ..Default::default()
         }));
         let engine = BatchEngine::with_pool(pool, BatchProcessingConfig::default());
+        let shut = dir.path().join("shut");
+        std::fs::create_dir_all(shut.join(SERVICE).join("dlq.ndjson")).unwrap();
         for (label, path, enabled, starts) in [
             ("writable", dir.path().join("dlq"), true, true),
+            ("a live file that will not open", shut, true, false),
             ("not a directory", taken.clone(), true, false),
             ("disabled", taken, false, true),
         ] {
