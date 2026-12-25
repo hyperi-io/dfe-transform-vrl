@@ -1005,6 +1005,8 @@ mod tests {
         use crate::config::Transport::{Bus, Direct};
         use scalo::worker::WorkerPoolConfig;
         use scalo::worker::engine::BatchProcessingConfig;
+        type Edit<'a> = Option<&'a dyn Fn(&mut Config)>;
+
         let dir = tempfile::tempdir().unwrap();
         let taken = dir.path().join("taken");
         std::fs::write(&taken, b"a file, so no directory can be made here").unwrap();
@@ -1022,7 +1024,7 @@ mod tests {
             config.dlq.mode = DlqMode::FileOnly;
         };
         let off = |config: &mut Config| config.dlq.enabled = false;
-        let edits: [(&str, _, Option<&dyn Fn(&mut Config)>, bool); 5] = [
+        let edits: [(&str, _, Edit<'_>, bool); 5] = [
             ("writable", dir.path().join("dlq"), None, true),
             ("a live file that will not open", shut, None, false),
             ("not a directory", taken.clone(), None, false),
