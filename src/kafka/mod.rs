@@ -13,8 +13,8 @@
 
 use std::collections::HashMap;
 
-use scalo::kafka_config::{KafkaSource, ServiceRole};
-use scalo::transport::kafka::{KafkaConfig, KafkaProfile, KafkaTransport};
+use scalo::kafka_config::KafkaSource;
+use scalo::transport::kafka::{KafkaConfig, KafkaProfile};
 
 use crate::config;
 
@@ -91,6 +91,15 @@ pub fn build_producer_config(sink: &config::SinkConfig, pipeline_name: &str) -> 
         (sink.max_buffer_bytes / 1024).to_string(),
     );
 
+    // librdkafka reads both names as one setting, so the operator's wins alone.
+    for (ours, alias) in [
+        ("message.timeout.ms", "delivery.timeout.ms"),
+        ("compression.type", "compression.codec"),
+    ] {
+        if sink.librdkafka_options.contains_key(alias) {
+            overrides.remove(ours);
+        }
+    }
     for (k, v) in &sink.librdkafka_options {
         overrides.insert(k.clone(), v.clone());
     }
@@ -101,66 +110,16 @@ pub fn build_producer_config(sink: &config::SinkConfig, pipeline_name: &str) -> 
     kafka_config
 }
 
-/// Create a `KafkaTransport` from config (consumer side).
-///
-/// # Errors
-///
-/// Returns an error when the Kafka consumer cannot be created from `config`.
-pub async fn create_consumer(config: &KafkaConfig) -> crate::Result<KafkaTransport> {
-    KafkaTransport::receiver(config)
-        .await
-        .map_err(|e| crate::Error::Kafka(format!("failed to create consumer: {e}")))
-}
-
-/// Create a `KafkaTransport` from config (producer side).
-///
-/// # Errors
-///
-/// Returns an error when the Kafka producer cannot be created from `config`.
-pub async fn create_producer(config: &KafkaConfig) -> crate::Result<KafkaTransport> {
-    KafkaTransport::sender(config)
-        .await
-        .map_err(|e| crate::Error::Kafka(format!("failed to create producer: {e}")))
-}
-
 /// Derive a `KafkaSource` from the first configured source topic.
 ///
 /// If the topic follows DFE naming convention (`{source}_land`), extracts
-/// the source name. Otherwise returns `None`. Derived groups carry the `dfe-`
-/// prefix the broker ACL grants and committed offsets are stored under.
+/// the source name. Otherwise returns `None`.
 pub fn derive_dfe_source(source: &config::SourceConfig) -> Option<KafkaSource> {
     source
         .topics
         .first()
         .and_then(|topic| KafkaSource::source_from_topic(topic))
         .map(|n| KafkaSource::new(n).with_group_prefix("dfe-"))
-}
-
-/// Derive a consumer group ID using DFE naming conventions.
-///
-/// Uses `KafkaSource` if a source can be derived from the topic name,
-/// falling back to the explicit `group_id` from config. The explicit
-/// config always takes precedence (it may be set by dfe-engine).
-pub fn derive_consumer_group(source: &config::SourceConfig, pipeline_name: &str) -> String {
-    // Explicit config wins -- dfe-engine sets this via env var
-    if !source.group_id.is_empty() {
-        return source.group_id.clone();
-    }
-
-    // Try KafkaSource convention
-    if let Some(dfe_source) = derive_dfe_source(source)
-        && let Ok(cg) = dfe_source.consumer_group(
-            "transform-vrl",
-            ServiceRole::Transform,
-            Some(pipeline_name),
-            None,
-        )
-    {
-        return cg;
-    }
-
-    // Ultimate fallback
-    format!("dfe-transform-vrl-{pipeline_name}")
 }
 
 fn apply_sasl_tls(
@@ -204,6 +163,7 @@ const CERTIFICATE_VERIFICATION_KEY: &str = "enable.ssl.certificate.verification"
 mod tests {
     use super::*;
     use crate::config::{SaslConfig, SinkConfig, SourceConfig, TlsConfig};
+    use scalo::transport::kafka::KafkaTransport;
 
     fn default_source() -> SourceConfig {
         SourceConfig {
@@ -389,12 +349,12 @@ mod tests {
         };
         let mut source = default_source();
         source.brokers = vec!["127.0.0.1:1".into()];
-        let consumer = create_consumer(&build_consumer_config(&source))
+        let consumer = KafkaTransport::receiver(&build_consumer_config(&source))
             .await
             .unwrap();
         let mut sink = default_sink();
         sink.brokers = vec!["127.0.0.1:1".into()];
-        let producer = create_producer(&build_producer_config(&sink, "p"))
+        let producer = KafkaTransport::sender(&build_producer_config(&sink, "p"))
             .await
             .unwrap();
         // At least, not exactly: a test in the same process may hold its own.
@@ -428,8 +388,8 @@ mod tests {
                 || {
                     runtime.block_on(async {
                         (
-                            create_consumer(&build_consumer_config(&source)).await,
-                            create_producer(&build_producer_config(&sink, "p")).await,
+                            KafkaTransport::receiver(&build_consumer_config(&source)).await,
+                            KafkaTransport::sender(&build_producer_config(&sink, "p")).await,
                         )
                     })
                 },
@@ -567,15 +527,20 @@ mod tests {
     }
 
     #[test]
-    fn test_build_producer_config_custom_librdkafka() {
-        let mut sink = default_sink();
-        sink.librdkafka_options
-            .insert("linger.ms".into(), "5".into());
-        let config = build_producer_config(&sink, "p");
-        assert_eq!(
-            config.librdkafka_overrides.get("linger.ms"),
-            Some(&"5".to_string())
-        );
+    fn a_librdkafka_option_replaces_ours_under_either_name() {
+        for (key, value, ours) in [
+            ("linger.ms", "5", None),
+            ("compression.codec", "lz4", Some("compression.type")),
+            ("delivery.timeout.ms", "60000", Some("message.timeout.ms")),
+        ] {
+            let mut sink = default_sink();
+            sink.librdkafka_options.insert(key.into(), value.into());
+            let overrides = build_producer_config(&sink, "p").librdkafka_overrides;
+            assert_eq!(overrides.get(key).map(String::as_str), Some(value));
+            if let Some(ours) = ours {
+                assert_eq!(overrides.get(ours), None, "{key} and {ours} both set");
+            }
+        }
     }
 
     #[test]
@@ -597,77 +562,6 @@ mod tests {
             ..SourceConfig::default()
         };
         assert!(derive_dfe_source(&source).is_none());
-    }
-
-    #[test]
-    fn test_derive_consumer_group_explicit_wins() {
-        let source = SourceConfig {
-            group_id: "explicit-cg".into(),
-            topics: vec!["syslog_land".into()],
-            ..SourceConfig::default()
-        };
-        assert_eq!(derive_consumer_group(&source, "my-pipeline"), "explicit-cg");
-    }
-
-    #[test]
-    fn test_derive_consumer_group_from_source() {
-        let source = SourceConfig {
-            group_id: String::new(),
-            topics: vec!["syslog_land".into()],
-            ..SourceConfig::default()
-        };
-        assert_eq!(
-            derive_consumer_group(&source, "my-pipeline"),
-            "dfe-transform-vrl-my-pipeline"
-        );
-    }
-
-    /// Committed offsets and the broker ACL are keyed on these exact names, so
-    /// the source-derived group must stay `dfe-transform-vrl-<pipeline>`.
-    #[test]
-    fn derived_consumer_group_keeps_the_dfe_prefix_the_broker_acl_grants() {
-        let source = SourceConfig {
-            group_id: String::new(),
-            topics: vec!["syslog_land".into()],
-            ..SourceConfig::default()
-        };
-        let derived = derive_dfe_source(&source).unwrap();
-        assert_eq!(derived.group_prefix(), "dfe-");
-        assert_eq!(
-            derived
-                .consumer_group(
-                    "transform-vrl",
-                    ServiceRole::Transform,
-                    Some("my-pipeline"),
-                    None
-                )
-                .unwrap(),
-            "dfe-transform-vrl-my-pipeline"
-        );
-        assert_eq!(
-            derived
-                .consumer_group("transform-vrl", ServiceRole::Transform, None, None)
-                .unwrap(),
-            "dfe-transform-vrl-syslog"
-        );
-        assert_eq!(
-            derive_consumer_group(&source, "my-pipeline"),
-            "dfe-transform-vrl-my-pipeline"
-        );
-        assert_eq!(derive_consumer_group(&source, ""), "dfe-transform-vrl-");
-    }
-
-    #[test]
-    fn test_derive_consumer_group_fallback() {
-        let source = SourceConfig {
-            group_id: String::new(),
-            topics: vec!["custom-topic".into()],
-            ..SourceConfig::default()
-        };
-        assert_eq!(
-            derive_consumer_group(&source, "my-pipeline"),
-            "dfe-transform-vrl-my-pipeline"
-        );
     }
 
     #[test]

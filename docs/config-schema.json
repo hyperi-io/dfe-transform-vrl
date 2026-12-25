@@ -102,7 +102,7 @@
       "default": []
     },
     "dlq": {
-      "description": "Where a record goes that no retry can deliver: one that is not JSON,\nthat the program fails on or that cannot be serialised, and one over the\nsink's size ceiling or matched by an outbound `dlq` filter. scalo's type\nverbatim. With a broker in the deployment the default writes to the\n`dfe_transform_dlq` topic and falls back to NDJSON files under\n`/var/spool/scalo/dlq`, which the deployment contract declares writable.\nWith both transports `direct` it writes the files alone. A field a `dlq:`\nblock leaves out keeps this default. With `enabled: false` such a record\nis dropped and counted on `pipeline_dead_letters_dropped_total`.",
+      "description": "Where a record goes that no retry can deliver: one that is not JSON,\nthat the program fails on or that cannot be serialised, and one over the\nsink's size ceiling. scalo's type\nverbatim. With a broker in the deployment the default writes to the\n`dfe_transform_dlq` topic and falls back to NDJSON files under\n`/var/spool/scalo/dlq`, which the deployment contract declares writable.\nWith both transports `direct` it writes the files alone. A field a `dlq:`\nblock leaves out keeps this default. With `enabled: false` such a record\nis dropped and counted on `pipeline_dead_letters_dropped_total`.",
       "$ref": "#/$defs/DlqConfig",
       "default": {
         "enabled": true,
@@ -243,7 +243,7 @@
           "default": 30000
         },
         "statistics_interval_ms": {
-          "description": "librdkafka statistics emission interval (ms). 0 = disabled.\nThe statistics carry the broker RTT, consumer lag and queue depth\nmetrics on `/metrics`, and the lag `/scaling/pressure` reports, so 0\nleaves the KEDA lag signal at zero.",
+          "description": "librdkafka statistics emission interval (ms). 0 = disabled.\nThe statistics carry the broker RTT, consumer lag and queue depth\nmetrics on `/metrics`, and the lag `/scaling/pressure` reports, so 0\nleaves that reading at zero.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0,
@@ -787,7 +787,7 @@
           "default": false
         },
         "message_timeout_ms": {
-          "description": "Producer delivery timeout (ms). Capped at 15 s while a direct source\nholds its acknowledgements, so a report arrives inside the hold;\n`librdkafka_options.message.timeout.ms` overrides the cap.",
+          "description": "Producer delivery timeout (ms). Capped at 15 s while a direct source\nholds its acknowledgements, so a report arrives inside the hold;\n`message.timeout.ms` or `delivery.timeout.ms` in `librdkafka_options`\noverrides the cap.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0,
@@ -1158,9 +1158,9 @@
           "$ref": "#/$defs/KafkaDlqConfig",
           "default": {
             "enabled": true,
-            "routing": "per_table",
+            "routing": "common",
             "topic_suffix": ".dlq",
-            "common_topic": null,
+            "common_topic": "dfe_transform_dlq",
             "send_timeout_ms": 5000
           }
         }
@@ -1359,7 +1359,7 @@
         "routing": {
           "description": "Topic routing strategy.",
           "$ref": "#/$defs/DlqRouting",
-          "default": "per_table"
+          "default": "common"
         },
         "topic_suffix": {
           "description": "Suffix appended to destination for per-table routing.",
@@ -1367,12 +1367,12 @@
           "default": ".dlq"
         },
         "common_topic": {
-          "description": "Common topic when routing is `Common` or destination is unknown. Unset\nby default, which names it after the service the DLQ is spawned for:\n`<service>.dlq`, like the per-table `<destination>.dlq`, or `dlq` when\nthe service has no name. A value that is set is used as it is.",
+          "description": "The one topic `routing: common` writes, and where a record with no topic of its own goes under `per_table`. `null` names it `dfe-transform-vrl.dlq`.",
           "type": [
             "string",
             "null"
           ],
-          "default": null
+          "default": "dfe_transform_dlq"
         },
         "send_timeout_ms": {
           "description": "How long a `flush` or the shutdown waits for the broker to ack the\nentries queued to Kafka, in milliseconds. Entries still unacked then\nare purged and counted as dropped. The purge adds a wait of up to 5 s\nfor the purged entries' delivery reports, so `0` skips the ack wait\nbut not that one. Default 5000.",

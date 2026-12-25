@@ -110,7 +110,7 @@ properties:
     description: |-
       Where a record goes that no retry can deliver: one that is not JSON,
       that the program fails on or that cannot be serialised, and one over the
-      sink's size ceiling or matched by an outbound `dlq` filter. scalo's type
+      sink's size ceiling. scalo's type
       verbatim. With a broker in the deployment the default writes to the
       `dfe_transform_dlq` topic and falls back to NDJSON files under
       `/var/spool/scalo/dlq`, which the deployment contract declares writable.
@@ -242,7 +242,7 @@ $defs:
           librdkafka statistics emission interval (ms). 0 = disabled.
           The statistics carry the broker RTT, consumer lag and queue depth
           metrics on `/metrics`, and the lag `/scaling/pressure` reports, so 0
-          leaves the KEDA lag signal at zero.
+          leaves that reading at zero.
         type: integer
         format: uint32
         minimum: 0
@@ -721,7 +721,8 @@ $defs:
         description: |-
           Producer delivery timeout (ms). Capped at 15 s while a direct source
           holds its acknowledgements, so a report arrives inside the hold;
-          `librdkafka_options.message.timeout.ms` overrides the cap.
+          `message.timeout.ms` or `delivery.timeout.ms` in `librdkafka_options`
+          overrides the cap.
         type: integer
         format: uint32
         minimum: 0
@@ -1034,9 +1035,9 @@ $defs:
         $ref: "#/$defs/KafkaDlqConfig"
         default:
           enabled: true
-          routing: per_table
+          routing: common
           topic_suffix: .dlq
-          common_topic: null
+          common_topic: dfe_transform_dlq
           send_timeout_ms: 5000
   DlqMode:
     description: How backends are used when multiple are enabled.
@@ -1205,21 +1206,17 @@ $defs:
       routing:
         description: Topic routing strategy.
         $ref: "#/$defs/DlqRouting"
-        default: per_table
+        default: common
       topic_suffix:
         description: Suffix appended to destination for per-table routing.
         type: string
         default: .dlq
       common_topic:
-        description: |-
-          Common topic when routing is `Common` or destination is unknown. Unset
-          by default, which names it after the service the DLQ is spawned for:
-          `<service>.dlq`, like the per-table `<destination>.dlq`, or `dlq` when
-          the service has no name. A value that is set is used as it is.
+        description: "The one topic `routing: common` writes, and where a record with no topic of its own goes under `per_table`. `null` names it `dfe-transform-vrl.dlq`."
         type:
         - string
         - "null"
-        default: null
+        default: dfe_transform_dlq
       send_timeout_ms:
         description: |-
           How long a `flush` or the shutdown waits for the broker to ack the

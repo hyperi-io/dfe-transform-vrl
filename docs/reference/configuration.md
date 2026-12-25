@@ -4,7 +4,7 @@ How dfe-transform-vrl reads its config, what each setting needs to change, and t
 
 ## Operating notes
 
-The transform's sections are `pipeline`, `source`, `sink`, `transforms`, `enrichment_tables` and `dlq`, and [config-schema.yaml](../config-schema.yaml) lists every key in them. `--config` or `DFE_TRANSFORM_VRL_CONFIG` names the file, and it is the only file read. It is watched for changes however it was named, see [Reload](#reload). With neither, the wrapper reads scalo's cascade: `./.env`, then `defaults`, `settings` and `settings.<env>` files (`.yaml` or `.yml`) from the working directory, `./config/`, `/config/` and `~/.config/<APP_NAME>/`. A `config.yaml` in any of them is not read.
+The transform's sections are `pipeline`, `source`, `sink`, `transforms`, `enrichment_tables` and `dlq`, and [config-schema.yaml](../config-schema.yaml) lists every key in them. `--config` or `DFE_TRANSFORM_VRL_CONFIG` names the only file read. It is watched for changes however it was named ([Reload](#reload)). With neither, the wrapper reads scalo's cascade. Its files are `defaults`, `settings` then `settings.<env>` (`.yaml` or `.yml`, later wins) from the working directory, `./config/`, `/config/` and, when `APP_NAME` is set, `~/.config/$APP_NAME/`. `./.env` is loaded into the environment and outranks them all. A `config.yaml` in any of them is not read.
 
 The big dials have flat env var overrides for K8s. These are every flat name `apply_flat_env` in `src/config/loader.rs` reads:
 
@@ -56,7 +56,7 @@ The big dials have flat env var overrides for K8s. These are every flat name `ap
 
 </details>
 
-`KAFKA_SECURITY_PROTOCOL` turns TLS on when its value contains `SSL`, and no value turns it off. `DLQ_TOPIC` also sets `dlq.kafka.routing` to `common`, and outranks `_DLQ_KAFKA_COMMON_TOPIC`.
+`DFE_TRANSFORM_VRL_KAFKA_SECURITY_PROTOCOL` turns TLS on when its value contains `SSL`. No value turns it off. `DFE_TRANSFORM_VRL_DLQ_TOPIC` also sets `dlq.kafka.routing` to `common` and outranks `DFE_TRANSFORM_VRL_DLQ_KAFKA_COMMON_TOPIC`.
 
 An empty value reads as unset. Every other key of the same sections takes the double-underscore form, `DFE_TRANSFORM_VRL_SINK__TOPIC` for `sink.topic`, and a flat name outranks it.
 
@@ -104,7 +104,7 @@ sink:
 
 In production (`APP_ENV=production`) a `source.listen` off loopback with no `source.listen_tls` stops startup unless `source.allow_insecure_transport` is `true` (default `false`, env `DFE_TRANSFORM_VRL_SOURCE__ALLOW_INSECURE_TRANSPORT`), for in-cluster traffic a mesh already encrypts.
 
-scalo's settings share the config file. `metrics`, `logger`, `memory`, `scaling`, `worker_pool`, `batch_processing`, `self_regulation`, `version_check` and `otel_tracing` are resolved by scalo, not by the wrapper. scalo reads the file given with `--config` as its settings layer, once at startup, so those sections take effect from the mounted `config.yaml` beside the wrapper's:
+scalo's settings share the config file. `metrics`, `logger`, `memory`, `scaling`, `worker_pool`, `batch_processing`, `self_regulation`, `version_check` and `otel_tracing` are resolved by scalo, not by the wrapper. scalo reads the file given with `--config` or `DFE_TRANSFORM_VRL_CONFIG` as its settings layer, once at startup, so those sections take effect from the mounted `config.yaml` beside the wrapper's:
 
 ```yaml
 scaling:
@@ -113,7 +113,7 @@ batch_processing:
   max_chunk_size: 10000
 ```
 
-A `config.yaml` in the working directory is not read, so a scalo section in it changes nothing. Pass the file with `--config`.
+A `config.yaml` in the working directory is not read, so a scalo section in it changes nothing. Pass the file with `--config` or name it in `DFE_TRANSFORM_VRL_CONFIG`.
 
 The env layer outranks the file, and there the section nests on a **double** underscore:
 
@@ -184,7 +184,7 @@ The sink, on either transport:
 
 </details>
 
-`source.statistics_interval_ms: 0` turns librdkafka statistics off, which leaves the lag that `/scaling/pressure` reads at zero. A direct source that holds acknowledgements caps the producer's `message.timeout.ms` at 15 s, unless `sink.librdkafka_options` sets it.
+`source.statistics_interval_ms: 0` turns librdkafka statistics off, which leaves the lag that `/scaling/pressure` reads at zero. A direct source that holds acknowledgements caps the producer's `message.timeout.ms` at 15 s. Setting `message.timeout.ms` or `delivery.timeout.ms`, librdkafka's other name for it, in `sink.librdkafka_options` lifts the cap.
 
 Kafka credentials and TLS take the same keys under `source` and under `sink`:
 
@@ -197,13 +197,13 @@ Kafka credentials and TLS take the same keys under `source` and under `sink`:
 | `tls.skip_verify` | `false` |
 | `tls.profile` | `cnsa2` |
 | `tls.exception` | - |
-| `tls.trust` | `native`, or `bundle` with `ca_paths` |
+| `tls.trust` | `native` |
 | `tls.ca_paths` | `[]` |
 | `tls.client_cert_path`, `tls.client_key_path` | - |
 
-Kafka takes no `tls.pin_sha256` or `tls.server_name`.
+Under `tls.trust: native` the files in `ca_paths` add to the OS store. `bundle` trusts them alone. Kafka takes no `tls.pin_sha256` or `tls.server_name` and rejects `tls.key_share: classical`.
 
-Each entry of `enrichment_tables` describes one table, and the list is empty by default:
+Each entry of `enrichment_tables` describes one table. The list is empty by default:
 
 | Key | Default |
 |---|---|
@@ -253,9 +253,9 @@ The dead-letter queue, which [Dead letters](../internals.md#dead-letters) explai
 
 ## Reload
 
-With a config file named by `--config` or `DFE_TRANSFORM_VRL_CONFIG`, `ConfigReloader` (file polling + SIGHUP) re-reads and re-validates the file. A bad edit logs `Config reload failed, keeping current config` and counts in `config_reloads_total{result="error"}`, and the service keeps running. A good edit changes nothing the pipeline does. The cascade files aren't watched.
+With a config file named by `--config` or `DFE_TRANSFORM_VRL_CONFIG`, `ConfigReloader` (file polling + SIGHUP) re-reads and re-validates the file. A bad edit logs `Config reload failed, keeping current config` and counts in `config_reloads_total{result="error"}` and the service keeps running. A good edit changes nothing the pipeline does. It logs that a restart applies it. The cascade files aren't watched.
 
-Every setting of the transform's sections is bound to a connection, a compiled program or a server socket at startup. Changing one needs a pod restart, and the chart rolls the pods: a config change alters the `checksum/config` annotation on the pod template. The chunk size is `batch_processing.max_chunk_size`, a scalo section.
+Every setting of the transform's sections is bound to a connection, a compiled program or a server socket at startup. Changing one needs a pod restart, and the chart rolls the pods: a config change alters the `checksum/config` annotation on the pod template. An idle transform (no topics or no program) starts once a config file change or a SIGHUP gives it work. A program added to `transforms.dir` on its own doesn't wake it. The chunk size is `batch_processing.max_chunk_size`, a scalo section.
 
 | Field | Why |
 |---|---|

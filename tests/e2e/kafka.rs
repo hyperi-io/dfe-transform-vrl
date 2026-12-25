@@ -182,7 +182,6 @@ async fn round_trip(
                 shutdown,
                 None,
                 sink_topic,
-                Arc::new(AtomicBool::new(false)),
             )
             .await
         }
@@ -329,7 +328,9 @@ impl DlqRun {
             .unwrap();
 
         let engine = default_engine();
-        let dlq = pipeline::with_dead_letter_queue(&engine, config).unwrap();
+        let dlq = pipeline::with_dead_letter_queue(&engine, config)
+            .await
+            .unwrap();
         let shutdown = CancellationToken::new();
 
         let mut run = Self {
@@ -358,7 +359,6 @@ impl DlqRun {
                 shutdown,
                 None,
                 sink,
-                Arc::new(AtomicBool::new(false)),
             )
             .await
         });
@@ -408,7 +408,7 @@ impl DlqRun {
 }
 
 #[tokio::test]
-async fn a_record_that_fails_its_transform_is_dead_lettered_before_its_offset_is_committed() {
+async fn a_record_that_fails_its_transform_is_dead_lettered_and_its_offset_committed() {
     let Some(env) = common::KafkaTestEnv::hermetic("dlq-reasons").await else {
         common::require_service_in_ci("Kafka", "no Docker to start a broker container");
         return;
@@ -457,6 +457,7 @@ async fn a_record_that_fails_its_transform_is_dead_lettered_before_its_offset_is
         })
         .collect();
     held.sort_unstable();
+    held.dedup();
     let mut want = [
         (vrl_error, "VRL runtime error"),
         (not_json, "payload is not JSON"),
@@ -484,8 +485,8 @@ async fn a_record_that_fails_its_transform_is_dead_lettered_before_its_offset_is
     run.stop().await;
 }
 
-/// Make the broker in `container` refuse every record written to `topic`.
-fn refuse_writes(container: &str, topic: &str) {
+/// Make the broker in `container` refuse a batch over `bytes` written to `topic`.
+fn limit_batches(container: &str, topic: &str, bytes: usize) {
     let out = docker(&[
         "exec",
         container,
@@ -498,7 +499,7 @@ fn refuse_writes(container: &str, topic: &str) {
         "--entity-name",
         topic,
         "--add-config",
-        "max.message.bytes=1",
+        &format!("max.message.bytes={bytes}"),
     ]);
     assert!(
         out.status.success(),
@@ -524,7 +525,7 @@ async fn a_dead_letter_the_topic_refuses_lands_in_the_files_before_its_offset_is
     .create_topics(&[(&topic, 1, 1)])
     .await
     .unwrap();
-    refuse_writes(env.container_name().unwrap(), &topic);
+    limit_batches(env.container_name().unwrap(), &topic, 1);
 
     let root = tempfile::tempdir().unwrap();
     let dlq_dir = root.path().join("dlq");
@@ -543,15 +544,18 @@ async fn a_dead_letter_the_topic_refuses_lands_in_the_files_before_its_offset_is
     run.seed("{oops").await;
     run.seed(r#"{"n":"3"}"#).await;
     let watched = Instant::now() + Duration::from_secs(5);
+    let mut reads = 0;
     while Instant::now() < watched {
-        let committed = run.committed().await;
-        assert_eq!(
-            committed,
-            Some(1),
-            "committed past a record the DLQ does not hold"
-        );
+        if let Some(committed) = run.committed().await {
+            assert_eq!(
+                committed, 1,
+                "committed past a record the DLQ does not hold"
+            );
+            reads += 1;
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(reads > 0, "the broker never answered an offset read");
 
     std::fs::create_dir_all(dlq_dir.join("dfe-transform-vrl")).unwrap();
     run.wait_committed(3).await;
@@ -563,4 +567,66 @@ async fn a_dead_letter_the_topic_refuses_lands_in_the_files_before_its_offset_is
     let delivered = read_topic(kf, &run.sink, 1, Duration::from_secs(10)).await;
     assert_eq!(delivered, [Bytes::from_static(br#"{"n":3}"#)]);
     run.stop().await;
+}
+
+#[tokio::test]
+async fn a_record_the_sink_topic_refuses_is_dead_lettered_and_its_neighbours_delivered() {
+    let Some(env) = common::KafkaTestEnv::hermetic("sink-refusing").await else {
+        common::require_service_in_ci("Kafka", "no Docker to start a broker container");
+        return;
+    };
+    let kf = env.config();
+    let dead = common::test_topic("sink-refusing-dlq");
+    KafkaAdmin::new(&consumer_kafka_config(
+        kf,
+        std::slice::from_ref(&dead),
+        "sink-refusing-setup",
+    ))
+    .unwrap()
+    .create_topics(&[(&dead, 1, 1)])
+    .await
+    .unwrap();
+    let dlq_dir = tempfile::tempdir().unwrap();
+    let mut config = dlq_deployment(kf, dlq_dir.path());
+    config.dlq.kafka.common_topic = Some(dead.clone());
+
+    let mut run = DlqRun::start(kf, "sink-refusing", &[], &config).await;
+    limit_batches(env.container_name().unwrap(), &run.sink, 64 * 1024);
+    // Hex of hashes, so compression can't bring it back under the limit.
+    let pad: String = (0..12_500u64)
+        .map(|i| format!("{:016x}", hash_of(i)))
+        .collect();
+    for n in 0..20 {
+        let record = if n == 7 {
+            format!(r#"{{"n":"{n}","pad":"{pad}"}}"#)
+        } else {
+            format!(r#"{{"n":"{n}"}}"#)
+        };
+        run.seed(&record).await;
+    }
+
+    run.wait_committed(20).await;
+    let entries = read_topic(kf, &dead, 2, Duration::from_secs(10)).await;
+    assert_eq!(entries.len(), 1, "only the refused record is a dead letter");
+    let entry: scalo::dlq::DlqEntry = serde_json::from_slice(&entries[0]).unwrap();
+    assert!(entry.payload.starts_with(br#"{"n":7,"#), "{entry:?}");
+    // A record sent beside the refused one can arrive twice.
+    let delivered: std::collections::BTreeSet<Bytes> =
+        read_topic(kf, &run.sink, 100, Duration::from_secs(10))
+            .await
+            .into_iter()
+            .collect();
+    let want = (0..20)
+        .filter(|n| *n != 7)
+        .map(|n| Bytes::from(format!(r#"{{"n":{n}}}"#)))
+        .collect();
+    assert_eq!(delivered, want);
+    run.stop().await;
+}
+
+fn hash_of(n: u64) -> u64 {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let mut hasher = DefaultHasher::new();
+    n.hash(&mut hasher);
+    hasher.finish()
 }

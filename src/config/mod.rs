@@ -11,8 +11,9 @@
 //! Configuration cascade (highest to lowest priority):
 //!   1. CLI args (--config, --log-level, etc.)
 //!   2. Environment variables (`DFE_TRANSFORM_VRL_*`)
-//!   3. `./.env` in the working directory, never a parent's
-//!   4. Config file specified by `--config`
+//!   3. `./.env` in the working directory, never a parent's, and only when no
+//!      config file is given
+//!   4. Config file named by `--config` or `DFE_TRANSFORM_VRL_CONFIG`
 //!   5. Hard-coded defaults
 //!
 //! [`Config`] loads through `scalo::config::load_typed`, which also seeds

@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use scalo::SelfRegulationGovernor;
-use scalo::dlq::{Dlq, DlqConfig};
+use scalo::dlq::{Dlq, DlqConfig, DlqMode};
 use scalo::logger::log_sampled;
 use scalo::memory::MemoryGuard;
 use scalo::scaling::ScalingPressure;
@@ -70,8 +70,7 @@ use scalo::worker::engine::{BlockPieces, EngineError, Refusals};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
-/// Cadence for pushing per-pod scaling signals (assigned Kafka lag + outbound
-/// circuit state + memory ratio) into the runtime's unified [`ScalingPressure`]
+/// Cadence for pushing the assigned Kafka lag into the runtime's unified [`ScalingPressure`]
 /// (the engine served at `/scaling/pressure` to KEDA). Fresher than the worker
 /// pool's own scaling tick so the inbound pressure term never lags the
 /// autoscaler poll, and cheap (one `librdkafka` stats read per tick). Mirrors
@@ -120,9 +119,14 @@ struct Input {
     key: Option<Arc<str>>,
 }
 
+/// The most of an error's text a dead letter keeps, in bytes. A VRL error can
+/// quote a whole field, which the DLQ's payload cap doesn't count.
+const REASON_CAP: usize = 512;
+
 impl Input {
     /// This record as a dead letter, refused for `reason`.
-    fn dead_letter(self, reason: String) -> FilteredDlqEntry {
+    fn dead_letter(self, mut reason: String) -> FilteredDlqEntry {
+        reason.truncate(reason.floor_char_boundary(REASON_CAP));
         FilteredDlqEntry {
             payload: self.payload.into(),
             key: self.key,
@@ -195,7 +199,6 @@ pub async fn run(
             shutdown,
             worker_pool,
             config.sink.topic.clone(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await;
     }
@@ -219,26 +222,16 @@ pub async fn run(
     // every method we use takes `&self`, so an `Arc` serves both readers.
     let consumer = Arc::new(consumer);
 
-    // Outbound circuit latch. The sink closure opens it on a fatal produce
-    // failure and closes it on the next successful send. The scaling-signal
-    // ticker reads it and pushes `set_circuit_open`. A dead sink gates the
-    // composite pressure to 0 (more pods cannot relieve an unreachable broker).
-    let circuit_open = Arc::new(AtomicBool::new(false));
-
     // Per-pod scaling-signal ticker. The batch engine owns the recv loop, so a
     // background task feeds the runtime's shared `ScalingPressure` (served at
-    // `/scaling/pressure`) on a fixed cadence, until shutdown. It pushes:
-    //   - the `kafka_lag` component (the assigned-partition lag, registered
-    //     via `ServiceApp::scaling_components`).
-    //   - the outbound circuit latch (open -> pressure gated to 0: more pods
-    //     cannot relieve a dead broker).
+    // `/scaling/pressure`) the `kafka_lag` component on a fixed cadence, until
+    // shutdown.
     // The memory gate is fed by `metrics::spawn_memory_feed_task`.
     // The runtime builds the engine whenever scalo's `scaling` feature is
     // compiled, even with `scaling.enabled = false`, so this is `None` only in
     // a build without that feature.
     let signal_task = scaling.map(|scaling| {
         let consumer = Arc::clone(&consumer);
-        let circuit_open = Arc::clone(&circuit_open);
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
             let mut tick =
@@ -255,7 +248,6 @@ pub async fn run(
                         let lag = total_consumer_lag(&consumer.stats()).max(0);
                         #[allow(clippy::cast_precision_loss)]
                         scaling.set_component("kafka_lag", lag as f64);
-                        scaling.set_circuit_open(circuit_open.load(Ordering::Acquire));
                     }
                 }
             }
@@ -272,7 +264,6 @@ pub async fn run(
         shutdown,
         worker_pool,
         config.sink.topic.clone(),
-        circuit_open,
     )
     .await;
     drop(producer);
@@ -288,25 +279,42 @@ pub async fn run(
 /// dead letters.
 ///
 /// A record that is not JSON, fails its transform or cannot be serialised goes
-/// there, as does one the sink would refuse for good (over its size ceiling or
-/// matched by an outbound `dlq` filter). Its block is released only once the
-/// DLQ holds it. The DLQ runs on its own token, so it outlives the pipeline
+/// there, as does one the sink would refuse for good (over its size ceiling).
+/// Its block is released only once the DLQ holds it. The DLQ runs on its own token, so it outlives the pipeline
 /// loop and takes the dead letters of the blocks drained at shutdown: shut it
 /// down after the loop returns. With `enabled: false` such a record is dropped
 /// and counted.
 ///
 /// # Errors
 ///
-/// The DLQ cannot be spawned from `config`.
-pub fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> crate::Result<Dlq> {
+/// The DLQ cannot be spawned from `config`, or writes to files alone and can't
+/// open them: the first dead letter would hold the pipeline for ever.
+pub async fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> crate::Result<Dlq> {
     let (dlq_config, kafka) = dead_letter_backends(config);
     let dlq = Dlq::spawn(
         &dlq_config,
-        "dfe-transform-vrl",
+        SERVICE,
         kafka.as_ref(),
         CancellationToken::new(),
     )
     .map_err(|e| crate::Error::Config(format!("dlq: {e}")))?;
+    if dlq_config.enabled && files_alone(&dlq_config) {
+        let dir = dlq_config.file.path.join(SERVICE);
+        let refuse = |e: String| {
+            crate::Error::Config(format!("dlq: cannot write under {}: {e}", dir.display()))
+        };
+        // An empty write fails where no backend started. A file that will not
+        // open is a WARN to scalo, which tries again at the first dead letter.
+        dlq.write_confirmed(Vec::new())
+            .await
+            .map_err(|e| refuse(e.to_string()))?;
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join("dlq.ndjson"))
+            .await
+            .map_err(|e| refuse(e.to_string()))?;
+    }
     if !dlq_config.enabled {
         warn!(
             "dlq.enabled is false: a record that fails to parse, transform or serialise, \
@@ -315,6 +323,14 @@ pub fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> crate::R
     }
     engine.set_dlq(Arc::new(dlq.clone()));
     Ok(dlq)
+}
+
+/// The directory the file DLQ keeps under `dlq.file.path`.
+pub(crate) const SERVICE: &str = "dfe-transform-vrl";
+
+/// Whether files are the DLQ's one backend, so a start check waits on no broker.
+fn files_alone(dlq: &DlqConfig) -> bool {
+    dlq.mode == DlqMode::FileOnly || !dlq.kafka.enabled
 }
 
 /// The DLQ config, and the producer its Kafka backend is built on: the bus
@@ -424,16 +440,16 @@ pub async fn build_sender(config: &Config) -> crate::Result<AnySender> {
 /// While a direct source holds its acknowledgements, a delivery report that
 /// comes after the hold is spent is a duplicate in waiting: the sender was
 /// already told to retry. So `message.timeout.ms` is capped at
-/// [`next_hop_send_timeout_ms`], unless `sink.librdkafka_options` sets it.
+/// [`next_hop_send_timeout_ms`], unless `sink.librdkafka_options` sets it
+/// under either of its names.
 fn producer_config(config: &Config) -> KafkaConfig {
     let mut producer = kafka::build_producer_config(&config.sink, &config.pipeline.name);
     let holds = config.source.transport.is_direct() && config.source.acknowledgements.enabled;
-    if holds
-        && !config
-            .sink
-            .librdkafka_options
-            .contains_key("message.timeout.ms")
-    {
+    // librdkafka reads both names as one setting.
+    let overridden = ["message.timeout.ms", "delivery.timeout.ms"]
+        .iter()
+        .any(|key| config.sink.librdkafka_options.contains_key(*key));
+    if holds && !overridden {
         let capped = u64::from(config.sink.message_timeout_ms).min(next_hop_send_timeout_ms());
         producer
             .librdkafka_overrides
@@ -471,7 +487,6 @@ pub async fn run_governed_pipeline<R, S>(
     shutdown: CancellationToken,
     worker_pool: Option<Arc<AdaptiveWorkerPool>>,
     sink_topic: String,
-    circuit_open: Arc<AtomicBool>,
 ) -> crate::Result<()>
 where
     R: scalo::transport::TransportReceiver,
@@ -517,7 +532,7 @@ where
     // ---- sink: send the whole out-batch via the producer ---------------------
     //
     // `send_batch` routes each record to its `key` (the Kafka destination topic
-    // -- set to the configured sink topic in `transform_records`). The loop
+    // -- the configured sink topic, where there is one). The loop
     // releases the block's source only on `Ok`. See `settle_send` for how every
     // other result holds it.
     //
@@ -526,10 +541,8 @@ where
     let sink_backend = sender.name();
     let sink = {
         let transform_metrics = Arc::clone(transform_metrics);
-        let circuit_open = Arc::clone(&circuit_open);
         move |out: &WorkBatch<R::Token>, pieces: &BlockPieces<'_>| {
             let transform_metrics = Arc::clone(&transform_metrics);
-            let circuit_open = Arc::clone(&circuit_open);
             // The engine's `Sink` bound returns an OWNED future (it cannot borrow
             // `out`), so clone the records into the async block. This is cheap:
             // `Record` is `Bytes` (refcount bump) + `Arc<str>` key -- N refcount
@@ -556,7 +569,6 @@ where
                     start.elapsed().as_secs_f64(),
                     sink_backend,
                     &transform_metrics,
-                    &circuit_open,
                     piece,
                 )
             }
@@ -593,12 +605,11 @@ const SINK_DEAD_LETTER_REASON: &str = "the sink transport dead-lettered the reco
 
 /// Send `records`, resolving a `FilteredDlq` or `Reject` answer.
 ///
-/// A block answered `FilteredDlq` sent every record it could and dead-lettered
-/// at least one, without saying which, and a block answered `Reject` was
-/// refused for good without naming a record. Its records are sent again one at
-/// a time, and each one answered `FilteredDlq` or `Reject` goes back to the
-/// pipeline through `refusals`, which writes it to the DLQ before the source
-/// is released. The records already sent go out a second time: a duplicate,
+/// Neither answer names the record it is for, and a broker that refuses one
+/// record refuses the batch it travelled in. So a block that gets one is sent
+/// again as two halves, down to the record that is refused by itself, which
+/// goes back to the pipeline through `refusals` and is written to the DLQ
+/// before the source is released. The rest can go out again: a duplicate,
 /// never a loss.
 ///
 /// Returns the verdict for the block, and how many records were handed back.
@@ -608,27 +619,24 @@ async fn send_resolving<S: TransportSender>(
     records: &[Record],
     refusals: &Refusals,
 ) -> (SendResult, u64) {
-    match sender.send_batch(records).await {
-        answer @ (SendResult::FilteredDlq | SendResult::Reject(_)) if records.len() == 1 => {
-            refusals.dead_letter(&records[0], dead_letter_reason(&answer));
-            (SendResult::Ok, 1)
-        }
-        SendResult::FilteredDlq | SendResult::Reject(_) => {
-            let mut dead_letters = 0;
-            for record in records {
-                match sender.send_batch(std::slice::from_ref(record)).await {
-                    SendResult::Ok => {}
-                    answer @ (SendResult::FilteredDlq | SendResult::Reject(_)) => {
-                        refusals.dead_letter(record, dead_letter_reason(&answer));
-                        dead_letters += 1;
-                    }
-                    refused => return (refused, dead_letters),
-                }
+    let mut dead_letters = 0;
+    // The next part to send is last, so the parts go out in record order.
+    let mut parts = vec![records];
+    while let Some(part) = parts.pop() {
+        match (sender.send_batch(part).await, part) {
+            (SendResult::Ok, _) => {}
+            (answer @ (SendResult::FilteredDlq | SendResult::Reject(_)), [record]) => {
+                refusals.dead_letter(record, dead_letter_reason(&answer));
+                dead_letters += 1;
             }
-            (SendResult::Ok, dead_letters)
+            (SendResult::FilteredDlq | SendResult::Reject(_), _) => {
+                let (first, second) = part.split_at(part.len() / 2);
+                parts.extend([second, first]);
+            }
+            (refused, _) => return (refused, dead_letters),
         }
-        other => (other, 0),
     }
+    (SendResult::Ok, dead_letters)
 }
 
 /// The DLQ reason for a record the sink dead-lettered or refused for good.
@@ -657,15 +665,11 @@ fn settle_send(
     elapsed_secs: f64,
     sink_backend: &'static str,
     transform_metrics: &TransformMetrics,
-    circuit_open: &AtomicBool,
     piece: PieceFinalizer,
 ) -> Result<(), EngineError> {
     piece.report(DeliveryStatus::Delivered);
     match result {
         SendResult::Ok => {
-            // Sink reachable -> clear the outbound circuit latch (the scaling
-            // ticker reads it for `set_circuit_open`).
-            circuit_open.store(false, Ordering::Release);
             let delivered = record_count.saturating_sub(dead_letters);
             if let Some(ref dfe) = transform_metrics.dfe {
                 dfe.records_delivered(delivered);
@@ -710,10 +714,6 @@ fn settle_send(
             Err(EngineError::Transport(e))
         }
         SendResult::Fatal(e) => {
-            // Sink unreachable -> open the outbound circuit latch so the
-            // scaling composite gates to 0 (more pods cannot relieve a dead
-            // broker. The circuit is the gate).
-            circuit_open.store(true, Ordering::Release);
             transform_metrics.record_produce_error();
             Err(EngineError::Sink(format!("produce failed: {e}")))
         }
@@ -782,8 +782,8 @@ fn split_dropped(records: &[Record]) -> (Vec<Record>, u64) {
 /// JSON serialise. Returns the surviving records and the dead letters: a
 /// record that is not JSON, that a transform error fails or that cannot be
 /// serialised. One a VRL `abort` drops is in neither, and each failure and
-/// abort is metered. Each surviving record's `key` is set to the sink topic,
-/// because the sender reads `key` as the destination topic (scalo-rs#78).
+/// abort is metered. Each surviving record's `key` is the sink topic, which the
+/// sender reads as the destination (scalo-rs#78). A direct sink can have none.
 #[allow(
     clippy::too_many_lines,
     clippy::cast_precision_loss,
@@ -899,7 +899,8 @@ fn transform_records(
         .record(vrl_start.elapsed().as_secs_f64());
 
     // Phase 3: serialise the surviving events back to JSON and build the
-    // output records, each keyed by the sink topic.
+    // output records, each keyed by the sink topic where there is one.
+    let destination = (!sink_topic.is_empty()).then_some(sink_topic);
     let ser_start = Instant::now();
     // Each event and its input are dropped as soon as its bytes are built.
     let mut out_records: Vec<Record> = Vec::with_capacity(transformed.len());
@@ -908,7 +909,7 @@ fn transform_records(
             Ok(serialized) => {
                 out_records.push(Record {
                     payload: Bytes::from(serialized),
-                    key: Some(Arc::clone(sink_topic)),
+                    key: destination.cloned(),
                     headers: Vec::new(),
                     metadata: RecordMeta {
                         timestamp_ms: None,
@@ -991,6 +992,55 @@ mod tests {
                 broker.is_some(),
                 "{source:?} to {sink:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dlq_on_files_alone_starts_only_where_it_can_write() {
+        use crate::config::Transport::{Bus, Direct};
+        use scalo::worker::WorkerPoolConfig;
+        use scalo::worker::engine::BatchProcessingConfig;
+        type Edit<'a> = Option<&'a dyn Fn(&mut Config)>;
+
+        let dir = tempfile::tempdir().unwrap();
+        let taken = dir.path().join("taken");
+        std::fs::write(&taken, b"a file, so no directory can be made here").unwrap();
+        let pool = Arc::new(AdaptiveWorkerPool::new(WorkerPoolConfig {
+            min_threads: 1,
+            max_threads: 1,
+            ..Default::default()
+        }));
+        let engine = BatchEngine::with_pool(pool, BatchProcessingConfig::default());
+        let shut = dir.path().join("shut");
+        std::fs::create_dir_all(shut.join(SERVICE).join("dlq.ndjson")).unwrap();
+        let file_only = |config: &mut Config| {
+            config.source.transport = Bus;
+            config.sink.transport = Bus;
+            config.dlq.mode = DlqMode::FileOnly;
+        };
+        let off = |config: &mut Config| config.dlq.enabled = false;
+        let edits: [(&str, _, Edit<'_>, bool); 5] = [
+            ("writable", dir.path().join("dlq"), None, true),
+            ("a live file that will not open", shut, None, false),
+            ("not a directory", taken.clone(), None, false),
+            (
+                "file_only on the bus",
+                taken.clone(),
+                Some(&file_only),
+                false,
+            ),
+            ("disabled", taken, Some(&off), true),
+        ];
+        for (label, path, edit, starts) in edits {
+            let mut config = Config::default();
+            config.source.transport = Direct;
+            config.sink.transport = Direct;
+            if let Some(edit) = edit {
+                edit(&mut config);
+            }
+            config.dlq.file.path = path;
+            let started = with_dead_letter_queue(&engine, &config).await;
+            assert_eq!(started.is_ok(), starts, "{label}");
         }
     }
 
@@ -1162,6 +1212,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_dead_letter_reason_is_cut_on_a_character() {
+        let input = Input {
+            index: 0,
+            payload: Bytes::from_static(b"{}"),
+            key: None,
+        };
+        let entry = input.dead_letter(format!("a{}", "\u{e9}".repeat(REASON_CAP)));
+        assert_eq!(entry.reason.len(), REASON_CAP - 1);
+    }
+
     /// A record that fails to parse or transform is a dead letter, as it arrived,
     /// and the rest of its block is transformed. An aborted record is neither.
     #[test]
@@ -1194,8 +1255,10 @@ mod tests {
 
         let metrics = TransformMetrics::default();
         let sink_topic: Arc<str> = Arc::from("out");
-        let (out, dead) = transform_records(records, &program, &sink_topic, &metrics, None);
+        let (out, dead) = transform_block(records, &program, &sink_topic, &metrics, None);
+        let (out, dropped) = split_dropped(&out);
 
+        assert_eq!(dropped, 1, "the marker counts the abort and no dead letter");
         assert_eq!(out.len(), 1, "only the good record survives");
         assert_eq!(out[0].payload.as_ref(), br#"{"n":1}"#);
         let mut want: Vec<(&str, &str)> = cases
@@ -1220,10 +1283,9 @@ mod tests {
     #[test]
     fn a_recoverable_send_failure_holds_the_block_for_a_retry() {
         let metrics = TransformMetrics::default();
-        let circuit_open = AtomicBool::new(false);
         let settle = |result| {
             let (piece, _merged) = one_piece();
-            settle_send(result, 3, 0, 0.1, "grpc", &metrics, &circuit_open, piece)
+            settle_send(result, 3, 0, 0.1, "grpc", &metrics, piece)
         };
 
         for verdict in [
@@ -1236,16 +1298,11 @@ mod tests {
                 "a recoverable failure must come back retryable, got {verdict:?}"
             );
         }
-        assert!(
-            !circuit_open.load(Ordering::Acquire),
-            "a failure worth retrying leaves the outbound circuit closed"
-        );
     }
 
     #[test]
-    fn a_permanent_send_failure_stops_the_loop_and_opens_the_circuit() {
+    fn a_permanent_send_failure_stops_the_loop() {
         let metrics = TransformMetrics::default();
-        let circuit_open = AtomicBool::new(false);
 
         for permanent in [
             scalo::TransportError::Send("topic authorisation failed".into()),
@@ -1259,29 +1316,10 @@ mod tests {
                 0.1,
                 "kafka",
                 &metrics,
-                &circuit_open,
                 piece,
             );
             assert!(matches!(verdict, Err(EngineError::Sink(_))), "{verdict:?}");
-            assert!(circuit_open.load(Ordering::Acquire));
         }
-
-        let (piece, _merged) = one_piece();
-        let delivered = settle_send(
-            SendResult::Ok,
-            3,
-            0,
-            0.1,
-            "kafka",
-            &metrics,
-            &circuit_open,
-            piece,
-        );
-        assert!(delivered.is_ok());
-        assert!(
-            !circuit_open.load(Ordering::Acquire),
-            "a delivered block closes the circuit again"
-        );
     }
 
     /// The piece a sink call reports into, sealed as the loop seals it, and
@@ -1395,19 +1433,22 @@ mod tests {
             .expect("the count is a number")
     }
 
-    /// A block answered `FilteredDlq` names no record, so its records are sent
-    /// one at a time and only the dead letter goes back to the pipeline.
+    /// A refused block is halved until the refused record stands by itself, so
+    /// finding it takes two sends a halving, not one a record.
     #[tokio::test]
     async fn a_partly_sent_block_hands_back_only_its_dead_letter() {
-        for sender in [Scripted::new(false), Scripted::rejecting(false)] {
-            let refusals = Refusals::default();
+        for (records, attempts) in [(3, 5), (1024, 21)] {
+            for sender in [Scripted::new(false), Scripted::rejecting(false)] {
+                let refusals = Refusals::default();
 
-            let (result, dead_letters) = send_resolving(&sender, &numbered(3), &refusals).await;
+                let (result, dead_letters) =
+                    send_resolving(&sender, &numbered(records), &refusals).await;
 
-            assert!(matches!(result, SendResult::Ok), "{result:?}");
-            assert_eq!(sender.attempts(), 4, "the block, then each of its records");
-            assert_eq!(dead_letters, 1);
-            assert_eq!(handed_back(&refusals), 1);
+                assert!(matches!(result, SendResult::Ok), "{result:?}");
+                assert_eq!(sender.attempts(), attempts, "{records} records");
+                assert_eq!(dead_letters, 1);
+                assert_eq!(handed_back(&refusals), 1);
+            }
         }
     }
 
@@ -1431,19 +1472,9 @@ mod tests {
     #[tokio::test]
     async fn a_block_with_a_dead_letter_is_released_delivered() {
         let metrics = TransformMetrics::default();
-        let circuit_open = AtomicBool::new(false);
         let released = |result: SendResult, dead_letters| {
             let (piece, merged) = one_piece();
-            let verdict = settle_send(
-                result,
-                3,
-                dead_letters,
-                0.1,
-                "grpc",
-                &metrics,
-                &circuit_open,
-                piece,
-            );
+            let verdict = settle_send(result, 3, dead_letters, 0.1, "grpc", &metrics, piece);
             (verdict, merged.try_recv().expect("the piece reported"))
         };
 
@@ -1504,15 +1535,23 @@ mod tests {
         );
 
         config.source.acknowledgements = scalo::transport::AcknowledgementsConfig::new(true);
-        config
-            .sink
-            .librdkafka_options
-            .insert("message.timeout.ms".to_string(), "60000".to_string());
-        assert_eq!(
-            delivery_timeout(&config).as_deref(),
-            Some("60000"),
-            "an explicit librdkafka setting is the operator's"
-        );
+        for (key, kept) in [
+            ("message.timeout.ms", Some("60000")),
+            ("delivery.timeout.ms", None),
+        ] {
+            config.sink.librdkafka_options =
+                std::iter::once((key.to_string(), "60000".to_string())).collect();
+            assert_eq!(
+                delivery_timeout(&config).as_deref(),
+                kept,
+                "{key}: an explicit librdkafka setting is the operator's"
+            );
+            assert_eq!(
+                producer_config(&config).librdkafka_overrides[key],
+                "60000",
+                "{key}"
+            );
+        }
     }
 
     use std::time::Duration;
@@ -1556,11 +1595,27 @@ mod tests {
         });
 
         assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|r| r.key.as_deref() == Some("out")));
         assert_eq!(
             capture.counter("records_received_total", &[]),
             Some(3),
             "three records received must count three"
         );
+    }
+
+    /// An empty key would dead-letter a rejected record to a topic named after
+    /// the suffix alone.
+    #[test]
+    fn a_record_has_no_key_without_a_sink_topic() {
+        let program = crate::engine::compiler::compile_vrl(".", None)
+            .expect("VRL compile")
+            .program;
+        let metrics = TransformMetrics::default();
+
+        let out = transform_records(json_records(3), &program, &Arc::from(""), &metrics, None).0;
+
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|r| r.key.is_none()));
     }
 
     /// JSON records carrying `keep`, for a program that aborts the rest.
@@ -1674,7 +1729,6 @@ mod tests {
                     shutdown.clone(),
                     None,
                     "out".to_string(),
-                    Arc::new(AtomicBool::new(false)),
                 );
                 let push = async {
                     // Each request is answered only once its records are released.
@@ -1765,7 +1819,6 @@ mod tests {
             shutdown.clone(),
             None,
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         );
         let watch = async {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

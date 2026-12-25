@@ -49,7 +49,7 @@ impl EnrichmentRegistry {
 
             info!(
                 table = %table.name(),
-                rows = table.len(),
+                rows = table.row_count(),
                 key_columns = ?config.key_columns,
                 "loaded enrichment table"
             );
@@ -214,7 +214,7 @@ mod tests {
         assert!(registry.has_table("services"));
 
         let table = registry.get_table("services").unwrap();
-        assert_eq!(table.len(), 2);
+        assert_eq!(table.row_count(), Some(2));
 
         let row = one_row(table, &eq(&[("service_id", "svc-001")]));
         assert_eq!(row.get("name"), Some(&Value::from("auth")));
@@ -309,7 +309,7 @@ mod tests {
 
         let registry = EnrichmentRegistry::load(&configs).unwrap();
         let table = registry.get_table("routes").unwrap();
-        assert_eq!(table.len(), 2);
+        assert_eq!(table.row_count(), Some(2));
     }
 
     #[test]
@@ -340,7 +340,7 @@ mod tests {
 
         let registry = EnrichmentRegistry::load(&configs).unwrap();
         let table = registry.get_table("threats").unwrap();
-        assert_eq!(table.len(), 1);
+        assert_eq!(table.row_count(), Some(1));
 
         let row = one_row(table, &eq(&[("indicator", "10.0.0.1")]));
         assert_eq!(row.get("name"), Some(&Value::from("Test IOC")));

@@ -8,6 +8,9 @@
 
 //! Configuration validation.
 
+use scalo::dlq::{DlqMode, DlqRouting};
+use scalo::grippo::strmatch::StrMatcher;
+
 use crate::Result;
 use crate::config::loader::{
     Config, EnrichmentSourceConfig, EnrichmentTableConfig, SaslConfig, SaslMechanism,
@@ -76,6 +79,7 @@ impl Config {
         validate_librdkafka_options("sink", &self.sink.librdkafka_options)?;
 
         validate_kafka_security(self)?;
+        validate_dlq(self)?;
 
         for table in &self.enrichment_tables {
             validate_refresh(table)?;
@@ -105,6 +109,76 @@ impl Config {
             "no VRL program in the transforms this config names",
         )
     }
+}
+
+/// Refuse an enabled DLQ that no backend can serve: it would hold the first
+/// record that fails, and everything behind it, for ever.
+fn validate_dlq(config: &Config) -> Result<()> {
+    let dlq = &config.dlq;
+    let broker = !(config.source.transport.is_direct() && config.sink.transport.is_direct());
+    let kafka = dlq.kafka.enabled && broker;
+    let served = match dlq.mode {
+        DlqMode::KafkaOnly => kafka,
+        DlqMode::FileOnly => dlq.file.enabled,
+        DlqMode::Cascade | DlqMode::FanOut => kafka || dlq.file.enabled,
+    };
+    if dlq.enabled && !served {
+        return Err(crate::Error::Validation(
+            "dlq has nowhere to write: enable the backend dlq.mode names, or set \
+             dlq.enabled to false to drop such records. The Kafka backend needs a \
+             transport on the bus"
+                .into(),
+        ));
+    }
+    if dlq.enabled && kafka && dlq.mode != DlqMode::FileOnly {
+        return refuse_a_dlq_topic_we_read(config);
+    }
+    Ok(())
+}
+
+/// Refuse a DLQ topic that is also a source topic: a dead letter read back
+/// fails again, inside a larger one each time.
+fn refuse_a_dlq_topic_we_read(config: &Config) -> Result<()> {
+    if config.source.transport.is_direct() {
+        return Ok(());
+    }
+    let kafka = &config.dlq.kafka;
+    let sources = &config.source.topics;
+    let topics: Vec<String> = match kafka.routing {
+        DlqRouting::Common => vec![kafka.resolved_common_topic(crate::pipeline::SERVICE)],
+        DlqRouting::PerTable => {
+            // The topics a pattern reads, and so the DLQ topics named after
+            // them, are only known to the broker.
+            if let Some(pattern) = sources.iter().find(|source| source.starts_with('^')) {
+                return Err(crate::Error::Validation(format!(
+                    "source.topics has the pattern {pattern}, which can read the DLQ topics \
+                     dlq.kafka.routing: per_table makes: list the topics, or use common"
+                )));
+            }
+            let named = sources.iter().chain([&config.sink.topic]);
+            named
+                .filter(|topic| !topic.is_empty())
+                .map(|topic| format!("{topic}{}", kafka.topic_suffix))
+                .chain([kafka.resolved_common_topic(crate::pipeline::SERVICE)])
+                .collect()
+        }
+    };
+    let read = |topic: &str| sources.iter().any(|source| subscribes(source, topic));
+    if let Some(topic) = topics.iter().find(|topic| read(topic)) {
+        return Err(crate::Error::Validation(format!(
+            "dlq.kafka writes to {topic}, which source.topics reads: name a topic \
+             of its own"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether a `source.topics` entry reads `topic`. librdkafka takes an entry
+/// that starts with `^` as a regex.
+fn subscribes(source: &str, topic: &str) -> bool {
+    source == topic
+        || (source.starts_with('^')
+            && StrMatcher::new(source).is_ok_and(|regex| regex.is_match_str(topic)))
 }
 
 /// Refuse a `refresh` block the reload task could not honour: an interval under
@@ -147,7 +221,7 @@ fn validate_sasl(prefix: &str, sasl: &SaslConfig) -> Result<()> {
         return Err(crate::Error::Validation(format!(
             "{prefix}.username and {prefix}.password must both be set when \
              {prefix}.enabled is true -- an empty credential authenticates \
-             against nothing and the pod still reports Ready"
+             against nothing"
         )));
     }
     Ok(())
@@ -374,7 +448,7 @@ mod tests {
     }
 
     /// An empty credential passes librdkafka's NULL check, so the pod
-    /// authenticates against nothing and still reports Ready.
+    /// authenticates against nothing.
     #[test]
     fn sasl_enabled_with_an_empty_credential_is_refused() {
         for (label, blank) in [("username", true), ("password", false)] {
@@ -514,6 +588,92 @@ mod tests {
             ..Default::default()
         }];
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn an_enabled_dlq_needs_a_backend_its_mode_can_use() {
+        // Mode, a transport on the bus, Kafka enabled, files enabled, accepted.
+        let cases = [
+            (DlqMode::Cascade, true, true, true, true),
+            (DlqMode::Cascade, true, true, false, true),
+            (DlqMode::Cascade, true, false, false, false),
+            (DlqMode::Cascade, false, true, true, true),
+            (DlqMode::Cascade, false, true, false, false),
+            (DlqMode::FanOut, false, true, false, false),
+            (DlqMode::FanOut, true, false, true, true),
+            (DlqMode::FileOnly, false, true, true, true),
+            (DlqMode::FileOnly, true, true, false, false),
+            (DlqMode::KafkaOnly, true, true, false, true),
+            (DlqMode::KafkaOnly, true, false, true, false),
+            (DlqMode::KafkaOnly, false, true, true, false),
+        ];
+        for case in cases {
+            let (mode, bus, kafka, file, accepted) = case;
+            let mut config = minimal_config();
+            if !bus {
+                config.source.transport = crate::config::Transport::Direct;
+                config.source.listen = "0.0.0.0:6000".to_string();
+                config.sink.transport = crate::config::Transport::Direct;
+                config.sink.endpoint = "http://dfe-loader:6000".to_string();
+            }
+            config.dlq.mode = mode;
+            config.dlq.kafka.enabled = kafka;
+            config.dlq.file.enabled = file;
+            assert_eq!(config.validate().is_ok(), accepted, "{case:?}");
+
+            config.dlq.enabled = false;
+            assert!(
+                config.validate().is_ok(),
+                "a disabled DLQ needs none: {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dlq_topic_the_source_reads_is_refused() {
+        for (source, routing, common, suffix, accepted) in [
+            ("in", DlqRouting::Common, Some("errors"), ".dlq", true),
+            ("in", DlqRouting::Common, Some("in"), ".dlq", false),
+            ("in", DlqRouting::PerTable, None, ".dlq", true),
+            ("in", DlqRouting::PerTable, None, "", false),
+            ("out.dlq", DlqRouting::PerTable, None, ".dlq", false),
+            (
+                "dfe_transform_dlq",
+                DlqRouting::PerTable,
+                Some("dfe_transform_dlq"),
+                ".dlq",
+                false,
+            ),
+            ("^events", DlqRouting::PerTable, None, ".dlq", false),
+            (
+                "^dlq_.*",
+                DlqRouting::Common,
+                Some("dlq_all"),
+                ".dlq",
+                false,
+            ),
+            (
+                "^dlq_.*_land$",
+                DlqRouting::Common,
+                Some("dlq_all"),
+                ".dlq",
+                true,
+            ),
+        ] {
+            let mut config = minimal_config();
+            config.source.topics = vec![source.to_string()];
+            config.sink.topic = "out".to_string();
+            config.dlq.kafka.routing = routing;
+            config.dlq.kafka.common_topic = common.map(str::to_string);
+            config.dlq.kafka.topic_suffix = suffix.to_string();
+            assert_eq!(
+                config.validate().is_ok(),
+                accepted,
+                "{source} {routing:?} {common:?} {suffix:?}"
+            );
+            config.dlq.mode = DlqMode::FileOnly;
+            assert!(config.validate().is_ok(), "files name no topic");
+        }
     }
 
     #[test]

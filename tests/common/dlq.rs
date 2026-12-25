@@ -17,9 +17,15 @@ pub fn dlq_entries(dir: &std::path::Path) -> Vec<scalo::dlq::DlqEntry> {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 dirs.push(path);
-            } else if let Ok(text) = std::fs::read_to_string(&path) {
-                entries.extend(text.lines().filter_map(|l| serde_json::from_str(l).ok()));
+                continue;
             }
+            let text = std::fs::read_to_string(&path).unwrap();
+            // The last line is a write still under way until its newline lands.
+            let whole = text.rfind('\n').map_or("", |end| &text[..end]);
+            entries.extend(whole.lines().map(|l| {
+                serde_json::from_str::<scalo::dlq::DlqEntry>(l)
+                    .unwrap_or_else(|e| panic!("{}: {e}: {l}", path.display()))
+            }));
         }
     }
     entries

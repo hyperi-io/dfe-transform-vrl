@@ -175,7 +175,7 @@ pub struct Config {
     pub enrichment_tables: Vec<EnrichmentTableConfig>,
     /// Where a record goes that no retry can deliver: one that is not JSON,
     /// that the program fails on or that cannot be serialised, and one over the
-    /// sink's size ceiling or matched by an outbound `dlq` filter. scalo's type
+    /// sink's size ceiling. scalo's type
     /// verbatim. With a broker in the deployment the default writes to the
     /// `dfe_transform_dlq` topic and falls back to NDJSON files under
     /// `/var/spool/scalo/dlq`, which the deployment contract declares writable.
@@ -183,6 +183,7 @@ pub struct Config {
     /// block leaves out keeps this default. With `enabled: false` such a record
     /// is dropped and counted on `pipeline_dead_letters_dropped_total`.
     #[serde(deserialize_with = "dlq_over_defaults")]
+    #[schemars(schema_with = "dlq_schema")]
     pub dlq: DlqConfig,
 }
 
@@ -209,6 +210,37 @@ fn dlq_defaults() -> DlqConfig {
     dlq.kafka.routing = DlqRouting::Common;
     dlq.kafka.common_topic = Some(DLQ_TOPIC.to_string());
     dlq
+}
+
+/// scalo's `dlq` schema with [`dlq_defaults`] in its nested definitions, which
+/// hold scalo's own values for a tool that fills in a partial block.
+fn dlq_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let schema = generator.subschema_for::<DlqConfig>();
+    let defaults = serde_json::to_value(dlq_defaults()).unwrap_or_default();
+    for (definition, values) in [
+        ("DlqConfig", &defaults),
+        ("KafkaDlqConfig", &defaults["kafka"]),
+    ] {
+        let Some(properties) = generator
+            .definitions_mut()
+            .get_mut(definition)
+            .and_then(|definition| definition.get_mut("properties"))
+        else {
+            continue;
+        };
+        for (name, value) in values.as_object().into_iter().flatten() {
+            if let Some(property) = properties.get_mut(name) {
+                property["default"] = value.clone();
+            }
+        }
+        if let Some(topic) = properties.get_mut("common_topic") {
+            topic["description"] = "The one topic `routing: common` writes, and where a \
+                                    record with no topic of its own goes under `per_table`. \
+                                    `null` names it `dfe-transform-vrl.dlq`."
+                .into();
+        }
+    }
+    schema
 }
 
 /// Read a `dlq:` block over [`dlq_defaults`], so a field it leaves out keeps
@@ -480,7 +512,7 @@ pub struct SourceConfig {
     /// librdkafka statistics emission interval (ms). 0 = disabled.
     /// The statistics carry the broker RTT, consumer lag and queue depth
     /// metrics on `/metrics`, and the lag `/scaling/pressure` reports, so 0
-    /// leaves the KEDA lag signal at zero.
+    /// leaves that reading at zero.
     pub statistics_interval_ms: u32,
     /// Extra librdkafka options.
     pub librdkafka_options: BTreeMap<String, String>,
@@ -540,7 +572,8 @@ pub struct SinkConfig {
     pub allow_insecure_transport: bool,
     /// Producer delivery timeout (ms). Capped at 15 s while a direct source
     /// holds its acknowledgements, so a report arrives inside the hold;
-    /// `librdkafka_options.message.timeout.ms` overrides the cap.
+    /// `message.timeout.ms` or `delivery.timeout.ms` in `librdkafka_options`
+    /// overrides the cap.
     pub message_timeout_ms: u32,
     /// Extra librdkafka options.
     pub librdkafka_options: BTreeMap<String, String>,
@@ -847,6 +880,7 @@ mod tests {
                 ("DFE_TRANSFORM_VRL_DLQ_ENABLED", Some("false")),
                 ("DFE_TRANSFORM_VRL_DLQ_TOPIC", Some("mine")),
                 ("DFE_TRANSFORM_VRL_DLQ_KAFKA_COMMON_TOPIC", Some("longer")),
+                ("DFE_TRANSFORM_VRL_DLQ_KAFKA_ROUTING", Some("per_table")),
                 ("DFE_TRANSFORM_VRL_DLQ_MODE", Some("kafka_only")),
                 ("DFE_TRANSFORM_VRL_DLQ_FILE_PATH", Some("/tmp/dead")),
             ],
@@ -854,9 +888,21 @@ mod tests {
         );
         assert!(!config.dlq.enabled);
         assert_eq!(config.dlq.kafka.common_topic.as_deref(), Some("mine"));
+        // `DLQ_TOPIC` names one common topic, so it outranks the routing name.
         assert_eq!(config.dlq.kafka.routing, DlqRouting::Common);
         assert_eq!(config.dlq.mode, scalo::dlq::DlqMode::KafkaOnly);
         assert_eq!(config.dlq.file.path, std::path::Path::new("/tmp/dead"));
+
+        // Without `DLQ_TOPIC` the two long names are read as they are.
+        let config = temp_env::with_vars(
+            [
+                ("DFE_TRANSFORM_VRL_DLQ_KAFKA_COMMON_TOPIC", Some("longer")),
+                ("DFE_TRANSFORM_VRL_DLQ_KAFKA_ROUTING", Some("per_table")),
+            ],
+            || load(None).unwrap(),
+        );
+        assert_eq!(config.dlq.kafka.common_topic.as_deref(), Some("longer"));
+        assert_eq!(config.dlq.kafka.routing, DlqRouting::PerTable);
     }
 
     #[test]
@@ -993,8 +1039,8 @@ sink:
         let deserialized: Config =
             scalo::yaml::from_str(&yaml, "config.yaml", scalo::yaml::Profile::Config).unwrap();
         assert_eq!(config.pipeline.name, deserialized.pipeline.name);
-        assert_eq!(config.pipeline.name, deserialized.pipeline.name);
         assert_eq!(config.source.group_id, deserialized.source.group_id);
+        assert_eq!(config.dlq, deserialized.dlq);
     }
 
     #[test]
@@ -1610,6 +1656,22 @@ source:
         }
         listed.sort();
         assert_eq!(listed, ["bus", "direct", "grpc", "kafka"]);
+    }
+
+    #[test]
+    fn the_emitted_schema_gives_every_dlq_field_this_apps_default() {
+        let schema = serde_json::to_value(schemars::schema_for!(Config)).unwrap();
+        let defaults = serde_json::to_value(dlq_defaults()).unwrap();
+        for (definition, values) in [
+            ("DlqConfig", &defaults),
+            ("FileDlqConfig", &defaults["file"]),
+            ("KafkaDlqConfig", &defaults["kafka"]),
+        ] {
+            for (name, value) in values.as_object().unwrap() {
+                let property = &schema["$defs"][definition]["properties"][name];
+                assert_eq!(&property["default"], value, "{definition}.{name}");
+            }
+        }
     }
 
     /// The engine serves this schema to the console, where a marked field

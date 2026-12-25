@@ -33,8 +33,5 @@ sink:
 transforms:
   dir: /etc/dfe-transform-vrl/transforms
 
-health:
-  address: 0.0.0.0:9000
-
 metrics:
   address: 0.0.0.0:9090
