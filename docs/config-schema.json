@@ -102,7 +102,7 @@
       "default": []
     },
     "dlq": {
-      "description": "Where a record goes that no retry can deliver: one that is not JSON,\nthat the program fails on or that cannot be serialised, and one over the\nsink's size ceiling or matched by an outbound `dlq` filter. scalo's type\nverbatim. With a broker in the deployment the default writes to the\n`dfe_transform_dlq` topic and falls back to NDJSON files under\n`/var/spool/scalo/dlq`, which the deployment contract declares writable.\nWith both transports `direct` it writes the files alone. A field a `dlq:`\nblock leaves out keeps this default. With `enabled: false` such a record\nis dropped and counted on `pipeline_dead_letters_dropped_total`.",
+      "description": "Where a record goes that no retry can deliver: one that is not JSON,\nthat the program fails on or that cannot be serialised, and one over the\nsink's size ceiling. scalo's type\nverbatim. With a broker in the deployment the default writes to the\n`dfe_transform_dlq` topic and falls back to NDJSON files under\n`/var/spool/scalo/dlq`, which the deployment contract declares writable.\nWith both transports `direct` it writes the files alone. A field a `dlq:`\nblock leaves out keeps this default. With `enabled: false` such a record\nis dropped and counted on `pipeline_dead_letters_dropped_total`.",
       "$ref": "#/$defs/DlqConfig",
       "default": {
         "enabled": true,

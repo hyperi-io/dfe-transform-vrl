@@ -279,9 +279,8 @@ pub async fn run(
 /// dead letters.
 ///
 /// A record that is not JSON, fails its transform or cannot be serialised goes
-/// there, as does one the sink would refuse for good (over its size ceiling or
-/// matched by an outbound `dlq` filter). Its block is released only once the
-/// DLQ holds it. The DLQ runs on its own token, so it outlives the pipeline
+/// there, as does one the sink would refuse for good (over its size ceiling).
+/// Its block is released only once the DLQ holds it. The DLQ runs on its own token, so it outlives the pipeline
 /// loop and takes the dead letters of the blocks drained at shutdown: shut it
 /// down after the loop returns. With `enabled: false` such a record is dropped
 /// and counted.

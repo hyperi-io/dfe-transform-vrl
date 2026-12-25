@@ -175,7 +175,7 @@ pub struct Config {
     pub enrichment_tables: Vec<EnrichmentTableConfig>,
     /// Where a record goes that no retry can deliver: one that is not JSON,
     /// that the program fails on or that cannot be serialised, and one over the
-    /// sink's size ceiling or matched by an outbound `dlq` filter. scalo's type
+    /// sink's size ceiling. scalo's type
     /// verbatim. With a broker in the deployment the default writes to the
     /// `dfe_transform_dlq` topic and falls back to NDJSON files under
     /// `/var/spool/scalo/dlq`, which the deployment contract declares writable.
