@@ -13,7 +13,7 @@ use crate::config::ENV_PREFIX;
 use scalo::deployment::{
     DeploymentContract, HealthContract, ImageProfile, KafkaLagTrigger, KedaConfig, KedaContract,
     NativeDepsContract, PortContract, ResourceList, ResourcesContract, SecretEnvContract,
-    SecretGroupContract, base_image_from_cascade,
+    SecretGroupContract, WritablePath, base_image_from_cascade,
 };
 
 /// The `source.transport` values that bind the Push listener: the name
@@ -29,7 +29,7 @@ pub fn contract() -> DeploymentContract {
     // One cascade-resolved base image drives both the runtime FROM and the
     // native-deps codename.
     let base_image = base_image_from_cascade();
-    let contract = DeploymentContract {
+    DeploymentContract {
         app_name: "dfe-transform-vrl".into(),
         binary_name: "dfe-transform-vrl".into(),
         description: DESCRIPTION.into(),
@@ -96,9 +96,15 @@ pub fn contract() -> DeploymentContract {
         // table source types the schema cannot self-describe as friendly forms).
         config_schema: Some(scalo::deployment::config_schema_json::<crate::config::Config>()),
         capabilities: capabilities(),
-        // The root filesystem stays read-only. `with_dlq` below adds the file
-        // DLQ's directory, the one place the app writes.
-        writable_paths: vec![],
+        // The file DLQ is the one place the app writes, so the root filesystem
+        // stays read-only.
+        writable_paths: vec![
+            WritablePath::new(
+                "dlq",
+                scalo::dlq::FileDlqConfig::default().path.to_string_lossy(),
+            )
+            .size_limit("1Gi"),
+        ],
         termination_grace_seconds: 45,
         resources: ResourcesContract {
             requests: ResourceList {
@@ -111,8 +117,7 @@ pub fn contract() -> DeploymentContract {
             },
         },
         ..DeploymentContract::default()
-    };
-    contract.with_dlq(&crate::config::Config::default().dlq)
+    }
 }
 
 /// The config keys the contract advertises as the deployment default, read
@@ -348,7 +353,8 @@ mod tests {
     }
 
     /// The file DLQ writes under a read-only root filesystem, so its directory
-    /// needs an ungated writable path, or a pod with no broker won't start.
+    /// needs an ungated writable path, or a pod with no broker won't start. The
+    /// senders decide how much lands there, so the path has a size limit.
     #[test]
     fn the_file_dlq_has_somewhere_to_write() {
         let c = contract();
@@ -357,8 +363,8 @@ mod tests {
         assert!(
             c.writable_paths
                 .iter()
-                .any(|w| w.when.is_none() && dir.starts_with(&w.path)),
-            "no writable path covers {}: {:?}",
+                .any(|w| w.when.is_none() && dir.starts_with(&w.path) && !w.size_limit.is_empty()),
+            "no bounded writable path covers {}: {:?}",
             dir.display(),
             c.writable_paths
         );

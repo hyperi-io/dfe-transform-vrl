@@ -125,7 +125,7 @@ The compiler runs once at startup, against VRL's stdlib less the functions [Inte
 
 ## Dead letters
 
-A record that isn't JSON, that the program fails on or whose result can't be serialised goes to the DLQ as it arrived, with its reason (and its source topic on `bus`). A record the sink would reject for good, such as one over its size limit, goes there as transformed, with the sink topic where one is set. All of these are written before the block is sent. A record the sink rejects during the send is written after it. The block is released only once the DLQ holds them all. A payload over `dlq.max_payload_bytes` (512 KiB by default) is cut and marked `truncated`. Set `null` to keep it whole.
+A record that isn't JSON, that the program fails on or whose result can't be serialised goes to the DLQ as it arrived, with its reason (and its source topic on `bus`). A record the sink would reject for good, such as one over its size limit, goes there as transformed, with the sink topic where one is set. All of these are written before the block is sent. A record the sink rejects during the send is written after it. The sink's answer doesn't name that record, so the block is sent again in halves until the record is refused by itself, and the others can arrive twice. The block is released only once the DLQ holds them all. A payload over `dlq.max_payload_bytes` (512 KiB by default) is cut and marked `truncated`. Set `null` to keep it whole.
 
 A DLQ that rejects a write is retried with the block held. Blocks run one at a time so on `bus` the pipeline stops until the write lands. A `direct` source stops holding at its deadline and the sender retries. With `dlq.enabled: false` the record is dropped and counted in `pipeline_dead_letters_dropped_total` and the service warns once at start.
 
@@ -157,7 +157,7 @@ Startup stops on each of these:
 
 ### The files
 
-A dead letter in the files lives only under `dlq.file.path` and is lost with the pod unless that path is a persistent volume. By default the files rotate hourly and rotated files are deleted after 30 days. `numbered` naming has no age limit. `dlq.file.max_bytes` and `dlq.file.max_files` are unset by default. The first rotates the file before a write that would cross it (one write larger than that still lands whole) and the second is how many rotated files stay. With `dlq.file.durable: true` a dead letter confirmed by the files survives a power loss.
+A dead letter in the files lives only under `dlq.file.path` and is lost with the pod unless that path is a persistent volume. The chart limits the pod's volume to 1 GiB. By default the files rotate hourly and rotated files are deleted after 30 days. `numbered` naming has no age limit. `dlq.file.max_bytes` and `dlq.file.max_files` are unset by default. The first rotates the file before a write that would cross it (one write larger than that still lands whole) and the second is how many rotated files stay. With `dlq.file.durable: true` a dead letter confirmed by the files survives a power loss.
 
 ## Interfaces
 

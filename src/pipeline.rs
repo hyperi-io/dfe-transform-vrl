@@ -606,12 +606,11 @@ const SINK_DEAD_LETTER_REASON: &str = "the sink transport dead-lettered the reco
 
 /// Send `records`, resolving a `FilteredDlq` or `Reject` answer.
 ///
-/// A block answered `FilteredDlq` sent every record it could and dead-lettered
-/// at least one, without saying which, and a block answered `Reject` was
-/// refused for good without naming a record. Its records are sent again one at
-/// a time, and each one answered `FilteredDlq` or `Reject` goes back to the
-/// pipeline through `refusals`, which writes it to the DLQ before the source
-/// is released. The records already sent go out a second time: a duplicate,
+/// Neither answer names the record it is for, and a broker that refuses one
+/// record refuses the batch it travelled in. So a block that gets one is sent
+/// again as two halves, down to the record that is refused by itself, which
+/// goes back to the pipeline through `refusals` and is written to the DLQ
+/// before the source is released. The rest can go out again: a duplicate,
 /// never a loss.
 ///
 /// Returns the verdict for the block, and how many records were handed back.
@@ -621,27 +620,24 @@ async fn send_resolving<S: TransportSender>(
     records: &[Record],
     refusals: &Refusals,
 ) -> (SendResult, u64) {
-    match sender.send_batch(records).await {
-        answer @ (SendResult::FilteredDlq | SendResult::Reject(_)) if records.len() == 1 => {
-            refusals.dead_letter(&records[0], dead_letter_reason(&answer));
-            (SendResult::Ok, 1)
-        }
-        SendResult::FilteredDlq | SendResult::Reject(_) => {
-            let mut dead_letters = 0;
-            for record in records {
-                match sender.send_batch(std::slice::from_ref(record)).await {
-                    SendResult::Ok => {}
-                    answer @ (SendResult::FilteredDlq | SendResult::Reject(_)) => {
-                        refusals.dead_letter(record, dead_letter_reason(&answer));
-                        dead_letters += 1;
-                    }
-                    refused => return (refused, dead_letters),
-                }
+    let mut dead_letters = 0;
+    // The next part to send is last, so the parts go out in record order.
+    let mut parts = vec![records];
+    while let Some(part) = parts.pop() {
+        match (sender.send_batch(part).await, part) {
+            (SendResult::Ok, _) => {}
+            (answer @ (SendResult::FilteredDlq | SendResult::Reject(_)), [record]) => {
+                refusals.dead_letter(record, dead_letter_reason(&answer));
+                dead_letters += 1;
             }
-            (SendResult::Ok, dead_letters)
+            (SendResult::FilteredDlq | SendResult::Reject(_), _) => {
+                let (first, second) = part.split_at(part.len() / 2);
+                parts.extend([second, first]);
+            }
+            (refused, _) => return (refused, dead_letters),
         }
-        other => (other, 0),
     }
+    (SendResult::Ok, dead_letters)
 }
 
 /// The DLQ reason for a record the sink dead-lettered or refused for good.
@@ -1438,19 +1434,22 @@ mod tests {
             .expect("the count is a number")
     }
 
-    /// A block answered `FilteredDlq` names no record, so its records are sent
-    /// one at a time and only the dead letter goes back to the pipeline.
+    /// A refused block is halved until the refused record stands by itself, so
+    /// finding it takes two sends a halving, not one a record.
     #[tokio::test]
     async fn a_partly_sent_block_hands_back_only_its_dead_letter() {
-        for sender in [Scripted::new(false), Scripted::rejecting(false)] {
-            let refusals = Refusals::default();
+        for (records, attempts) in [(3, 5), (1024, 21)] {
+            for sender in [Scripted::new(false), Scripted::rejecting(false)] {
+                let refusals = Refusals::default();
 
-            let (result, dead_letters) = send_resolving(&sender, &numbered(3), &refusals).await;
+                let (result, dead_letters) =
+                    send_resolving(&sender, &numbered(records), &refusals).await;
 
-            assert!(matches!(result, SendResult::Ok), "{result:?}");
-            assert_eq!(sender.attempts(), 4, "the block, then each of its records");
-            assert_eq!(dead_letters, 1);
-            assert_eq!(handed_back(&refusals), 1);
+                assert!(matches!(result, SendResult::Ok), "{result:?}");
+                assert_eq!(sender.attempts(), attempts, "{records} records");
+                assert_eq!(dead_letters, 1);
+                assert_eq!(handed_back(&refusals), 1);
+            }
         }
     }
 

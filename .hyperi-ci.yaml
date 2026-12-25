@@ -18,6 +18,8 @@ quality:
   rust:
     features:
       - "default"
+      # The set the image ships.
+      - "default,enrichment-mmdb,enrichment-sqlite"
       # The instr bench's required features, so clippy compiles it.
       - "default,jemalloc"
 
