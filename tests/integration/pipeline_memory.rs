@@ -35,8 +35,7 @@ use scalo::worker::engine::BatchProcessingConfig;
 use scalo::worker::{AdaptiveWorkerPool, BatchEngine, WorkerPoolConfig};
 use tokio_util::sync::CancellationToken;
 
-/// Build a pipeline harness: source transport, sink transport, hot config,
-/// shutdown token. Returns everything a test needs to drive the pipeline.
+/// Build a pipeline harness: source transport, sink transport and shutdown token. Returns everything a test needs to drive the pipeline.
 struct Harness {
     source: Arc<MemoryTransport>,
     sink: Arc<MemoryTransport>,
@@ -110,6 +109,25 @@ fn engine() -> Arc<BatchEngine> {
     }));
     let engine = BatchEngine::with_pool(pool, BatchProcessingConfig::default());
     Arc::new(engine.with_dlq(Arc::new(scalo::dlq::Dlq::disabled())))
+}
+
+/// Give `eng` the DLQ the service builds with no broker: files under `dir`.
+fn file_dlq(eng: &BatchEngine, dir: &std::path::Path) -> scalo::dlq::Dlq {
+    let mut config = dfe_transform_vrl::config::Config::default();
+    config.source.transport = dfe_transform_vrl::config::Transport::Direct;
+    config.sink.transport = dfe_transform_vrl::config::Transport::Direct;
+    config.dlq.file.path = dir.to_path_buf();
+    dfe_transform_vrl::pipeline::with_dead_letter_queue(eng, &config).unwrap()
+}
+
+/// The payloads dead-lettered under `dir`, sorted.
+fn dead_payloads(dir: &std::path::Path) -> Vec<String> {
+    let mut held: Vec<String> = dlq_entries(dir)
+        .iter()
+        .map(|entry| String::from_utf8_lossy(&entry.payload).into_owned())
+        .collect();
+    held.sort_unstable();
+    held
 }
 
 #[tokio::test]
@@ -275,7 +293,9 @@ async fn test_pipeline_skips_malformed_json_but_continues() {
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
     let shutdown = h.shutdown.clone();
+    let dir = tempfile::tempdir().unwrap();
     let eng = engine();
+    let dlq = file_dlq(&eng, dir.path());
     let pipeline = tokio::spawn(async move {
         let metrics = Arc::new(TransformMetrics::default());
         let ready = Arc::new(AtomicBool::new(false));
@@ -298,9 +318,10 @@ async fn test_pipeline_skips_malformed_json_but_continues() {
     let out = h.drain_sink(10).await;
     h.shutdown();
     pipeline.await.unwrap().unwrap();
+    dlq.shutdown().await.unwrap();
 
-    // The malformed event should be filtered. Both good events pass through
-    assert_eq!(out.len(), 2, "malformed JSON should be skipped");
+    assert_eq!(dead_payloads(dir.path()), ["{not valid json{"]);
+    assert_eq!(out.len(), 2, "both good events pass through");
     let all = out
         .iter()
         .map(|p| String::from_utf8_lossy(p).to_string())
@@ -324,7 +345,9 @@ async fn test_pipeline_vrl_runtime_error_skips_event() {
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
     let shutdown = h.shutdown.clone();
+    let dir = tempfile::tempdir().unwrap();
     let eng = engine();
+    let dlq = file_dlq(&eng, dir.path());
     let pipeline = tokio::spawn(async move {
         let metrics = Arc::new(TransformMetrics::default());
         let ready = Arc::new(AtomicBool::new(false));
@@ -347,9 +370,10 @@ async fn test_pipeline_vrl_runtime_error_skips_event() {
     let out = h.drain_sink(10).await;
     h.shutdown();
     pipeline.await.unwrap().unwrap();
+    dlq.shutdown().await.unwrap();
 
-    // s1 and s3 should pass, and s2 fails and is filtered
-    assert_eq!(out.len(), 2, "VRL runtime error should skip event");
+    assert_eq!(dead_payloads(dir.path()), [r#"{"id": "s2", "name": 42}"#]);
+    assert_eq!(out.len(), 2, "s1 and s3 pass through");
     let all = out
         .iter()
         .map(|p| String::from_utf8_lossy(p).to_string())
@@ -386,7 +410,9 @@ async fn test_pipeline_large_batch_of_mixed_events() {
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
     let shutdown = h.shutdown.clone();
+    let dir = tempfile::tempdir().unwrap();
     let eng = engine();
+    let dlq = file_dlq(&eng, dir.path());
     let pipeline = tokio::spawn(async move {
         let metrics = Arc::new(TransformMetrics::default());
         let ready = Arc::new(AtomicBool::new(false));
@@ -409,15 +435,16 @@ async fn test_pipeline_large_batch_of_mixed_events() {
     let out = h.drain_sink(200).await;
     h.shutdown();
     pipeline.await.unwrap().unwrap();
+    dlq.shutdown().await.unwrap();
 
-    // 100 events, 25 aborted (drop=true), 25 runtime errors (name=42)
-    // => 50 should land. Allow slack since error path also drops the bad
-    // event. Only well-formed events end up in out.
-    assert!(
-        out.len() >= 40 && out.len() <= 60,
-        "expected ~50 events, got {}",
-        out.len()
+    assert_eq!(
+        out.len(),
+        50,
+        "an abort or a runtime error reached the sink"
     );
+    let dead = dead_payloads(dir.path());
+    assert_eq!(dead.len(), 25, "one dead letter a runtime error: {dead:?}");
+    assert!(dead.iter().all(|p| p.contains(r#""name":42"#)), "{dead:?}");
 }
 
 /// `{"id": "mp-1"}` as a MessagePack map: fixmap(1), fixstr(2) "id",
@@ -898,13 +925,8 @@ async fn test_pipeline_with_real_metrics_recorder() {
 #[tokio::test]
 async fn a_record_the_sink_refuses_for_good_goes_to_the_dlq() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = dfe_transform_vrl::config::Config::default();
-    // No broker here, so the DLQ is its files.
-    config.source.transport = dfe_transform_vrl::config::Transport::Direct;
-    config.sink.transport = dfe_transform_vrl::config::Transport::Direct;
-    config.dlq.file.path = dir.path().to_path_buf();
     let eng = engine();
-    let dlq = dfe_transform_vrl::pipeline::with_dead_letter_queue(&eng, &config).unwrap();
+    let dlq = file_dlq(&eng, dir.path());
 
     let mut grpc = scalo::transport::grpc::GrpcConfig::client("http://127.0.0.1:1");
     grpc.max_message_size = 256;

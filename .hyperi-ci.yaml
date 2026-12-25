@@ -65,7 +65,7 @@ bench:
       # The instr target's required-features, as Cargo.toml declares them.
       features: [jemalloc]
 
-# The thin chart: docs/internals.md, Helm chart.
+# The thin chart: docs/reference/configuration.md, Helm chart.
 release:
   enabled: true
   candidates: true

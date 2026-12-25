@@ -657,7 +657,7 @@ fn estimate_value_bytes(v: &Value) -> u64 {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[expect(clippy::panic, reason = "a failed test panics")]
 mod tests {
     use super::*;
     use std::fs;

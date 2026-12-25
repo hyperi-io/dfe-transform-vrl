@@ -266,8 +266,7 @@ async fn run_transform_service(
     info!("readiness check wired into scalo metrics server");
 
     // Config reloader: file polling + SIGHUP. A reload re-reads and re-validates
-    // the file and re-registers its sections, and the pipeline keeps what it
-    // started with.
+    // the file, and the pipeline keeps what it started with.
     let resolved_config_path = config_path.map(PathBuf::from);
 
     let _reloader_handle = {
@@ -289,13 +288,12 @@ async fn run_transform_service(
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
                 full.validate()
                     .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-                full.register_sections();
                 Ok(())
             },
             |()| Ok(()),
         )
         .with_post_reload_hook(|()| {
-            debug!("config file re-read");
+            info!("config file re-read and valid, restart to apply it");
             scalo::logger::security::config_changed(
                 "config_reload",
                 "system",

@@ -35,6 +35,7 @@ use scalo::worker::{AdaptiveWorkerPool, BatchEngine, WorkerPoolConfig};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::dlq::dlq_entries;
 use crate::filebeat_cases as fb;
 use crate::offline::binary;
 use crate::ports;
@@ -447,7 +448,9 @@ async fn start_binary(dir: &std::path::Path, transforms: &str, sink: &str) -> (R
         format!(
             "pipeline:\n  name: panic-probe\n\
              source:\n  transport: direct\n  listen: \"127.0.0.1:{port}\"\n\
-             sink:\n  transport: direct\n  endpoint: \"{sink}\"\n{transforms}"
+             sink:\n  transport: direct\n  endpoint: \"{sink}\"\n\
+             dlq:\n  file:\n    path: \"{}\"\n{transforms}",
+            dir.join("dlq").display()
         ),
     )
     .unwrap();
@@ -550,7 +553,22 @@ async fn a_record_that_panics_vrl_leaves_the_binary_running() {
             .await
             .expect("push client");
 
-        let _ = pusher.send("in", Bytes::from(poison.to_string())).await;
+        let failing = [poison.to_string(), "{oops".to_string()];
+        for record in &failing {
+            let answer = pusher.send("in", Bytes::from(record.clone())).await;
+            assert!(
+                matches!(answer, SendResult::Ok),
+                "{case}: {record}: {answer:?}"
+            );
+        }
+        let held: Vec<String> = dlq_entries(&dir.path().join("dlq"))
+            .iter()
+            .map(|entry| String::from_utf8_lossy(&entry.payload).into_owned())
+            .collect();
+        assert_eq!(
+            held, failing,
+            "{case}: a failed record is in the files before its sender is answered"
+        );
         let sent = pusher.send("in", Bytes::from(next.to_string())).await;
         drop(pusher);
         let (received, _) = take_from(&loader, 1, Duration::from_secs(30)).await;

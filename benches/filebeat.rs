@@ -14,6 +14,8 @@
 //! Everything it reads is compiled in, so the binary runs on a host with no
 //! checkout.
 
+#![expect(clippy::panic, reason = "a bench stops on a broken fixture")]
+
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};

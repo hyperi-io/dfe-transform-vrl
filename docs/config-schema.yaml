@@ -1034,9 +1034,9 @@ $defs:
         $ref: "#/$defs/KafkaDlqConfig"
         default:
           enabled: true
-          routing: per_table
+          routing: common
           topic_suffix: .dlq
-          common_topic: null
+          common_topic: dfe_transform_dlq
           send_timeout_ms: 5000
   DlqMode:
     description: How backends are used when multiple are enabled.
@@ -1205,7 +1205,7 @@ $defs:
       routing:
         description: Topic routing strategy.
         $ref: "#/$defs/DlqRouting"
-        default: per_table
+        default: common
       topic_suffix:
         description: Suffix appended to destination for per-table routing.
         type: string
@@ -1219,7 +1219,7 @@ $defs:
         type:
         - string
         - "null"
-        default: null
+        default: dfe_transform_dlq
       send_timeout_ms:
         description: |-
           How long a `flush` or the shutdown waits for the broker to ack the

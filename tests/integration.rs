@@ -99,12 +99,13 @@ mod vrl_deep;
 #[path = "common/batch.rs"]
 mod batch;
 
-// The binary as a Command with its telemetry switched off, shared with the
-// smoke and e2e binaries.
+// The file DLQ's entries, shared with the e2e binary.
 #[allow(clippy::unwrap_used)]
 #[path = "common/dlq.rs"]
 mod dlq;
 
+// The binary as a Command with its telemetry switched off, shared with the
+// smoke and e2e binaries.
 #[path = "common/offline.rs"]
 mod offline;
 

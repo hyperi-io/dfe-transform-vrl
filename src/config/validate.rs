@@ -8,6 +8,8 @@
 
 //! Configuration validation.
 
+use scalo::dlq::DlqMode;
+
 use crate::Result;
 use crate::config::loader::{
     Config, EnrichmentSourceConfig, EnrichmentTableConfig, SaslConfig, SaslMechanism,
@@ -76,6 +78,7 @@ impl Config {
         validate_librdkafka_options("sink", &self.sink.librdkafka_options)?;
 
         validate_kafka_security(self)?;
+        validate_dlq(self)?;
 
         for table in &self.enrichment_tables {
             validate_refresh(table)?;
@@ -105,6 +108,28 @@ impl Config {
             "no VRL program in the transforms this config names",
         )
     }
+}
+
+/// Refuse an enabled DLQ that no backend can serve: it would hold the first
+/// record that fails, and everything behind it, for ever.
+fn validate_dlq(config: &Config) -> Result<()> {
+    let dlq = &config.dlq;
+    let broker = !(config.source.transport.is_direct() && config.sink.transport.is_direct());
+    let kafka = dlq.kafka.enabled && broker;
+    let served = match dlq.mode {
+        DlqMode::KafkaOnly => kafka,
+        DlqMode::FileOnly => dlq.file.enabled,
+        DlqMode::Cascade | DlqMode::FanOut => kafka || dlq.file.enabled,
+    };
+    if dlq.enabled && !served {
+        return Err(crate::Error::Validation(
+            "dlq has nowhere to write: enable the backend dlq.mode names, or set \
+             dlq.enabled to false to drop such records. The Kafka backend needs a \
+             transport on the bus"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse a `refresh` block the reload task could not honour: an interval under
@@ -514,6 +539,45 @@ mod tests {
             ..Default::default()
         }];
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn an_enabled_dlq_needs_a_backend_its_mode_can_use() {
+        // Mode, a transport on the bus, Kafka enabled, files enabled, accepted.
+        let cases = [
+            (DlqMode::Cascade, true, true, true, true),
+            (DlqMode::Cascade, true, true, false, true),
+            (DlqMode::Cascade, true, false, false, false),
+            (DlqMode::Cascade, false, true, true, true),
+            (DlqMode::Cascade, false, true, false, false),
+            (DlqMode::FanOut, false, true, false, false),
+            (DlqMode::FanOut, true, false, true, true),
+            (DlqMode::FileOnly, false, true, true, true),
+            (DlqMode::FileOnly, true, true, false, false),
+            (DlqMode::KafkaOnly, true, true, false, true),
+            (DlqMode::KafkaOnly, true, false, true, false),
+            (DlqMode::KafkaOnly, false, true, true, false),
+        ];
+        for case in cases {
+            let (mode, bus, kafka, file, accepted) = case;
+            let mut config = minimal_config();
+            if !bus {
+                config.source.transport = crate::config::Transport::Direct;
+                config.source.listen = "0.0.0.0:6000".to_string();
+                config.sink.transport = crate::config::Transport::Direct;
+                config.sink.endpoint = "http://dfe-loader:6000".to_string();
+            }
+            config.dlq.mode = mode;
+            config.dlq.kafka.enabled = kafka;
+            config.dlq.file.enabled = file;
+            assert_eq!(config.validate().is_ok(), accepted, "{case:?}");
+
+            config.dlq.enabled = false;
+            assert!(
+                config.validate().is_ok(),
+                "a disabled DLQ needs none: {case:?}"
+            );
+        }
     }
 
     #[test]

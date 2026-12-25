@@ -120,9 +120,14 @@ struct Input {
     key: Option<Arc<str>>,
 }
 
+/// The most of an error's text a dead letter keeps, in bytes. A VRL error can
+/// quote a whole field, which the DLQ's payload cap doesn't count.
+const REASON_CAP: usize = 512;
+
 impl Input {
     /// This record as a dead letter, refused for `reason`.
-    fn dead_letter(self, reason: String) -> FilteredDlqEntry {
+    fn dead_letter(self, mut reason: String) -> FilteredDlqEntry {
+        reason.truncate(reason.floor_char_boundary(REASON_CAP));
         FilteredDlqEntry {
             payload: self.payload.into(),
             key: self.key,
@@ -1162,6 +1167,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_dead_letter_reason_is_cut_on_a_character() {
+        let input = Input {
+            index: 0,
+            payload: Bytes::from_static(b"{}"),
+            key: None,
+        };
+        let entry = input.dead_letter(format!("a{}", "\u{e9}".repeat(REASON_CAP)));
+        assert_eq!(entry.reason.len(), REASON_CAP - 1);
+    }
+
     /// A record that fails to parse or transform is a dead letter, as it arrived,
     /// and the rest of its block is transformed. An aborted record is neither.
     #[test]
@@ -1194,8 +1210,10 @@ mod tests {
 
         let metrics = TransformMetrics::default();
         let sink_topic: Arc<str> = Arc::from("out");
-        let (out, dead) = transform_records(records, &program, &sink_topic, &metrics, None);
+        let (out, dead) = transform_block(records, &program, &sink_topic, &metrics, None);
+        let (out, dropped) = split_dropped(&out);
 
+        assert_eq!(dropped, 1, "the marker counts the abort and no dead letter");
         assert_eq!(out.len(), 1, "only the good record survives");
         assert_eq!(out[0].payload.as_ref(), br#"{"n":1}"#);
         let mut want: Vec<(&str, &str)> = cases

@@ -108,7 +108,6 @@ fn write_config(dir: &std::path::Path, brokers: &str) -> std::path::PathBuf {
             "brokers": [brokers],
             "topics": [LAND_TOPIC],
             "group_id": format!("dfe-transform-vrl-{SOURCE}"),
-            "format": "json",
             "auto_offset_reset": "earliest",
         },
         "sink": {
@@ -122,7 +121,6 @@ fn write_config(dir: &std::path::Path, brokers: &str) -> std::path::PathBuf {
             "path": pipeline_dir.join("timezones.csv").to_string_lossy(),
             "key_columns": ["abbreviation"],
         }],
-        "logging": { "level": "info", "format": "text" },
         "scaling": { "enabled": false },
     });
     let path = dir.join("config.yaml");

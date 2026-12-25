@@ -391,16 +391,12 @@ fn service_startup_does_not_crash_with_eaddrinuse() {
         .join("tests/fixtures/configs/minimal.yaml");
     assert!(fixture.exists(), "fixture missing");
 
-    // Bind to random unused ports so we don't conflict with anything on
-    // the host running the test suite (the scalo metrics server uses
-    // METRICS_ADDR. We set both health/metrics via env to ephemeral high
-    // ports).
+    // A free port, so the health and metrics server can't clash on the host.
     let mut child = binary()
         .arg("--config")
         .arg(&fixture)
         .arg("run")
         .env("METRICS_ADDR", "127.0.0.1:0")
-        .env("DFE_TRANSFORM_VRL_HEALTH__ADDRESS", "127.0.0.1:0")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()

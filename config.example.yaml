@@ -104,6 +104,17 @@ pipeline:
 #   #   linger.ms: "20"
 
 # -----------------------------------------------------------------------------
+# Dead letters: records that fail to parse or transform
+# -----------------------------------------------------------------------------
+# dlq:
+#   enabled: true                                    # false drops them
+#   mode: cascade                                    # cascade | fan_out | file_only | kafka_only
+#   kafka:
+#     common_topic: "dfe_transform_dlq"              # needs a transport on the bus
+#   file:
+#     path: "/var/spool/scalo/dlq"
+
+# -----------------------------------------------------------------------------
 # VRL transform files
 # -----------------------------------------------------------------------------
 # transforms:
@@ -168,8 +179,8 @@ pipeline:
 # -----------------------------------------------------------------------------
 # metrics, logger, memory, scaling, worker_pool, batch_processing,
 # self_regulation, version_check and otel_tracing belong to scalo's config
-# cascade, which reads the file passed with --config as its settings layer, once
-# at startup. They take effect from this file when it is passed that way.
+# cascade, which reads the file given by --config or DFE_TRANSFORM_VRL_CONFIG as
+# its settings layer, once at startup.
 #
 # scaling:
 #   memory_gate_threshold: 0.8
