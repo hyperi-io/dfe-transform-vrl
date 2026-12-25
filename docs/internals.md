@@ -90,7 +90,6 @@ flowchart TB
     dlq("<b>Dead-letter queue</b><br/><span>the engine writes it</span>")
     PC -->|out-batch| produce
     PC -->|failed records| dlq
-    produce -->|rejected records| dlq
   class engine,compiler,pool,parse,run,serialise,produce,dlq part
     %% merrow:begin
     classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
@@ -108,7 +107,7 @@ flowchart TB
     %% merrow:end
 ```
 
-*Figure 1. L4 Detail -- Process closure. The arrows from VRL compiler and Worker pool bring what the closure runs with, not records.* Up: [L3 Components -- dfe-transform-vrl](architecture.md).
+*Figure 1. L4 Detail -- Process closure. The arrows from VRL compiler and Worker pool bring what the closure runs with, not records. A record the produce sink rejects goes to the dead-letter queue too.* Up: [L3 Components -- dfe-transform-vrl](architecture.md).
 
 ## How it works
 
