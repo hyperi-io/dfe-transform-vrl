@@ -133,6 +133,7 @@ enrichment-sqlite = ["dep:rusqlite"]
 
 [dev-dependencies]
 tempfile = ">=3.27.0, <4"
+tokio = { version = ">=1.54.2, <2", features = ["test-util"] }
 # A dev-dependency, not a crate feature, so CI's `features: default` still builds
 # the broker-free pipeline tests.
 scalo = { version = ">=2.14.86, <3", features = [

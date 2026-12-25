@@ -9,6 +9,7 @@
 //! Configuration validation.
 
 use scalo::dlq::{DlqMode, DlqRouting};
+use scalo::grippo::strmatch::StrMatcher;
 
 use crate::Result;
 use crate::config::loader::{
@@ -151,13 +152,22 @@ fn refuse_a_dlq_topic_we_read(config: &Config) -> Result<()> {
             .map(|topic| format!("{topic}{}", kafka.topic_suffix))
             .collect(),
     };
-    if let Some(topic) = topics.iter().find(|topic| sources.contains(topic)) {
+    let read = |topic: &str| sources.iter().any(|source| subscribes(source, topic));
+    if let Some(topic) = topics.iter().find(|topic| read(topic)) {
         return Err(crate::Error::Validation(format!(
             "dlq.kafka writes to {topic}, which source.topics reads: name a topic \
              of its own"
         )));
     }
     Ok(())
+}
+
+/// Whether a `source.topics` entry reads `topic`. librdkafka takes an entry
+/// that starts with `^` as a regex.
+fn subscribes(source: &str, topic: &str) -> bool {
+    source == topic
+        || (source.starts_with('^')
+            && StrMatcher::new(source).is_ok_and(|regex| regex.is_match_str(topic)))
 }
 
 /// Refuse a `refresh` block the reload task could not honour: an interval under
@@ -610,21 +620,37 @@ mod tests {
 
     #[test]
     fn a_dlq_topic_the_source_reads_is_refused() {
-        let own = minimal_config().source.topics[0].clone();
-        for (routing, common, suffix, accepted) in [
-            (DlqRouting::Common, Some("errors"), ".dlq", true),
-            (DlqRouting::Common, Some(own.as_str()), ".dlq", false),
-            (DlqRouting::PerTable, None, ".dlq", true),
-            (DlqRouting::PerTable, None, "", false),
+        for (source, routing, common, suffix, accepted) in [
+            ("in", DlqRouting::Common, Some("errors"), ".dlq", true),
+            ("in", DlqRouting::Common, Some("in"), ".dlq", false),
+            ("in", DlqRouting::PerTable, None, ".dlq", true),
+            ("in", DlqRouting::PerTable, None, "", false),
+            ("out.dlq", DlqRouting::PerTable, None, ".dlq", false),
+            (
+                "^dlq_.*",
+                DlqRouting::Common,
+                Some("dlq_all"),
+                ".dlq",
+                false,
+            ),
+            (
+                "^dlq_.*_land$",
+                DlqRouting::Common,
+                Some("dlq_all"),
+                ".dlq",
+                true,
+            ),
         ] {
             let mut config = minimal_config();
+            config.source.topics = vec![source.to_string()];
+            config.sink.topic = "out".to_string();
             config.dlq.kafka.routing = routing;
             config.dlq.kafka.common_topic = common.map(str::to_string);
             config.dlq.kafka.topic_suffix = suffix.to_string();
             assert_eq!(
                 config.validate().is_ok(),
                 accepted,
-                "{routing:?} {common:?} {suffix:?}"
+                "{source} {routing:?} {common:?} {suffix:?}"
             );
             config.dlq.mode = DlqMode::FileOnly;
             assert!(config.validate().is_ok(), "files name no topic");

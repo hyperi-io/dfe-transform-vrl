@@ -787,8 +787,8 @@ fn split_dropped(records: &[Record]) -> (Vec<Record>, u64) {
 /// JSON serialise. Returns the surviving records and the dead letters: a
 /// record that is not JSON, that a transform error fails or that cannot be
 /// serialised. One a VRL `abort` drops is in neither, and each failure and
-/// abort is metered. Each surviving record's `key` is set to the sink topic,
-/// because the sender reads `key` as the destination topic (scalo-rs#78).
+/// abort is metered. Each surviving record's `key` is the sink topic, which the
+/// sender reads as the destination (scalo-rs#78). A direct sink can have none.
 #[allow(
     clippy::too_many_lines,
     clippy::cast_precision_loss,
@@ -904,7 +904,8 @@ fn transform_records(
         .record(vrl_start.elapsed().as_secs_f64());
 
     // Phase 3: serialise the surviving events back to JSON and build the
-    // output records, each keyed by the sink topic.
+    // output records, each keyed by the sink topic where there is one.
+    let destination = (!sink_topic.is_empty()).then_some(sink_topic);
     let ser_start = Instant::now();
     // Each event and its input are dropped as soon as its bytes are built.
     let mut out_records: Vec<Record> = Vec::with_capacity(transformed.len());
@@ -913,7 +914,7 @@ fn transform_records(
             Ok(serialized) => {
                 out_records.push(Record {
                     payload: Bytes::from(serialized),
-                    key: Some(Arc::clone(sink_topic)),
+                    key: destination.cloned(),
                     headers: Vec::new(),
                     metadata: RecordMeta {
                         timestamp_ms: None,

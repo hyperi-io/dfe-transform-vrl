@@ -780,10 +780,11 @@ async fn test_pipeline_with_worker_pool_parallel_processing() {
     assert!(first.contains("label"));
 }
 
-#[tokio::test]
+// The clock moves only when nothing can run, so the pipeline meets the full
+// sink before the first read makes room.
+#[tokio::test(start_paused = true)]
 async fn a_full_sink_holds_the_block_until_the_reader_makes_room() {
-    // The sink holds one block, and starts part full, so the first send of the
-    // block is short of room.
+    // The sink holds one block and starts part full, so the first send falls short.
     let source = Arc::new(
         MemoryTransport::new(&MemoryConfig {
             buffer_size: 1_000,
@@ -834,16 +835,20 @@ async fn a_full_sink_holds_the_block_until_the_reader_makes_room() {
 
     // A resend after a full sink may repeat a payload, never lose one.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut read = 0;
     let mut seen = std::collections::BTreeSet::new();
     while seen.len() < 21 && tokio::time::Instant::now() < deadline {
-        seen.extend(h.drain_sink(10).await);
         tokio::time::sleep(Duration::from_millis(5)).await;
+        let payloads = h.drain_sink(10).await;
+        read += payloads.len();
+        seen.extend(payloads);
     }
     h.shutdown();
     pipeline.await.unwrap().unwrap();
 
     seen.remove(b"earlier".as_slice());
     assert_eq!(seen.len(), 20, "a block sent into a full sink lost records");
+    assert!(read > 25, "the sink was never full: {read} payloads read");
 }
 
 #[tokio::test]

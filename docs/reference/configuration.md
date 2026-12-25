@@ -255,7 +255,7 @@ The dead-letter queue, which [Dead letters](../internals.md#dead-letters) explai
 
 With a config file named by `--config` or `DFE_TRANSFORM_VRL_CONFIG`, `ConfigReloader` (file polling + SIGHUP) re-reads and re-validates the file. A bad edit logs `Config reload failed, keeping current config` and counts in `config_reloads_total{result="error"}`, and the service keeps running. A good edit changes nothing the pipeline does. It logs that a restart applies it. The cascade files aren't watched.
 
-Every setting of the transform's sections is bound to a connection, a compiled program or a server socket at startup. Changing one needs a pod restart, and the chart rolls the pods: a config change alters the `checksum/config` annotation on the pod template. An idle transform, one with no topics or no program, starts as soon as its config gives it work. The chunk size is `batch_processing.max_chunk_size`, a scalo section.
+Every setting of the transform's sections is bound to a connection, a compiled program or a server socket at startup. Changing one needs a pod restart, and the chart rolls the pods: a config change alters the `checksum/config` annotation on the pod template. An idle transform, one with no topics or no program, starts once its config file changes, or a SIGHUP arrives, and gives it work. A program added to `transforms.dir` on its own doesn't wake it. The chunk size is `batch_processing.max_chunk_size`, a scalo section.
 
 | Field | Why |
 |---|---|

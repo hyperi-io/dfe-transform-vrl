@@ -128,9 +128,33 @@ A record that isn't JSON, that the program fails on or whose result can't be ser
 
 A DLQ that rejects a write is retried with the block held. Blocks run one at a time, so the whole pipeline stops until the write lands. With `dlq.enabled: false` the record is dropped and counted in `pipeline_dead_letters_dropped_total`, and the service warns once at start.
 
-With a transport on `bus`, a dead letter goes to the `dfe_transform_dlq` topic on the sink's brokers, or the source's where only the source is on the bus. The topic has to exist and the service needs write access to it. A DFE deployment [creates the topic and grants the access](https://github.com/hyperi-io/dfe-infra/blob/main/docs/deployment/kafka/dead-letter-topics.md). `dlq.kafka.common_topic` names another topic, and `dlq.kafka.routing: per_table` adds `dlq.kafka.topic_suffix` to the record's source topic, or to `sink.topic` for a record the sink rejected. A pushed record uses the key it came with, or the common topic without one. Create the per-table topics yourself. In `cascade`, a write the topic rejects, or doesn't acknowledge within `dlq.kafka.send_timeout_ms`, goes to the files. With both transports `direct` there is no Kafka client and the files are the only place.
+## Where dead letters go
 
-`dlq.mode` is `cascade` by default. `fan_out` writes both, `file_only` skips the topic, and `kafka_only` skips the files. A write no backend takes holds the block in every mode. On a `direct` source the hold ends at its deadline and the sender is told to retry. Where Kafka is the only backend running, an entry over the producer's `message.max.bytes` or the broker's size limit is dropped and counted because no retry can place it. A mode with no backend it can use, such as `kafka_only` with both transports `direct`, stops startup. So does a DLQ topic that `source.topics` also reads. So does a `dlq.file.path` the service can't write, where the files are the only place.
+With a transport on `bus`, a dead letter goes to the `dfe_transform_dlq` topic on the sink's brokers, or the source's where only the source is on the bus. The topic has to exist and the service needs write access to it. A DFE deployment [creates the topic and grants the access](https://github.com/hyperi-io/dfe-infra/blob/main/docs/deployment/kafka/dead-letter-topics.md). With both transports `direct` there is no Kafka client, and the files are the only place.
+
+- `dlq.kafka.common_topic` names another topic.
+- `dlq.kafka.routing: per_table` adds `dlq.kafka.topic_suffix` to the record's source topic, or to `sink.topic` for a record the sink rejected. A pushed record uses the key it came with. A record with none of these goes to the common topic. Create the per-table topics yourself.
+
+### Where each mode writes
+
+`dlq.mode` picks the places:
+
+- `cascade`, the default, writes the topic, then the files where the topic rejects the write or doesn't acknowledge it within `dlq.kafka.send_timeout_ms`.
+- `fan_out` writes both.
+- `file_only` writes the files.
+- `kafka_only` writes the topic.
+
+A write no backend takes holds the block in every mode. On a `direct` source the hold ends at its deadline and the sender is told to retry.
+
+No retry can place an entry over the producer's `message.max.bytes`. Where Kafka is the only backend running, it's dropped and counted. So is one the broker rejects for its size, where it's over `batch.size` too. A smaller one holds the block, so keep the topic's `max.message.bytes` above `batch.size`.
+
+Startup stops on each of these:
+
+- A mode with no backend it can use, such as `kafka_only` with both transports `direct`.
+- A DLQ topic that `source.topics` also reads, by name or by a `^` pattern. The check compares names, so it also stops a topic of the same name on another cluster.
+- A `dlq.file.path` the service can't write, where the files are the only place.
+
+### The files
 
 A dead letter in the files lives only under `dlq.file.path`, and is lost with the pod unless that path is a persistent volume. The files rotate hourly and are deleted after 30 days. `dlq.file.max_bytes` and `dlq.file.max_files` are unset by default. The first rotates the file before a write that would cross it (one write larger than that still lands whole) and the second is how many rotated files stay. With `dlq.file.durable: true` a dead letter confirmed by the files survives a power loss.
 
