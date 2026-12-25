@@ -72,7 +72,7 @@ config:
 ---
 flowchart TB
     accTitle: L4 Detail -- Process closure
-    accDescr: The batch engine hands a block of records to the process closure, the VRL compiler gives it the compiled program and the worker pool gives it threads. Inside, each record is parsed from JSON, run through the VRL program and serialised back to JSON. The out-batch goes to the produce sink. The closure names its failed records, and the engine writes them to the dead-letter queue.
+    accDescr: The batch engine hands a block of records to the process closure, the VRL compiler gives it the compiled program and the worker pool gives it threads. Inside, each record is parsed from JSON, run through the VRL program and serialised back to JSON. The out-batch goes to the produce sink. The closure names its failed records and the engine writes them to the dead-letter queue. Records the sink rejects go there too.
     compiler("<b>VRL compiler</b><br/><span>the program</span>")
     engine("<b>Batch engine</b><br/><span>a block of records</span>")
     pool("<b>Worker pool</b><br/><span>threads</span>")
@@ -90,6 +90,7 @@ flowchart TB
     dlq("<b>Dead-letter queue</b><br/><span>the engine writes it</span>")
     PC -->|out-batch| produce
     PC -->|failed records| dlq
+    produce -->|rejected records| dlq
   class engine,compiler,pool,parse,run,serialise,produce,dlq part
     %% merrow:begin
     classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
@@ -113,8 +114,8 @@ flowchart TB
 
 1. `sonic_rs::from_slice` parses each payload straight into a VRL `Value`. A record that isn't JSON, or nests deeper than sonic-rs accepts, is a [dead letter](#dead-letters).
 2. The compiled program runs on the value in place.
-3. `sonic_rs::to_vec` serialises each survivor, keyed by the sink topic.
-4. The batch engine writes the block's dead letters, sends the out-batch with `TransportSender::send_batch` and releases the block once both are done.
+3. `sonic_rs::to_vec` serialises each survivor, keyed by the sink topic where `sink.topic` is set.
+4. The batch engine writes the block's dead letters and sends the out-batch with `TransportSender::send_batch`. It releases the block once the sink has the rest and the DLQ has every failed record.
 
 A record that doesn't parse is counted in `records_error_total{stage="deserialise"}`, logged at debug (sampled) and reported to the security log by reason, with nothing from the record.
 
@@ -124,18 +125,18 @@ The compiler runs once at startup, against VRL's stdlib less the functions [Inte
 
 ## Dead letters
 
-A record that isn't JSON, that the program fails on or whose result can't be serialised goes to the DLQ as it arrived, with its reason and, on `bus`, its source topic. A record the sink would reject for good, such as one over its size limit, goes there as transformed, with the sink topic. The batch engine writes a block's dead letters before it sends the rest, and releases the block only once the DLQ holds them. A payload over `dlq.max_payload_bytes` (512 KiB by default) is cut and marked `truncated`, and `null` keeps it whole.
+A record that isn't JSON, that the program fails on or whose result can't be serialised goes to the DLQ as it arrived, with its reason (and its source topic on `bus`). A record the sink would reject for good, such as one over its size limit, goes there as transformed, with the sink topic where one is set. The first kind is written before the block is sent and the second after. The block is released only once the DLQ holds them all. A payload over `dlq.max_payload_bytes` (512 KiB by default) is cut and marked `truncated`. Set `null` to keep it whole.
 
-A DLQ that rejects a write is retried with the block held. Blocks run one at a time, so the whole pipeline stops until the write lands. With `dlq.enabled: false` the record is dropped and counted in `pipeline_dead_letters_dropped_total`, and the service warns once at start.
+A DLQ that rejects a write is retried with the block held. Blocks run one at a time so on `bus` the pipeline stops until the write lands. A `direct` source stops holding at its deadline and the sender retries. With `dlq.enabled: false` the record is dropped and counted in `pipeline_dead_letters_dropped_total` and the service warns once at start.
 
-## Where dead letters go
+## DLQ destinations
 
-With a transport on `bus`, a dead letter goes to the `dfe_transform_dlq` topic on the sink's brokers, or the source's where only the source is on the bus. The topic has to exist and the service needs write access to it. A DFE deployment [creates the topic and grants the access](https://github.com/hyperi-io/dfe-infra/blob/main/docs/deployment/kafka/dead-letter-topics.md). With both transports `direct` there is no Kafka client, and the files are the only place.
+With a transport on `bus`, a dead letter goes to the `dfe_transform_dlq` topic on the sink's brokers (the source's where only the source is on the bus). The topic has to exist and the service needs write access to it. A DFE deployment [creates the topic and grants the access](https://github.com/hyperi-io/dfe-infra/blob/main/docs/deployment/kafka/dead-letter-topics.md). With both transports `direct` there is no Kafka client and the files are the only place.
 
 - `dlq.kafka.common_topic` names another topic.
-- `dlq.kafka.routing: per_table` adds `dlq.kafka.topic_suffix` to the record's source topic, or to `sink.topic` for a record the sink rejected. A pushed record uses the key it came with. A record with none of these goes to the common topic. Create the per-table topics yourself.
+- `dlq.kafka.routing: per_table` adds `dlq.kafka.topic_suffix` to the record's source topic, or to `sink.topic` for a record the sink rejected. A pushed record uses the key it came with. A record with none of these goes to the common topic. Create the per-table topics yourself. A `^` pattern in `source.topics` stops startup with this routing, because it can read the topics the routing makes.
 
-### Where each mode writes
+### DLQ modes
 
 `dlq.mode` picks the places:
 
@@ -146,17 +147,17 @@ With a transport on `bus`, a dead letter goes to the `dfe_transform_dlq` topic o
 
 A write no backend takes holds the block in every mode. On a `direct` source the hold ends at its deadline and the sender is told to retry.
 
-No retry can place an entry over the producer's `message.max.bytes`. Where Kafka is the only backend running, it's dropped and counted. So is one the broker rejects for its size, where it's over `batch.size` too. A smaller one holds the block, so keep the topic's `max.message.bytes` above `batch.size`.
+No retry can place an entry over the producer's `message.max.bytes`. Where Kafka is the only backend running, it's dropped and counted. So is one the broker rejects for its size, where it's over `batch.size` too. A smaller one holds the block. Keep the topic's `max.message.bytes` above `batch.size`.
 
 Startup stops on each of these:
 
 - A mode with no backend it can use, such as `kafka_only` with both transports `direct`.
-- A DLQ topic that `source.topics` also reads, by name or by a `^` pattern. The check compares names, so it also stops a topic of the same name on another cluster.
+- A DLQ topic that `source.topics` also reads, by name or by a `^` pattern. The check compares names so it also stops a topic of the same name on another cluster.
 - A `dlq.file.path` the service can't write, where the files are the only place.
 
 ### The files
 
-A dead letter in the files lives only under `dlq.file.path`, and is lost with the pod unless that path is a persistent volume. The files rotate hourly and are deleted after 30 days. `dlq.file.max_bytes` and `dlq.file.max_files` are unset by default. The first rotates the file before a write that would cross it (one write larger than that still lands whole) and the second is how many rotated files stay. With `dlq.file.durable: true` a dead letter confirmed by the files survives a power loss.
+A dead letter in the files lives only under `dlq.file.path` and is lost with the pod unless that path is a persistent volume. By default the files rotate hourly and rotated files are deleted after 30 days. `numbered` naming has no age limit. `dlq.file.max_bytes` and `dlq.file.max_files` are unset by default. The first rotates the file before a write that would cross it (one write larger than that still lands whole) and the second is how many rotated files stay. With `dlq.file.durable: true` a dead letter confirmed by the files survives a power loss.
 
 ## Interfaces
 
@@ -183,7 +184,7 @@ del(.message)
 
 Enrichment tables are read with `get_enrichment_table_record` and `find_enrichment_table_records`, and [their keys](reference/configuration.md#keys-and-defaults) are in the configuration reference. File, STIX and SQLite tables load into a hash map on their key columns and swap atomically, so an equality lookup on the key reads one bucket and any other lookup scans the rows. A lookup that ignores case reads a second map of the keys folded to lower case, built when the program is compiled and again with each reload.
 
-A STIX indicator in CIDR notation (`10.0.0.0/8`) is also found by an address inside it: a lookup that pins `indicator` to `10.1.2.3` returns that row beside any row for the address itself, and `get_enrichment_table_record` fails as ambiguous when both exist.
+A STIX indicator in CIDR notation (`10.0.0.0/8`) is also found by an address inside it - a lookup that pins `indicator` to `10.1.2.3` returns that row beside any row for the address itself, and `get_enrichment_table_record` fails as ambiguous when both exist.
 
 MMDB tables use their reader. A table with a `refresh` block reloads in the background, and a `refresh.interval_secs` under 60, or a `refresh` on an MMDB table, stops startup. A table can't appear after startup, because the program checks its lookups against the tables when it compiles.
 

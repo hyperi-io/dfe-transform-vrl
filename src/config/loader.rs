@@ -233,6 +233,11 @@ fn dlq_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
                 property["default"] = value.clone();
             }
         }
+        if let Some(topic) = properties.get_mut("common_topic") {
+            topic["description"] = "The one topic `routing: common` writes, and where a \
+                                    record with no topic of its own goes under `per_table`."
+                .into();
+        }
     }
     schema
 }
@@ -506,7 +511,7 @@ pub struct SourceConfig {
     /// librdkafka statistics emission interval (ms). 0 = disabled.
     /// The statistics carry the broker RTT, consumer lag and queue depth
     /// metrics on `/metrics`, and the lag `/scaling/pressure` reports, so 0
-    /// leaves the KEDA lag signal at zero.
+    /// leaves that reading at zero.
     pub statistics_interval_ms: u32,
     /// Extra librdkafka options.
     pub librdkafka_options: BTreeMap<String, String>,

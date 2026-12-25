@@ -533,7 +533,7 @@ where
     // ---- sink: send the whole out-batch via the producer ---------------------
     //
     // `send_batch` routes each record to its `key` (the Kafka destination topic
-    // -- set to the configured sink topic in `transform_records`). The loop
+    // -- the configured sink topic, where there is one). The loop
     // releases the block's source only on `Ok`. See `settle_send` for how every
     // other result holds it.
     //
@@ -1595,11 +1595,27 @@ mod tests {
         });
 
         assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|r| r.key.as_deref() == Some("out")));
         assert_eq!(
             capture.counter("records_received_total", &[]),
             Some(3),
             "three records received must count three"
         );
+    }
+
+    /// An empty key would dead-letter a rejected record to a topic named after
+    /// the suffix alone.
+    #[test]
+    fn a_record_has_no_key_without_a_sink_topic() {
+        let program = crate::engine::compiler::compile_vrl(".", None)
+            .expect("VRL compile")
+            .program;
+        let metrics = TransformMetrics::default();
+
+        let out = transform_records(json_records(3), &program, &Arc::from(""), &metrics, None).0;
+
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|r| r.key.is_none()));
     }
 
     /// JSON records carrying `keep`, for a program that aborts the rest.

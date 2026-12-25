@@ -146,11 +146,22 @@ fn refuse_a_dlq_topic_we_read(config: &Config) -> Result<()> {
     let sources = &config.source.topics;
     let topics: Vec<String> = match kafka.routing {
         DlqRouting::Common => vec![kafka.resolved_common_topic(crate::pipeline::SERVICE)],
-        DlqRouting::PerTable => sources
-            .iter()
-            .chain([&config.sink.topic])
-            .map(|topic| format!("{topic}{}", kafka.topic_suffix))
-            .collect(),
+        DlqRouting::PerTable => {
+            // The topics a pattern reads, and so the DLQ topics named after
+            // them, are only known to the broker.
+            if let Some(pattern) = sources.iter().find(|source| source.starts_with('^')) {
+                return Err(crate::Error::Validation(format!(
+                    "source.topics has the pattern {pattern}, which can read the DLQ topics \
+                     dlq.kafka.routing: per_table makes: list the topics, or use common"
+                )));
+            }
+            let named = sources.iter().chain([&config.sink.topic]);
+            named
+                .filter(|topic| !topic.is_empty())
+                .map(|topic| format!("{topic}{}", kafka.topic_suffix))
+                .chain([kafka.resolved_common_topic(crate::pipeline::SERVICE)])
+                .collect()
+        }
     };
     let read = |topic: &str| sources.iter().any(|source| subscribes(source, topic));
     if let Some(topic) = topics.iter().find(|topic| read(topic)) {
@@ -626,6 +637,14 @@ mod tests {
             ("in", DlqRouting::PerTable, None, ".dlq", true),
             ("in", DlqRouting::PerTable, None, "", false),
             ("out.dlq", DlqRouting::PerTable, None, ".dlq", false),
+            (
+                "dfe_transform_dlq",
+                DlqRouting::PerTable,
+                Some("dfe_transform_dlq"),
+                ".dlq",
+                false,
+            ),
+            ("^events", DlqRouting::PerTable, None, ".dlq", false),
             (
                 "^dlq_.*",
                 DlqRouting::Common,

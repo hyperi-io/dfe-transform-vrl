@@ -1,6 +1,6 @@
 // Project:   dfe-transform-vrl
 // File:      src/enrichment/table.rs
-// Purpose:   High-performance enrichment table backed by `FxHashMap` + `ArcSwap`
+// Purpose:   Enrichment table backed by `FxHashMap` + `ArcSwap`
 // Language:  Rust
 //
 // License:   BUSL-1.1
@@ -278,7 +278,8 @@ impl TableData {
     ///
     /// # Errors
     ///
-    /// Returns an error when a condition names an unknown column or, on the `Mmdb` backend, is not a single valid IP address.
+    /// The `Mmdb` backend rejects anything but one condition holding a valid IP
+    /// address. The `HashMap` backend matches nothing on an unknown column.
     pub fn find_rows(
         &self,
         conditions: &[Condition],
@@ -350,7 +351,7 @@ impl TableData {
 /// Named enrichment table with an associated storage backend.
 ///
 /// Stores its source config and refresh config so the refresh loop can
-/// reload without external state (per spec thread-safety model).
+/// reload without external state.
 pub struct EnrichmentTable {
     name: Arc<str>,
     data: TableData,
@@ -1288,8 +1289,7 @@ mod tests {
 
     #[test]
     fn find_rows_filters_on_non_key_condition_fields() {
-        // The bug this guards: keying on "id" and discarding "status" returned
-        // the row regardless of its status.
+        // "status" isn't a key column, so the index alone can't answer it.
         let row = make_row(&[
             ("id", bytes_value("1")),
             ("name", bytes_value("Bob")),

@@ -106,9 +106,9 @@ flowchart TB
 
 1. The **Batch engine** receives a block of records. On the bus it is a governed Kafka consumer on `{source}_land`. On the direct transport it is a Push listener on port 6000.
 2. The **VRL compiler** built one program at startup from every `.vrl` file, in filename order.
-3. The **Process closure** parses each record's JSON, runs the program on the **Worker pool** in parallel and serialises the survivors.
+3. The **Process closure** parses each record's JSON, runs the program on the **Worker pool** in parallel and serialises the survivors. A record that fails goes to the dead-letter queue.
 4. The **Produce sink** sends the whole out-batch to `{source}_load`, or by gRPC to the next stage's listener.
-5. Once the send returns `Ok`, the batch engine releases the block: Kafka commits the offsets, or the Push listener answers its sender.
+5. Once the sink has the out-batch and the dead-letter queue has the failed records, the batch engine releases the block. Kafka commits the offsets or the Push listener answers its sender.
 
 Source and sink transports are chosen apart, so Kafka in and gRPC out is valid, and the reverse.
 
@@ -154,7 +154,7 @@ The Push port opens when `config.source.transport` is `direct` or `grpc`. A prog
 
 **Security.** The host, network, file and decompression functions (`get_env_var`, `get_hostname`, `http_request`, `dns_lookup`, `reverse_dns`, `parse_proto`, `encode_proto`, `validate_json_schema`, `decode_gzip`, `decode_zlib`, `decode_zstd`, `decode_lz4`, `decode_snappy`) don't compile, and nor do the file arguments `parse_etld`'s `psl` and `parse_groks`' `alias_sources`. A transform can't read the host's environment or files, reach the network, or inflate a record without a bound.
 
-**Reliability.** Delivery is at least once, per batch. A crash between send and release delivers the whole block again, so VRL programs must be idempotent. A record the program aborts still releases its offset, so a filtering transform never stalls its source. A record that fails releases its offset once the DLQ holds it. Self-regulation brakes intake alone. Braking the sink too would deadlock the loop.
+**Reliability.** Delivery is at least once, per batch. A crash between send and release delivers the whole block again, so VRL programs must be idempotent. A record the program aborts still releases its offset, so a filtering transform never stalls its source. A record that fails releases its offset once the DLQ holds it or [drops it](internals.md#dead-letters). Self-regulation brakes intake alone. Braking the sink too would deadlock the loop.
 
 **Operations.** Health and metrics answer on 9090. A transform with no topics or no program starts Ready and idle, with `pipeline_idle` at 1, so it can be deployed before its program exists. A Kafka transport is unhealthy until a broker has accepted it, so a pod that can't reach Kafka from the start isn't Ready. With `source.statistics_interval_ms: 0` the consumer isn't waited on.
 
@@ -177,9 +177,9 @@ The Push port opens when `config.source.transport` is `direct` or `grpc`. A prog
 
 **Compile once.** The program is immutable for the process lifetime. The set of tables and functions is fixed when it compiles, and a roll is the one way to change either. The rows of any table but an MMDB one can [reload](internals.md#interfaces).
 
-**scalo owns the loop.** The batch engine, governor and Kafka transport are scalo's, so this crate has no loop of its own.
+**scalo owns the loop.** The batch engine, governor and Kafka transport are scalo's, so this crate has no batch loop of its own.
 
-**JSON as the one format.** MessagePack was dropped in DFE 2.2. A record that isn't JSON is dead-lettered and counted.
+**JSON as the one format.** A record that isn't JSON is dead-lettered and counted.
 
 ## Diagram map
 

@@ -243,7 +243,7 @@
           "default": 30000
         },
         "statistics_interval_ms": {
-          "description": "librdkafka statistics emission interval (ms). 0 = disabled.\nThe statistics carry the broker RTT, consumer lag and queue depth\nmetrics on `/metrics`, and the lag `/scaling/pressure` reports, so 0\nleaves the KEDA lag signal at zero.",
+          "description": "librdkafka statistics emission interval (ms). 0 = disabled.\nThe statistics carry the broker RTT, consumer lag and queue depth\nmetrics on `/metrics`, and the lag `/scaling/pressure` reports, so 0\nleaves that reading at zero.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0,
@@ -1367,7 +1367,7 @@
           "default": ".dlq"
         },
         "common_topic": {
-          "description": "Common topic when routing is `Common` or destination is unknown. Unset\nby default, which names it after the service the DLQ is spawned for:\n`<service>.dlq`, like the per-table `<destination>.dlq`, or `dlq` when\nthe service has no name. A value that is set is used as it is.",
+          "description": "The one topic `routing: common` writes, and where a record with no topic of its own goes under `per_table`.",
           "type": [
             "string",
             "null"
