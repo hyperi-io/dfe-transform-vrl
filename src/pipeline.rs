@@ -70,8 +70,7 @@ use scalo::worker::engine::{BlockPieces, EngineError, Refusals};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
-/// Cadence for pushing per-pod scaling signals (assigned Kafka lag + outbound
-/// circuit state + memory ratio) into the runtime's unified [`ScalingPressure`]
+/// Cadence for pushing the assigned Kafka lag into the runtime's unified [`ScalingPressure`]
 /// (the engine served at `/scaling/pressure` to KEDA). Fresher than the worker
 /// pool's own scaling tick so the inbound pressure term never lags the
 /// autoscaler poll, and cheap (one `librdkafka` stats read per tick). Mirrors
@@ -200,7 +199,6 @@ pub async fn run(
             shutdown,
             worker_pool,
             config.sink.topic.clone(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await;
     }
@@ -224,26 +222,16 @@ pub async fn run(
     // every method we use takes `&self`, so an `Arc` serves both readers.
     let consumer = Arc::new(consumer);
 
-    // Outbound circuit latch. The sink closure opens it on a fatal produce
-    // failure and closes it on the next successful send. The scaling-signal
-    // ticker reads it and pushes `set_circuit_open`. A dead sink gates the
-    // composite pressure to 0 (more pods cannot relieve an unreachable broker).
-    let circuit_open = Arc::new(AtomicBool::new(false));
-
     // Per-pod scaling-signal ticker. The batch engine owns the recv loop, so a
     // background task feeds the runtime's shared `ScalingPressure` (served at
-    // `/scaling/pressure`) on a fixed cadence, until shutdown. It pushes:
-    //   - the `kafka_lag` component (the assigned-partition lag, registered
-    //     via `ServiceApp::scaling_components`).
-    //   - the outbound circuit latch (open -> pressure gated to 0: more pods
-    //     cannot relieve a dead broker).
+    // `/scaling/pressure`) the `kafka_lag` component on a fixed cadence, until
+    // shutdown.
     // The memory gate is fed by `metrics::spawn_memory_feed_task`.
     // The runtime builds the engine whenever scalo's `scaling` feature is
     // compiled, even with `scaling.enabled = false`, so this is `None` only in
     // a build without that feature.
     let signal_task = scaling.map(|scaling| {
         let consumer = Arc::clone(&consumer);
-        let circuit_open = Arc::clone(&circuit_open);
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
             let mut tick =
@@ -260,7 +248,6 @@ pub async fn run(
                         let lag = total_consumer_lag(&consumer.stats()).max(0);
                         #[allow(clippy::cast_precision_loss)]
                         scaling.set_component("kafka_lag", lag as f64);
-                        scaling.set_circuit_open(circuit_open.load(Ordering::Acquire));
                     }
                 }
             }
@@ -277,7 +264,6 @@ pub async fn run(
         shutdown,
         worker_pool,
         config.sink.topic.clone(),
-        circuit_open,
     )
     .await;
     drop(producer);
@@ -458,12 +444,11 @@ pub async fn build_sender(config: &Config) -> crate::Result<AnySender> {
 fn producer_config(config: &Config) -> KafkaConfig {
     let mut producer = kafka::build_producer_config(&config.sink, &config.pipeline.name);
     let holds = config.source.transport.is_direct() && config.source.acknowledgements.enabled;
-    if holds
-        && !config
-            .sink
-            .librdkafka_options
-            .contains_key("message.timeout.ms")
-    {
+    // librdkafka reads both names as one setting.
+    let overridden = ["message.timeout.ms", "delivery.timeout.ms"]
+        .iter()
+        .any(|key| config.sink.librdkafka_options.contains_key(*key));
+    if holds && !overridden {
         let capped = u64::from(config.sink.message_timeout_ms).min(next_hop_send_timeout_ms());
         producer
             .librdkafka_overrides
@@ -501,7 +486,6 @@ pub async fn run_governed_pipeline<R, S>(
     shutdown: CancellationToken,
     worker_pool: Option<Arc<AdaptiveWorkerPool>>,
     sink_topic: String,
-    circuit_open: Arc<AtomicBool>,
 ) -> crate::Result<()>
 where
     R: scalo::transport::TransportReceiver,
@@ -556,10 +540,8 @@ where
     let sink_backend = sender.name();
     let sink = {
         let transform_metrics = Arc::clone(transform_metrics);
-        let circuit_open = Arc::clone(&circuit_open);
         move |out: &WorkBatch<R::Token>, pieces: &BlockPieces<'_>| {
             let transform_metrics = Arc::clone(&transform_metrics);
-            let circuit_open = Arc::clone(&circuit_open);
             // The engine's `Sink` bound returns an OWNED future (it cannot borrow
             // `out`), so clone the records into the async block. This is cheap:
             // `Record` is `Bytes` (refcount bump) + `Arc<str>` key -- N refcount
@@ -586,7 +568,6 @@ where
                     start.elapsed().as_secs_f64(),
                     sink_backend,
                     &transform_metrics,
-                    &circuit_open,
                     piece,
                 )
             }
@@ -687,15 +668,11 @@ fn settle_send(
     elapsed_secs: f64,
     sink_backend: &'static str,
     transform_metrics: &TransformMetrics,
-    circuit_open: &AtomicBool,
     piece: PieceFinalizer,
 ) -> Result<(), EngineError> {
     piece.report(DeliveryStatus::Delivered);
     match result {
         SendResult::Ok => {
-            // Sink reachable -> clear the outbound circuit latch (the scaling
-            // ticker reads it for `set_circuit_open`).
-            circuit_open.store(false, Ordering::Release);
             let delivered = record_count.saturating_sub(dead_letters);
             if let Some(ref dfe) = transform_metrics.dfe {
                 dfe.records_delivered(delivered);
@@ -740,10 +717,6 @@ fn settle_send(
             Err(EngineError::Transport(e))
         }
         SendResult::Fatal(e) => {
-            // Sink unreachable -> open the outbound circuit latch so the
-            // scaling composite gates to 0 (more pods cannot relieve a dead
-            // broker. The circuit is the gate).
-            circuit_open.store(true, Ordering::Release);
             transform_metrics.record_produce_error();
             Err(EngineError::Sink(format!("produce failed: {e}")))
         }
@@ -1026,7 +999,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dlq_on_files_alone_starts_only_where_it_can_write() {
-        use crate::config::Transport::Direct;
+        use crate::config::Transport::{Bus, Direct};
         use scalo::worker::WorkerPoolConfig;
         use scalo::worker::engine::BatchProcessingConfig;
         let dir = tempfile::tempdir().unwrap();
@@ -1040,16 +1013,31 @@ mod tests {
         let engine = BatchEngine::with_pool(pool, BatchProcessingConfig::default());
         let shut = dir.path().join("shut");
         std::fs::create_dir_all(shut.join(SERVICE).join("dlq.ndjson")).unwrap();
-        for (label, path, enabled, starts) in [
-            ("writable", dir.path().join("dlq"), true, true),
-            ("a live file that will not open", shut, true, false),
-            ("not a directory", taken.clone(), true, false),
-            ("disabled", taken, false, true),
-        ] {
+        let file_only = |config: &mut Config| {
+            config.source.transport = Bus;
+            config.sink.transport = Bus;
+            config.dlq.mode = DlqMode::FileOnly;
+        };
+        let off = |config: &mut Config| config.dlq.enabled = false;
+        let edits: [(&str, _, Option<&dyn Fn(&mut Config)>, bool); 5] = [
+            ("writable", dir.path().join("dlq"), None, true),
+            ("a live file that will not open", shut, None, false),
+            ("not a directory", taken.clone(), None, false),
+            (
+                "file_only on the bus",
+                taken.clone(),
+                Some(&file_only),
+                false,
+            ),
+            ("disabled", taken, Some(&off), true),
+        ];
+        for (label, path, edit, starts) in edits {
             let mut config = Config::default();
             config.source.transport = Direct;
             config.sink.transport = Direct;
-            config.dlq.enabled = enabled;
+            if let Some(edit) = edit {
+                edit(&mut config);
+            }
             config.dlq.file.path = path;
             let started = with_dead_letter_queue(&engine, &config).await;
             assert_eq!(started.is_ok(), starts, "{label}");
@@ -1295,10 +1283,9 @@ mod tests {
     #[test]
     fn a_recoverable_send_failure_holds_the_block_for_a_retry() {
         let metrics = TransformMetrics::default();
-        let circuit_open = AtomicBool::new(false);
         let settle = |result| {
             let (piece, _merged) = one_piece();
-            settle_send(result, 3, 0, 0.1, "grpc", &metrics, &circuit_open, piece)
+            settle_send(result, 3, 0, 0.1, "grpc", &metrics, piece)
         };
 
         for verdict in [
@@ -1311,16 +1298,11 @@ mod tests {
                 "a recoverable failure must come back retryable, got {verdict:?}"
             );
         }
-        assert!(
-            !circuit_open.load(Ordering::Acquire),
-            "a failure worth retrying leaves the outbound circuit closed"
-        );
     }
 
     #[test]
-    fn a_permanent_send_failure_stops_the_loop_and_opens_the_circuit() {
+    fn a_permanent_send_failure_stops_the_loop() {
         let metrics = TransformMetrics::default();
-        let circuit_open = AtomicBool::new(false);
 
         for permanent in [
             scalo::TransportError::Send("topic authorisation failed".into()),
@@ -1334,29 +1316,10 @@ mod tests {
                 0.1,
                 "kafka",
                 &metrics,
-                &circuit_open,
                 piece,
             );
             assert!(matches!(verdict, Err(EngineError::Sink(_))), "{verdict:?}");
-            assert!(circuit_open.load(Ordering::Acquire));
         }
-
-        let (piece, _merged) = one_piece();
-        let delivered = settle_send(
-            SendResult::Ok,
-            3,
-            0,
-            0.1,
-            "kafka",
-            &metrics,
-            &circuit_open,
-            piece,
-        );
-        assert!(delivered.is_ok());
-        assert!(
-            !circuit_open.load(Ordering::Acquire),
-            "a delivered block closes the circuit again"
-        );
     }
 
     /// The piece a sink call reports into, sealed as the loop seals it, and
@@ -1506,19 +1469,9 @@ mod tests {
     #[tokio::test]
     async fn a_block_with_a_dead_letter_is_released_delivered() {
         let metrics = TransformMetrics::default();
-        let circuit_open = AtomicBool::new(false);
         let released = |result: SendResult, dead_letters| {
             let (piece, merged) = one_piece();
-            let verdict = settle_send(
-                result,
-                3,
-                dead_letters,
-                0.1,
-                "grpc",
-                &metrics,
-                &circuit_open,
-                piece,
-            );
+            let verdict = settle_send(result, 3, dead_letters, 0.1, "grpc", &metrics, piece);
             (verdict, merged.try_recv().expect("the piece reported"))
         };
 
@@ -1579,15 +1532,18 @@ mod tests {
         );
 
         config.source.acknowledgements = scalo::transport::AcknowledgementsConfig::new(true);
-        config
-            .sink
-            .librdkafka_options
-            .insert("message.timeout.ms".to_string(), "60000".to_string());
-        assert_eq!(
-            delivery_timeout(&config).as_deref(),
-            Some("60000"),
-            "an explicit librdkafka setting is the operator's"
-        );
+        for (key, kept) in [
+            ("message.timeout.ms", Some("60000")),
+            ("delivery.timeout.ms", None),
+        ] {
+            config.sink.librdkafka_options =
+                std::iter::once((key.to_string(), "60000".to_string())).collect();
+            assert_eq!(
+                delivery_timeout(&config).as_deref(),
+                kept,
+                "{key}: an explicit librdkafka setting is the operator's"
+            );
+        }
     }
 
     use std::time::Duration;
@@ -1749,7 +1705,6 @@ mod tests {
                     shutdown.clone(),
                     None,
                     "out".to_string(),
-                    Arc::new(AtomicBool::new(false)),
                 );
                 let push = async {
                     // Each request is answered only once its records are released.
@@ -1840,7 +1795,6 @@ mod tests {
             shutdown.clone(),
             None,
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         );
         let watch = async {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

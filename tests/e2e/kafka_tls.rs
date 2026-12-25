@@ -17,13 +17,11 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dfe_transform_vrl::config::{SaslConfig, SinkConfig, SourceConfig, TlsConfig};
-use dfe_transform_vrl::kafka::{
-    build_consumer_config, build_producer_config, create_consumer, create_producer,
-};
-use scalo::transport::kafka::KafkaAdmin;
+use dfe_transform_vrl::kafka::{build_consumer_config, build_producer_config};
 use scalo::transport::kafka::test_support::{
     SCRAM_USER, TlsBroker, require_docker, scram_password, skip_or_fail,
 };
+use scalo::transport::kafka::{KafkaAdmin, KafkaTransport};
 use scalo::transport::{SendResult, TransportBase, TransportReceiver, TransportSender};
 
 use crate::common::SUITE;
@@ -77,7 +75,7 @@ async fn round_trip(broker: &TlsBroker, topic: &str) -> Result<(), String> {
         .await
         .map_err(|e| format!("create topic: {e}"))?;
 
-    let producer = create_producer(&producer_config)
+    let producer = KafkaTransport::sender(&producer_config)
         .await
         .map_err(|e| format!("producer: {e}"))?;
     let payload = format!("{{\"topic\":\"{topic}\"}}");
@@ -93,7 +91,7 @@ async fn round_trip(broker: &TlsBroker, topic: &str) -> Result<(), String> {
         }
     }
 
-    let consumer = create_consumer(&build_consumer_config(&source))
+    let consumer = KafkaTransport::receiver(&build_consumer_config(&source))
         .await
         .map_err(|e| format!("consumer: {e}"))?;
     let deadline = Instant::now() + ROUND_TRIP_WITHIN;

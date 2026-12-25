@@ -73,9 +73,14 @@ pub fn start_refresh_tasks(
                         let cols = key_columns.clone();
                         let sch = Arc::clone(&schema);
                         let metrics = Arc::clone(&m);
-                        let _ = tokio::task::spawn_blocking(move || {
+                        let started = std::time::Instant::now();
+                        let reload = tokio::task::spawn_blocking(move || {
                             reload_table(&reg, &name, &src, &cols, &sch, &metrics);
-                        }).await;
+                        });
+                        if let Err(e) = reload.await {
+                            error!(table = %table_name, error = %e, "enrichment refresh panicked, keeping existing data");
+                            m.record_enrichment_reload(&table_name, started.elapsed().as_secs_f64(), false);
+                        }
                     }
                 }
             }

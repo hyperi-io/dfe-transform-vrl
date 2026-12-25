@@ -97,7 +97,7 @@ impl ServiceApp for App {
         .map_err(|e| CliError::Service(e.to_string()))
     }
 
-    fn scaling_components(&self, _config: &Config) -> Vec<ScalingComponent> {
+    fn scaling_components(&self, config: &Config) -> Vec<ScalingComponent> {
         // Register this app's weighted KEDA components on the runtime's unified
         // `ScalingPressure` (the engine served at `/scaling/pressure`). The
         // pipeline's per-pod ticker drives `kafka_lag`. The worker-pool scaler
@@ -107,6 +107,10 @@ impl ServiceApp for App {
         // `metrics::spawn_memory_feed_task` on both transports. The lag
         // term is the dominant KEDA driver (consumer-group lag). The pool
         // saturation term reflects CPU-bound transform pressure.
+        if config.source.transport.is_direct() {
+            // No consumer, so no lag: the pool is the whole signal.
+            return vec![ScalingComponent::new("worker_pool_saturation", 1.0, 1.0)];
+        }
         vec![
             ScalingComponent::new("kafka_lag", 0.70, 100_000.0),
             ScalingComponent::new("worker_pool_saturation", 0.30, 1.0),
@@ -160,13 +164,12 @@ async fn run_transform_service(
         "starting dfe-transform-vrl"
     );
 
-    // The consumer group and the source name the topic naming resolves to.
+    // The source name the topic naming resolves to.
     let derived_source = crate::kafka::derive_dfe_source(&config.source);
-    let consumer_group = crate::kafka::derive_consumer_group(&config.source, &config.pipeline.name);
     info!(
         source_topics = ?config.source.topics,
         sink_topic = %config.sink.topic,
-        consumer_group = %consumer_group,
+        consumer_group = %config.source.group_id,
         dfe_source = ?derived_source.as_ref().map(scalo::KafkaSource::name),
         dfe_input_topic = ?derived_source.as_ref().map(scalo::KafkaSource::input_topic),
         dfe_output_topic = ?derived_source.as_ref().map(scalo::KafkaSource::output_topic),
@@ -309,6 +312,9 @@ async fn run_transform_service(
         if let Some(ref enrichment) = transform_metrics.enrichment {
             reg.attach_metrics(enrichment);
         }
+        for table in reg.tables() {
+            transform_metrics.set_enrichment_rows(table.name(), table.len());
+        }
         crate::enrichment::refresh::start_refresh_tasks(reg, &transform_metrics, &shutdown_token);
     }
 
@@ -335,9 +341,8 @@ async fn run_transform_service(
     // components this app registered via `scaling_components`, and already wired
     // it into the MetricsManager (served at `/scaling/pressure` to KEDA) and the
     // worker pool (which feeds `worker_pool_saturation`). The bus pipeline's
-    // per-pod ticker feeds the `kafka_lag` component + the outbound circuit
-    // latch, and the memory task below feeds the memory HARD gate on both
-    // transports. With `scaling.enabled = false` the engine still exists and
+    // per-pod ticker feeds the `kafka_lag` component, and the memory task below
+    // feeds the memory HARD gate on both transports. With `scaling.enabled = false` the engine still exists and
     // reports zero pressure.
     let scaling = runtime.scaling.clone();
 
@@ -397,6 +402,21 @@ mod tests {
         let mut owned: Vec<String> = vec!["dfe-transform-vrl".to_string()];
         owned.extend(args.iter().map(|s| (*s).to_string()));
         App::parse_from(owned)
+    }
+
+    #[test]
+    fn scaling_weighs_lag_only_where_a_consumer_has_it() {
+        use crate::config::Transport::{Bus, Direct};
+        let names = |transport| {
+            let mut config = Config::default();
+            config.source.transport = transport;
+            let components = parse(&["run"]).scaling_components(&config);
+            let total: f64 = components.iter().map(|c| c.weight).sum();
+            assert!((total - 1.0).abs() < 1e-9, "the weights reach 100: {total}");
+            components.into_iter().map(|c| c.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(Direct), ["worker_pool_saturation"]);
+        assert_eq!(names(Bus), ["kafka_lag", "worker_pool_saturation"]);
     }
 
     #[test]

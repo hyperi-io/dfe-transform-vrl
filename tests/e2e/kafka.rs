@@ -182,7 +182,6 @@ async fn round_trip(
                 shutdown,
                 None,
                 sink_topic,
-                Arc::new(AtomicBool::new(false)),
             )
             .await
         }
@@ -360,7 +359,6 @@ impl DlqRun {
                 shutdown,
                 None,
                 sink,
-                Arc::new(AtomicBool::new(false)),
             )
             .await
         });

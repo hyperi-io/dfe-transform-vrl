@@ -56,7 +56,7 @@ config:
 ---
 flowchart TB
     accTitle: L3 Components -- dfe-transform-vrl
-    accDescr: Records arrive from the stage in front, a Kafka land topic or a gRPC push. Inside dfe-transform-vrl the scalo batch engine hands each block to the process closure, which runs the program the VRL compiler built on scalo's worker pool. The produce sink sends the out-batch to the next stage, a Kafka load topic or a gRPC listener.
+    accDescr: Records arrive from the stage in front, a Kafka land topic or a gRPC push. Inside dfe-transform-vrl the scalo batch engine hands each block to the process closure, which runs the program the VRL compiler built on scalo's worker pool. The produce sink sends the out-batch to the next stage, a Kafka load topic or a gRPC listener. Dead letters go to a Kafka topic or files.
     upstream("<b>Source</b><br/><span>*_land topic or gRPC push</span>")
     subgraph APP["dfe-transform-vrl"]
         direction LR
@@ -77,8 +77,10 @@ flowchart TB
     end
     downstream("<b>Sink</b><br/><span>*_load topic or gRPC</span>")
     upstream -->|records| APP
+    dlq("<b>Dead letters</b><br/><span>Kafka topic or files</span>")
     APP -->|out-batch| downstream
-  class upstream,downstream bus
+    APP -->|failed records| dlq
+  class upstream,downstream,dlq bus
   class engine,compiler,pool,process,produce part
     %% merrow:begin
     classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
@@ -112,7 +114,7 @@ Source and sink transports are chosen apart, so Kafka in and gRPC out is valid, 
 
 ## Components
 
-The parts of Figure 1. The batch engine is scalo's `BatchEngine::pipeline`.
+The batch engine is scalo's `BatchEngine::pipeline`.
 
 | Part | Role | Page |
 |---|---|---|
@@ -156,13 +158,11 @@ The Push port opens when `config.source.transport` is `direct` or `grpc`. A prog
 
 **Operations.** Health and metrics answer on 9090. A transform with no topics or no program starts Ready and idle, with `pipeline_idle` at 1, so it can be deployed before its program exists. A Kafka transport is unhealthy until a broker has accepted it, so a pod that can't reach Kafka from the start isn't Ready. With `source.statistics_interval_ms: 0` the consumer isn't waited on.
 
-**Performance.** JSON parses with SIMD in sonic-rs. The consumer prefetch and producer queue are bounded by `source.max_buffer_bytes` and `sink.max_buffer_bytes`. Compilation scales with the program, and below the memory floor the start stops with the numbers, not killed mid-compile.
+**Performance.** JSON parses with SIMD in sonic-rs. The consumer prefetch and producer queue are bounded by `source.max_buffer_bytes` and `sink.max_buffer_bytes`. Compilation scales with the program, and below the memory floor the service stops at start and names the numbers.
 
 ## Why it's built this way
 
 **VRL in process, not Vector.** Vector's buffers have no memory cap of their own, so a pod limit has to cover the worst case Vector might reach. A pipeline that needs `lua`, `aggregate`, `dedupe`, `throttle` or `sample` uses [dfe-transform-vector](https://github.com/hyperi-io/dfe-transform-vector), which keeps the subprocess and pays for it.
-
-The two DFE transforms that run VRL, side by side:
 
 | Aspect | dfe-transform-vrl | dfe-transform-vector |
 |---|---|---|
@@ -175,11 +175,11 @@ The two DFE transforms that run VRL, side by side:
 | At startup | Compiles VRL | Spawns Vector |
 | Crash recovery | Restart binary | Vector restarts with backoff |
 
-**Compile once.** The program is immutable for the process lifetime. The set of tables and functions is fixed when it compiles, and a roll is the one way to change either. A table's rows can [reload](internals.md#interfaces).
+**Compile once.** The program is immutable for the process lifetime. The set of tables and functions is fixed when it compiles, and a roll is the one way to change either. The rows of any table but an MMDB one can [reload](internals.md#interfaces).
 
 **scalo owns the loop.** The batch engine, governor and Kafka transport are scalo's, so this crate has no loop of its own.
 
-**JSON as the one format.** MessagePack was dropped in DFE 2.2. A record that isn't JSON is dead-lettered and counted, never redelivered.
+**JSON as the one format.** MessagePack was dropped in DFE 2.2. A record that isn't JSON is dead-lettered and counted. It isn't redelivered.
 
 ## Diagram map
 

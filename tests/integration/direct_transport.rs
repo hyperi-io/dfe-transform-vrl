@@ -170,7 +170,6 @@ async fn start_transform(
                 shutdown,
                 None,
                 "orders_load".to_string(),
-                Arc::new(AtomicBool::new(false)),
             )
             .await
         }
@@ -236,7 +235,6 @@ async fn a_batch_pushed_over_grpc_comes_out_the_grpc_sink_transformed() {
             pipeline_shutdown,
             None,
             "orders_load".to_string(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await
     });

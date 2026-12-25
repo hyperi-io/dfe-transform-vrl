@@ -159,7 +159,6 @@ async fn test_pipeline_passes_json_through_identity_vrl() {
             shutdown,
             None,
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await
     });
@@ -210,7 +209,6 @@ async fn test_pipeline_transforms_events_with_vrl_mutation() {
             shutdown,
             None,
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await
     });
@@ -258,7 +256,6 @@ async fn test_pipeline_vrl_abort_drops_message() {
             shutdown,
             None,
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await
     });
@@ -311,7 +308,6 @@ async fn test_pipeline_skips_malformed_json_but_continues() {
             shutdown,
             None,
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await
     });
@@ -363,7 +359,6 @@ async fn test_pipeline_vrl_runtime_error_skips_event() {
             shutdown,
             None,
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await
     });
@@ -428,7 +423,6 @@ async fn test_pipeline_large_batch_of_mixed_events() {
             shutdown,
             None,
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await
     });
@@ -486,7 +480,6 @@ async fn test_pipeline_refuses_a_messagepack_record() {
             shutdown,
             None,
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await
     });
@@ -553,7 +546,6 @@ async fn test_pipeline_shutdown_stops_loop_promptly() {
             shutdown,
             None,
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await
     });
@@ -602,7 +594,6 @@ async fn test_pipeline_routes_to_sink_topic() {
             shutdown,
             None,
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await
     });
@@ -654,7 +645,6 @@ async fn test_pipeline_empty_source_idles_quietly() {
             shutdown,
             None,
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await
     });
@@ -704,7 +694,6 @@ async fn test_pipeline_stress_1000_events() {
             shutdown,
             None,
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await
     });
@@ -780,7 +769,6 @@ async fn test_pipeline_with_worker_pool_parallel_processing() {
             shutdown,
             Some(pool),
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await
     });
@@ -844,7 +832,6 @@ async fn test_pipeline_burst_drains_with_concurrent_reader() {
             shutdown_pipeline,
             None,
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await
     });
@@ -904,7 +891,6 @@ async fn test_pipeline_with_real_metrics_recorder() {
             shutdown,
             None,
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await
     });
@@ -953,7 +939,6 @@ async fn a_record_the_sink_refuses_for_good_goes_to_the_dlq() {
             shutdown,
             None,
             "out".to_string(),
-            Arc::new(AtomicBool::new(false)),
         )
         .await
     });

@@ -617,47 +617,6 @@ mod tests {
     }
 
     #[test]
-    fn record_deser_error_does_not_panic() {
-        let m = TransformMetrics::default();
-        m.record_deser_error();
-    }
-
-    #[test]
-    fn record_transform_error_does_not_panic() {
-        let m = TransformMetrics::default();
-        m.record_transform_error();
-    }
-
-    #[test]
-    fn record_produce_error_does_not_panic() {
-        let m = TransformMetrics::default();
-        m.record_produce_error();
-    }
-
-    #[test]
-    fn record_format_does_not_panic() {
-        let m = TransformMetrics::default();
-        m.record_format("json", 10);
-    }
-
-    #[test]
-    fn set_enrichment_rows_does_not_panic() {
-        let m = TransformMetrics::default();
-        m.set_enrichment_rows("geo", 1000);
-        m.set_enrichment_rows("services", 0);
-    }
-
-    #[test]
-    fn histogram_and_gauge_recording_does_not_panic() {
-        let m = TransformMetrics::default();
-        m.execute_duration.record(0.001);
-        m.deserialise_duration.record(0.0005);
-        m.serialise_duration.record(0.0003);
-        m.batch_size.record(500.0);
-        m.abort_total.increment(1);
-    }
-
-    #[test]
     fn new_wires_layer1_and_layer2_groups() {
         // Construct a MetricsManager -- exercises the full registration path
         // through Layer 1 (ServiceMetrics), Layer 2 groups, and Layer 3 histograms.

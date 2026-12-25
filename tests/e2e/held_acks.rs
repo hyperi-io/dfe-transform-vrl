@@ -141,7 +141,6 @@ impl Transform {
                     shutdown,
                     None,
                     SINK_TOPIC.to_string(),
-                    Arc::new(AtomicBool::new(false)),
                 )
                 .await
             }
