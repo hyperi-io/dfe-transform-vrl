@@ -333,18 +333,13 @@ impl TableData {
         }
     }
 
-    /// Number of records in the table (approximate for MMDB).
-    pub fn len(&self) -> usize {
+    /// Rows in the table, or `None` for an MMDB, which holds no count.
+    pub fn row_count(&self) -> Option<usize> {
         match self {
-            Self::HashMap(swap) => swap.load().exact().values().map(Vec::len).sum(),
+            Self::HashMap(swap) => Some(swap.load().exact().values().map(Vec::len).sum()),
             #[cfg(feature = "enrichment-mmdb")]
-            Self::Mmdb(_) => 0, // MMDB has no simple record count API
+            Self::Mmdb(_) => None,
         }
-    }
-
-    /// Returns `true` if the table contains no records.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 
@@ -532,14 +527,9 @@ impl EnrichmentTable {
         &self.name
     }
 
-    /// Number of records in the table.
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    /// Returns `true` if the table contains no records.
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
+    /// Rows in the table, or `None` for an MMDB, which holds no count.
+    pub fn row_count(&self) -> Option<usize> {
+        self.data.row_count()
     }
 
     /// Key columns used for composite lookup keys.
@@ -632,7 +622,7 @@ impl std::fmt::Debug for EnrichmentTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EnrichmentTable")
             .field("name", &self.name)
-            .field("len", &self.len())
+            .field("rows", &self.row_count())
             .finish_non_exhaustive()
     }
 }
@@ -1140,8 +1130,7 @@ mod tests {
     #[test]
     fn table_len_empty() {
         let table = make_hashmap_table("t", vec!["k".to_string()], vec![]);
-        assert_eq!(table.len(), 0);
-        assert!(table.is_empty());
+        assert_eq!(table.row_count(), Some(0));
     }
 
     #[test]
@@ -1151,13 +1140,12 @@ mod tests {
             make_row(&[("country", bytes_value("US"))]),
         ];
         let table = make_hashmap_table("t", vec!["country".to_string()], rows);
-        assert_eq!(table.len(), 2);
-        assert!(!table.is_empty());
+        assert_eq!(table.row_count(), Some(2));
     }
 
     #[test]
     fn table_len_counts_rows_not_keys() {
-        // Two rows share a key value. Both are kept, so len is 2.
+        // Two rows share a key value. Both are kept, so the count is 2.
         let rows = vec![
             make_row(&[
                 ("abbr", bytes_value("CST")),
@@ -1169,7 +1157,7 @@ mod tests {
             ]),
         ];
         let table = make_hashmap_table("tz", vec!["abbr".to_string()], rows);
-        assert_eq!(table.len(), 2);
+        assert_eq!(table.row_count(), Some(2));
     }
 
     // -----------------------------------------------------------------------
@@ -1617,7 +1605,7 @@ mod tests {
             find(&table, &eq(&[("k", bytes_value("old"))])),
             [] as [ObjectMap; 0]
         );
-        assert_eq!(table.len(), 0);
+        assert_eq!(table.row_count(), Some(0));
     }
 
     #[test]

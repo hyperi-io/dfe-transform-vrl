@@ -83,6 +83,19 @@ impl Harness {
             .collect()
     }
 
+    /// Read the sink until `want` payloads are in or 10 s pass, then once
+    /// more so an extra payload shows.
+    async fn collect(&self, want: usize) -> Vec<Vec<u8>> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut out = Vec::new();
+        while out.len() < want && tokio::time::Instant::now() < deadline {
+            out.extend(self.drain_sink(1_000).await);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        out.extend(self.drain_sink(1_000).await);
+        out
+    }
+
     /// Stop the pipeline.
     fn shutdown(&self) {
         self.shutdown.cancel();
@@ -163,11 +176,7 @@ async fn test_pipeline_passes_json_through_identity_vrl() {
         .await
     });
 
-    // Let it process
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    // Drain the sink
-    let out = h.drain_sink(10).await;
+    let out = h.collect(2).await;
     h.shutdown();
     pipeline.await.unwrap().unwrap();
 
@@ -213,8 +222,7 @@ async fn test_pipeline_transforms_events_with_vrl_mutation() {
         .await
     });
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let out = h.drain_sink(10).await;
+    let out = h.collect(2).await;
     h.shutdown();
     pipeline.await.unwrap().unwrap();
 
@@ -260,8 +268,7 @@ async fn test_pipeline_vrl_abort_drops_message() {
         .await
     });
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let out = h.drain_sink(10).await;
+    let out = h.collect(2).await;
     h.shutdown();
     pipeline.await.unwrap().unwrap();
 
@@ -312,8 +319,7 @@ async fn test_pipeline_skips_malformed_json_but_continues() {
         .await
     });
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let out = h.drain_sink(10).await;
+    let out = h.collect(2).await;
     h.shutdown();
     pipeline.await.unwrap().unwrap();
     dlq.shutdown().await.unwrap();
@@ -363,8 +369,7 @@ async fn test_pipeline_vrl_runtime_error_skips_event() {
         .await
     });
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let out = h.drain_sink(10).await;
+    let out = h.collect(2).await;
     h.shutdown();
     pipeline.await.unwrap().unwrap();
     dlq.shutdown().await.unwrap();
@@ -427,8 +432,7 @@ async fn test_pipeline_large_batch_of_mixed_events() {
         .await
     });
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let out = h.drain_sink(200).await;
+    let out = h.collect(50).await;
     h.shutdown();
     pipeline.await.unwrap().unwrap();
     dlq.shutdown().await.unwrap();
@@ -484,8 +488,7 @@ async fn test_pipeline_refuses_a_messagepack_record() {
         .await
     });
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let out = h.drain_sink(10).await;
+    let out = h.collect(2).await;
     h.shutdown();
     pipeline
         .await
@@ -598,23 +601,24 @@ async fn test_pipeline_routes_to_sink_topic() {
         .await
     });
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let batch = h
-        .sink
-        .recv(10)
-        .await
-        .unwrap_or_else(|_| scalo::transport::WorkBatch::empty());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut records = Vec::new();
+    while records.len() < 2 && tokio::time::Instant::now() < deadline {
+        if let Ok(batch) = h.sink.recv(10).await {
+            records.extend(batch.records);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     h.shutdown();
     pipeline.await.unwrap().unwrap();
 
-    assert_eq!(batch.records.len(), 2);
+    assert_eq!(records.len(), 2);
     // Every record routes to the sink topic.
-    for record in &batch.records {
+    for record in &records {
         assert_eq!(record.key.as_deref(), Some("out"));
     }
     // The org_ids survive in the payload (just not as the routing key).
-    let all = batch
-        .records
+    let all = records
         .iter()
         .map(|r| String::from_utf8_lossy(&r.payload).to_string())
         .collect::<Vec<_>>()
@@ -698,19 +702,7 @@ async fn test_pipeline_stress_1000_events() {
         .await
     });
 
-    // Give it time to drain 1000 events
-    tokio::time::sleep(Duration::from_secs(2)).await;
-
-    // Drain in multiple passes.
-    let mut all_out = Vec::new();
-    for _ in 0..15 {
-        let batch = h.drain_sink(200).await;
-        if batch.is_empty() {
-            break;
-        }
-        all_out.extend(batch);
-    }
-
+    let all_out = h.collect(1_000).await;
     h.shutdown();
     pipeline.await.unwrap().unwrap();
 
@@ -773,8 +765,7 @@ async fn test_pipeline_with_worker_pool_parallel_processing() {
         .await
     });
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let out = h.drain_sink(100).await;
+    let out = h.collect(50).await;
     h.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), pipeline).await;
 
@@ -790,73 +781,69 @@ async fn test_pipeline_with_worker_pool_parallel_processing() {
 }
 
 #[tokio::test]
-async fn test_pipeline_burst_drains_with_concurrent_reader() {
-    // A burst into the source drains to the sink while a consumer reads it
-    // concurrently. (The old per-record backpressure-retry loop was deleted;
-    // a saturated sink is now a terminal ack-barrier error, so this exercises
-    // the happy burst path with a draining consumer rather than a retry.)
-    let cfg = MemoryConfig {
-        buffer_size: 1000,
-        recv_timeout_ms: 10,
-        ..MemoryConfig::default()
+async fn a_full_sink_holds_the_block_until_the_reader_makes_room() {
+    // The sink holds one block, and starts part full, so the first send of the
+    // block is short of room.
+    let source = Arc::new(
+        MemoryTransport::new(&MemoryConfig {
+            buffer_size: 1_000,
+            recv_timeout_ms: 10,
+            ..MemoryConfig::default()
+        })
+        .expect("memory transport"),
+    );
+    let sink = Arc::new(
+        MemoryTransport::new(&MemoryConfig {
+            buffer_size: 20,
+            recv_timeout_ms: 10,
+            ..MemoryConfig::default()
+        })
+        .expect("memory transport"),
+    );
+    let h = Harness {
+        source,
+        sink,
+        shutdown: CancellationToken::new(),
     };
-    let source = Arc::new(MemoryTransport::new(&cfg).expect("memory transport"));
-    let sink = Arc::new(MemoryTransport::new(&cfg).expect("memory transport"));
-
-    let shutdown = CancellationToken::new();
-
-    // Send a burst
+    for _ in 0..5 {
+        let filled = h.sink.send("", Bytes::from_static(b"earlier")).await;
+        assert!(matches!(filled, scalo::transport::SendResult::Ok));
+    }
     for i in 0..20 {
-        let _ = source
-            .send("", Bytes::from(format!(r#"{{"id":"b{i}"}}"#).into_bytes()))
-            .await;
+        h.send_json(&format!(r#"{{"id":"b{i}"}}"#)).await;
     }
 
-    let prog = compile_program(".");
-    let sink_reader = Arc::clone(&sink);
-
-    let source_pipeline = Arc::clone(&source);
-    let sink_pipeline = Arc::clone(&sink);
-    let shutdown_pipeline = shutdown.clone();
+    let source = Arc::clone(&h.source);
+    let sink = Arc::clone(&h.sink);
+    let shutdown = h.shutdown.clone();
     let eng = engine();
     let pipeline = tokio::spawn(async move {
-        let metrics = Arc::new(TransformMetrics::default());
-        let ready = Arc::new(AtomicBool::new(false));
         run_governed_pipeline(
             &eng,
-            &*source_pipeline,
-            &*sink_pipeline,
-            prog,
-            &metrics,
-            ready,
-            shutdown_pipeline,
+            &*source,
+            &*sink,
+            compile_program("."),
+            &Arc::new(TransformMetrics::default()),
+            Arc::new(AtomicBool::new(false)),
+            shutdown,
             None,
             "out".to_string(),
         )
         .await
     });
 
-    // Continuously drain the sink.
-    let mut collected = 0;
-    for _ in 0..30 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let batch = sink_reader
-            .recv(10)
-            .await
-            .unwrap_or_else(|_| scalo::transport::WorkBatch::empty());
-        collected += batch.records.len();
-        if collected >= 20 {
-            break;
-        }
+    // A resend after a full sink may repeat a payload, never lose one.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut seen = std::collections::BTreeSet::new();
+    while seen.len() < 21 && tokio::time::Instant::now() < deadline {
+        seen.extend(h.drain_sink(10).await);
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    h.shutdown();
+    pipeline.await.unwrap().unwrap();
 
-    shutdown.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(2), pipeline).await;
-
-    assert!(
-        collected > 0,
-        "should deliver some events through the burst, got {collected}"
-    );
+    seen.remove(b"earlier".as_slice());
+    assert_eq!(seen.len(), 20, "a block sent into a full sink lost records");
 }
 
 #[tokio::test]
@@ -895,8 +882,7 @@ async fn test_pipeline_with_real_metrics_recorder() {
         .await
     });
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let out = h.drain_sink(10).await;
+    let out = h.collect(5).await;
     h.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), pipeline).await;
 

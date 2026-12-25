@@ -85,7 +85,8 @@ pipeline:
 #   max_buffer_bytes: 67108864         # 64 MiB producer buffer
 #   # Producer delivery timeout. Capped at 15000 while a direct source holds
 #   # its acknowledgements, so the report lands inside the 18 s hold. Set
-#   # librdkafka_options message.timeout.ms to override the cap.
+#   # message.timeout.ms or delivery.timeout.ms in librdkafka_options to
+#   # override the cap.
 #   message_timeout_ms: 300000
 #   sasl:
 #     enabled: true

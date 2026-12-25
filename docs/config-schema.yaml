@@ -721,7 +721,8 @@ $defs:
         description: |-
           Producer delivery timeout (ms). Capped at 15 s while a direct source
           holds its acknowledgements, so a report arrives inside the hold;
-          `librdkafka_options.message.timeout.ms` overrides the cap.
+          `message.timeout.ms` or `delivery.timeout.ms` in `librdkafka_options`
+          overrides the cap.
         type: integer
         format: uint32
         minimum: 0

@@ -213,15 +213,18 @@ impl TransformMetrics {
         .increment(count);
     }
 
-    /// Set enrichment table row count for a specific table.
+    /// Set a table's row count. A table that can't count its rows publishes
+    /// no series, because 0 reads as an empty table.
     #[inline]
     #[allow(clippy::cast_precision_loss)]
-    pub fn set_enrichment_rows(&self, table: &str, rows: usize) {
-        metrics::gauge!(
-            "enrichment_table_rows",
-            "table" => table.to_string()
-        )
-        .set(rows as f64);
+    pub fn set_enrichment_rows(&self, table: &str, rows: Option<usize>) {
+        if let Some(rows) = rows {
+            metrics::gauge!(
+                "enrichment_table_rows",
+                "table" => table.to_string()
+            )
+            .set(rows as f64);
+        }
     }
 
     /// Record an enrichment table reload attempt (success or failure).
@@ -642,23 +645,33 @@ mod tests {
     }
 
     #[test]
-    fn enrichment_reload_records_success_and_failure() {
-        let manager = MetricsManager::new("test_reload_metrics");
-        let m = TransformMetrics::new(&manager, "0.1.0", "def5678");
-
-        // Exercises the timestamp-recording branch (success path)
-        m.record_enrichment_reload("table_a", 0.042, true);
-        // Exercises the failure branch
-        m.record_enrichment_reload("table_b", 0.999, false);
+    fn an_enrichment_reload_counts_by_table_and_result() {
+        let capture = Capture::default();
+        metrics::with_local_recorder(&capture, || {
+            let m = TransformMetrics::default();
+            m.record_enrichment_reload("geo", 0.042, true);
+            m.record_enrichment_reload("services", 0.999, false);
+        });
+        for (table, result) in [("geo", "success"), ("services", "error")] {
+            assert_eq!(
+                capture.counter(
+                    "enrichment_reload_total",
+                    &[("table", table), ("result", result)]
+                ),
+                Some(1),
+                "{table}"
+            );
+        }
     }
 
     #[test]
-    fn set_enrichment_rows_covers_gauge_label_path() {
-        let manager = MetricsManager::new("test_set_rows");
-        let m = TransformMetrics::new(&manager, "0.1.0", "aaaa");
-        m.set_enrichment_rows("geo", 10_000);
-        m.set_enrichment_rows("services", 50);
-        m.set_enrichment_rows("empty", 0);
+    fn a_table_with_no_row_count_publishes_no_rows_series() {
+        let m = TransformMetrics::default();
+        for (rows, want) in [(None, None), (Some(50), Some(50.0))] {
+            let capture = Capture::default();
+            metrics::with_local_recorder(&capture, || m.set_enrichment_rows("geo", rows));
+            assert_eq!(capture.gauge("enrichment_table_rows"), want);
+        }
     }
 
     #[test]
@@ -687,18 +700,14 @@ mod tests {
     }
 
     #[test]
-    fn stage_error_counters_all_three_stages() {
-        let manager = MetricsManager::new("test_stage_errors");
-        let m = TransformMetrics::new(&manager, "0.1.0", "bbbb");
-        m.record_deser_error();
-        m.record_transform_error();
-        m.record_produce_error();
-    }
-
-    #[test]
-    fn record_format_counts_json() {
-        let manager = MetricsManager::new("test_formats");
-        let m = TransformMetrics::new(&manager, "0.1.0", "cccc");
-        m.record_format("json", 100);
+    fn records_count_by_format() {
+        let capture = Capture::default();
+        metrics::with_local_recorder(&capture, || {
+            TransformMetrics::default().record_format("json", 100);
+        });
+        assert_eq!(
+            capture.counter("records_format_total", &[("format", "json")]),
+            Some(100)
+        );
     }
 }

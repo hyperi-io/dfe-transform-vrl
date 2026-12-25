@@ -92,8 +92,13 @@ pub fn build_producer_config(sink: &config::SinkConfig, pipeline_name: &str) -> 
     );
 
     // librdkafka reads both names as one setting, so the operator's wins alone.
-    if sink.librdkafka_options.contains_key("delivery.timeout.ms") {
-        overrides.remove("message.timeout.ms");
+    for (ours, alias) in [
+        ("message.timeout.ms", "delivery.timeout.ms"),
+        ("compression.type", "compression.codec"),
+    ] {
+        if sink.librdkafka_options.contains_key(alias) {
+            overrides.remove(ours);
+        }
     }
     for (k, v) in &sink.librdkafka_options {
         overrides.insert(k.clone(), v.clone());
@@ -522,15 +527,20 @@ mod tests {
     }
 
     #[test]
-    fn test_build_producer_config_custom_librdkafka() {
-        let mut sink = default_sink();
-        sink.librdkafka_options
-            .insert("linger.ms".into(), "5".into());
-        let config = build_producer_config(&sink, "p");
-        assert_eq!(
-            config.librdkafka_overrides.get("linger.ms"),
-            Some(&"5".to_string())
-        );
+    fn a_librdkafka_option_replaces_ours_under_either_name() {
+        for (key, value, ours) in [
+            ("linger.ms", "5", None),
+            ("compression.codec", "lz4", Some("compression.type")),
+            ("delivery.timeout.ms", "60000", Some("message.timeout.ms")),
+        ] {
+            let mut sink = default_sink();
+            sink.librdkafka_options.insert(key.into(), value.into());
+            let overrides = build_producer_config(&sink, "p").librdkafka_overrides;
+            assert_eq!(overrides.get(key).map(String::as_str), Some(value));
+            if let Some(ours) = ours {
+                assert_eq!(overrides.get(ours), None, "{key} and {ours} both set");
+            }
+        }
     }
 
     #[test]

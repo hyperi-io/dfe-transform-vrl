@@ -8,7 +8,7 @@
 
 //! Configuration validation.
 
-use scalo::dlq::DlqMode;
+use scalo::dlq::{DlqMode, DlqRouting};
 
 use crate::Result;
 use crate::config::loader::{
@@ -128,6 +128,34 @@ fn validate_dlq(config: &Config) -> Result<()> {
              transport on the bus"
                 .into(),
         ));
+    }
+    if dlq.enabled && kafka && dlq.mode != DlqMode::FileOnly {
+        return refuse_a_dlq_topic_we_read(config);
+    }
+    Ok(())
+}
+
+/// Refuse a DLQ topic that is also a source topic: a dead letter read back
+/// fails again, inside a larger one each time.
+fn refuse_a_dlq_topic_we_read(config: &Config) -> Result<()> {
+    if config.source.transport.is_direct() {
+        return Ok(());
+    }
+    let kafka = &config.dlq.kafka;
+    let sources = &config.source.topics;
+    let topics: Vec<String> = match kafka.routing {
+        DlqRouting::Common => vec![kafka.resolved_common_topic(crate::pipeline::SERVICE)],
+        DlqRouting::PerTable => sources
+            .iter()
+            .chain([&config.sink.topic])
+            .map(|topic| format!("{topic}{}", kafka.topic_suffix))
+            .collect(),
+    };
+    if let Some(topic) = topics.iter().find(|topic| sources.contains(topic)) {
+        return Err(crate::Error::Validation(format!(
+            "dlq.kafka writes to {topic}, which source.topics reads: name a topic \
+             of its own"
+        )));
     }
     Ok(())
 }
@@ -577,6 +605,29 @@ mod tests {
                 config.validate().is_ok(),
                 "a disabled DLQ needs none: {case:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_dlq_topic_the_source_reads_is_refused() {
+        let own = minimal_config().source.topics[0].clone();
+        for (routing, common, suffix, accepted) in [
+            (DlqRouting::Common, Some("errors"), ".dlq", true),
+            (DlqRouting::Common, Some(own.as_str()), ".dlq", false),
+            (DlqRouting::PerTable, None, ".dlq", true),
+            (DlqRouting::PerTable, None, "", false),
+        ] {
+            let mut config = minimal_config();
+            config.dlq.kafka.routing = routing;
+            config.dlq.kafka.common_topic = common.map(str::to_string);
+            config.dlq.kafka.topic_suffix = suffix.to_string();
+            assert_eq!(
+                config.validate().is_ok(),
+                accepted,
+                "{routing:?} {common:?} {suffix:?}"
+            );
+            config.dlq.mode = DlqMode::FileOnly;
+            assert!(config.validate().is_ok(), "files name no topic");
         }
     }
 

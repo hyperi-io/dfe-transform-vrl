@@ -214,7 +214,7 @@ async fn run_transform_service(
         for table in registry.tables() {
             debug!(
                 table = %table.name(),
-                rows = table.len(),
+                rows = table.row_count(),
                 "enrichment table loaded"
             );
         }
@@ -313,7 +313,7 @@ async fn run_transform_service(
             reg.attach_metrics(enrichment);
         }
         for table in reg.tables() {
-            transform_metrics.set_enrichment_rows(table.name(), table.len());
+            transform_metrics.set_enrichment_rows(table.name(), table.row_count());
         }
         crate::enrichment::refresh::start_refresh_tasks(reg, &transform_metrics, &shutdown_token);
     }

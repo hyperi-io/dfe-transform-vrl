@@ -309,10 +309,11 @@ pub async fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> cr
         dlq.write_confirmed(Vec::new())
             .await
             .map_err(|e| refuse(e.to_string()))?;
-        std::fs::OpenOptions::new()
+        tokio::fs::OpenOptions::new()
             .append(true)
             .create(true)
             .open(dir.join("dlq.ndjson"))
+            .await
             .map_err(|e| refuse(e.to_string()))?;
     }
     if !dlq_config.enabled {
@@ -326,7 +327,7 @@ pub async fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> cr
 }
 
 /// The directory the file DLQ keeps under `dlq.file.path`.
-const SERVICE: &str = "dfe-transform-vrl";
+pub(crate) const SERVICE: &str = "dfe-transform-vrl";
 
 /// Whether files are the DLQ's one backend, so a start check waits on no broker.
 fn files_alone(dlq: &DlqConfig) -> bool {
@@ -440,7 +441,8 @@ pub async fn build_sender(config: &Config) -> crate::Result<AnySender> {
 /// While a direct source holds its acknowledgements, a delivery report that
 /// comes after the hold is spent is a duplicate in waiting: the sender was
 /// already told to retry. So `message.timeout.ms` is capped at
-/// [`next_hop_send_timeout_ms`], unless `sink.librdkafka_options` sets it.
+/// [`next_hop_send_timeout_ms`], unless `sink.librdkafka_options` sets it
+/// under either of its names.
 fn producer_config(config: &Config) -> KafkaConfig {
     let mut producer = kafka::build_producer_config(&config.sink, &config.pipeline.name);
     let holds = config.source.transport.is_direct() && config.source.acknowledgements.enabled;
@@ -1542,6 +1544,11 @@ mod tests {
                 delivery_timeout(&config).as_deref(),
                 kept,
                 "{key}: an explicit librdkafka setting is the operator's"
+            );
+            assert_eq!(
+                producer_config(&config).librdkafka_overrides[key],
+                "60000",
+                "{key}"
             );
         }
     }

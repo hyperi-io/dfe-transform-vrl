@@ -176,7 +176,7 @@ pub(crate) fn union_columns(seen: &mut Vec<KeyString>, row: &ObjectMap) {
 /// Dispatch to the correct loader based on source config.
 ///
 /// Used by both `EnrichmentRegistry::load()` (startup) and the refresh loop.
-/// STIX and MMDB are handled separately (STIX is async, MMDB uses `TableData::Mmdb`).
+/// An MMDB table is loaded elsewhere, as `TableData::Mmdb`.
 ///
 /// # Errors
 ///

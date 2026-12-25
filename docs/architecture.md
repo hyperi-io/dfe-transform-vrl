@@ -158,7 +158,7 @@ The Push port opens when `config.source.transport` is `direct` or `grpc`. A prog
 
 **Operations.** Health and metrics answer on 9090. A transform with no topics or no program starts Ready and idle, with `pipeline_idle` at 1, so it can be deployed before its program exists. A Kafka transport is unhealthy until a broker has accepted it, so a pod that can't reach Kafka from the start isn't Ready. With `source.statistics_interval_ms: 0` the consumer isn't waited on.
 
-**Performance.** JSON parses with SIMD in sonic-rs. The consumer prefetch and producer queue are bounded by `source.max_buffer_bytes` and `sink.max_buffer_bytes`. Compilation scales with the program, and below the memory floor the service stops at start and names the numbers.
+**Performance.** JSON parses with SIMD in sonic-rs. The consumer prefetch and producer queue are bounded by `source.max_buffer_bytes` and `sink.max_buffer_bytes`. Compilation memory scales with the program. Below the memory floor the service stops at start and logs the program size, the limit and the floor.
 
 ## Why it's built this way
 
@@ -179,7 +179,7 @@ The Push port opens when `config.source.transport` is `direct` or `grpc`. A prog
 
 **scalo owns the loop.** The batch engine, governor and Kafka transport are scalo's, so this crate has no loop of its own.
 
-**JSON as the one format.** MessagePack was dropped in DFE 2.2. A record that isn't JSON is dead-lettered and counted. It isn't redelivered.
+**JSON as the one format.** MessagePack was dropped in DFE 2.2. A record that isn't JSON is dead-lettered and counted.
 
 ## Diagram map
 
