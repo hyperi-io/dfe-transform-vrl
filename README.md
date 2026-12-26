@@ -14,7 +14,7 @@ Runs your VRL transforms over a DFE deployment's event stream, in-process.
 - The host, network, file and decompression functions (`get_env_var`, `get_hostname`, `http_request`, `dns_lookup`, `reverse_dns`, `parse_proto`, `encode_proto`, `validate_json_schema`, `decode_gzip`, `decode_zlib`, `decode_zstd`, `decode_lz4`, `decode_snappy`) and the file arguments `parse_etld`'s `psl` and `parse_groks`' `alias_sources` do not compile, so a transform cannot read the host's environment or files, reach the network, or inflate a record without a bound.
 - Built on [scalo](https://github.com/hyperi-io/scalo-rs), so config, logs, metrics, health probes and scaling signals work the way they do in every DFE Rust service.
 
-JSON is the one payload format. A record that is not JSON is dropped, counted in `records_error_total{stage="deserialise"}`, and not redelivered. For Vector's transforms beyond `remap`, use [dfe-transform-vector](https://github.com/hyperi-io/dfe-transform-vector).
+JSON is the one payload format. A record that isn't JSON goes to the dead-letter queue (on by default) with its reason. It is counted in `records_error_total{stage="deserialise"}`. For Vector's transforms beyond `remap`, use [dfe-transform-vector](https://github.com/hyperi-io/dfe-transform-vector).
 
 ## Quick start
 
