@@ -91,10 +91,14 @@ vrl = { version = ">=0.40.0, <0.41", default-features = false, features = [
 ] }
 # Reads a regex literal's shortest match, already in the tree through regex and grippo.
 regex-syntax = ">=0.8.12, <0.9"
+# Weighs a grok pattern's compiled form, already in the tree through regex and grippo.
+regex-automata = ">=0.4.19, <0.5"
 # For the `TimeZone::Named(Tz::UTC)` constant in the VRL runner. Same range as vrl so cargo unifies to one chrono-tz.
 chrono-tz = ">=0.10.4, <0.11"
 # `Value::Timestamp` is a `chrono::DateTime<Utc>`. Same range as vrl so cargo unifies to one chrono.
 chrono = ">=0.4.46, <0.5"
+# The bounded `format_number`. Same range as vrl so cargo unifies to one rust_decimal.
+rust_decimal = { version = ">=1.43.0, <2", default-features = false }
 
 # CLI. No `env` feature: scalo's cascade binds env vars.
 clap = { version = ">=4.6.10, <5", features = ["derive"] }
@@ -104,6 +108,10 @@ metrics = ">=0.24.6, <0.25"
 
 serde = { version = ">=1.0.229, <2", features = ["derive"] }
 serde_json = ">=1.0.157, <2"
+# The parser behind vrl's `parse_yaml`, for the bounded one. Same version as vrl so cargo unifies.
+serde_yaml_ng = ">=0.10.0, <0.11"
+# The line splitter behind vrl's `parse_influxdb`, for the bounded one.
+influxdb-line-protocol = ">=2.0.0, <3"
 sonic-rs = ">=0.5.12, <0.6"
 
 thiserror = ">=2.0.21, <3"

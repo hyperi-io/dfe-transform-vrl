@@ -44,6 +44,13 @@ pub fn outcome(program: &Program, v: &Value) -> Result<Value, String> {
     run_vrl(program, &mut record(v.clone())).map_err(|e| e.to_string())
 }
 
+/// What a program gives for a record, and the record it leaves.
+fn run(program: &Program, v: &Value) -> (Result<Value, String>, Value) {
+    let mut record = record(v.clone());
+    let given = run_vrl(program, &mut record).map_err(|e| e.to_string());
+    (given, record)
+}
+
 /// Counts of one program over many records, and the first differences.
 #[derive(Default)]
 pub struct Tally {
@@ -77,10 +84,10 @@ pub fn compare(source: &str, inputs: impl IntoIterator<Item = Value>) -> Tally {
     let fallbacks = grippo::fallbacks();
     let settled = grippo::settled();
     for v in inputs {
-        let want = outcome(&reference, &v);
-        let got = outcome(&ours, &v);
+        let want = run(&reference, &v);
+        let got = run(&ours, &v);
         let same = want == got;
-        match (is_error(&want), same) {
+        match (is_error(&want.0), same) {
             (false, true) => tally.values += 1,
             (true, true) => tally.errors += 1,
             (false, false) => {

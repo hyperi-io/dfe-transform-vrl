@@ -18,6 +18,8 @@
 //! perf stat -e instructions:u <that path> --bench 'kv/grippo' --measurement-time 2
 //! ```
 
+#![expect(clippy::panic, reason = "a bench stops on a broken fixture")]
+
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};

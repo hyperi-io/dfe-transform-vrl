@@ -126,7 +126,7 @@ const REASON_CAP: usize = 512;
 impl Input {
     /// This record as a dead letter, refused for `reason`.
     fn dead_letter(self, mut reason: String) -> FilteredDlqEntry {
-        reason.truncate(reason.floor_char_boundary(REASON_CAP));
+        cap_reason(&mut reason);
         FilteredDlqEntry {
             payload: self.payload.into(),
             key: self.key,
@@ -135,14 +135,61 @@ impl Input {
     }
 }
 
-/// Per-record deserialise outcome, with the record it came from.
-type DeserResult = Result<(Value, Input), (Input, String)>;
+/// Cut `text` to [`REASON_CAP`] and free the rest, since a batch holds it.
+fn cap_reason(text: &mut String) {
+    text.truncate(text.floor_char_boundary(REASON_CAP));
+    text.shrink_to_fit();
+}
 
-/// Per-record VRL outcome beside its record, abort and runtime error told
-/// apart by the [`crate::Error`] variant.
-type VrlOutcome = (Input, Result<Value, crate::Error>);
+/// [`run_vrl`], with a failure's message cut as soon as the record has run.
+fn run_capped(program: &Program, value: &mut Value) -> crate::Result<Value> {
+    run_vrl(program, value).map_err(|mut error| {
+        if let crate::Error::VrlRuntime(message) | crate::Error::VrlAbort(message) = &mut error {
+            cap_reason(message);
+        }
+        error
+    })
+}
+
+/// A payload at least this long runs with no other record of its block, since
+/// what one record takes while it runs grows with its payload.
+const ALONE_BYTES: usize = 64 << 10;
+
+/// `one` over a block's records, in their order: the short ones on the pool,
+/// then each long one by itself.
+fn run_block<T: Send>(
+    records: Vec<Input>,
+    worker_pool: Option<&Arc<AdaptiveWorkerPool>>,
+    one: impl Fn(Input) -> T + Send + Sync,
+) -> Vec<T> {
+    let Some(pool) = worker_pool else {
+        return records.into_iter().map(one).collect();
+    };
+    let is_long = |input: &Input| input.payload.len() >= ALONE_BYTES;
+    if !records.iter().any(is_long) {
+        return pool.map_owned(records, one);
+    }
+    let (long, short): (Vec<_>, Vec<_>) = records.into_iter().partition(is_long);
+    let indexed = |input: Input| (input.index, one(input));
+    let mut outcomes = pool.map_owned(short, indexed);
+    for input in long {
+        outcomes.extend(pool.map_owned(vec![input], indexed));
+    }
+    outcomes.sort_unstable_by_key(|(index, _)| *index);
+    outcomes.into_iter().map(|(_, outcome)| outcome).collect()
+}
+
+/// What became of one record.
+enum Outcome {
+    Sent(Record),
+    Aborted { index: usize, reason: String },
+    NotJson(Input, String),
+    Failed(Input, String),
+    NotSerialised(Input, String),
+}
 
 use crate::config::{Config, SinkConfig};
+use crate::engine::bounded::{MAX_VALUES, json_units};
 use crate::engine::runner::run_vrl;
 use crate::kafka;
 use crate::metrics::TransformMetrics;
@@ -784,10 +831,9 @@ fn split_dropped(records: &[Record]) -> (Vec<Record>, u64) {
 /// serialised. One a VRL `abort` drops is in neither, and each failure and
 /// abort is metered. Each surviving record's `key` is the sink topic, which the
 /// sender reads as the destination (scalo-rs#78). A direct sink can have none.
-#[allow(
-    clippy::too_many_lines,
+#[expect(
     clippy::cast_precision_loss,
-    clippy::option_if_let_else
+    reason = "a histogram takes a count as f64"
 )]
 fn transform_records(
     records: Vec<Record>,
@@ -815,9 +861,6 @@ fn transform_records(
     // Layer 3: app-specific
     transform_metrics.batch_size.record(batch_len as f64);
 
-    // Phase 1: parse JSON (CPU-bound) -- parallel via the pool. Each payload
-    // moves along with its event, so a later failure can dead-letter it.
-    let deser_start = Instant::now();
     let indexed: Vec<Input> = records
         .into_iter()
         .enumerate()
@@ -828,107 +871,112 @@ fn transform_records(
         })
         .collect();
 
-    let deser = |input: Input| -> DeserResult {
-        match deserialize_event(&input.payload) {
-            Ok(v) => Ok((v, input)),
-            Err(e) => Err((input, e.to_string())),
-        }
-    };
-    let deser_results: Vec<DeserResult> = match worker_pool {
-        Some(pool) => pool.map_owned(indexed, deser),
-        None => indexed.into_iter().map(deser).collect(),
-    };
-
-    // The error text can quote the record, so it is logged at debug only.
-    let mut events: Vec<(Value, Input)> = Vec::with_capacity(batch_len);
-    let mut dead = Vec::new();
-    for result in deser_results {
-        match result {
-            Ok(item) => events.push(item),
-            Err((input, e)) => {
-                if log_sampled(&DESER_ERRORS, 1000) {
-                    debug!(error = %e, total = DESER_ERRORS.load(Ordering::Relaxed), "deserialise failure (sampled 1/1000)");
-                }
-                transform_metrics.record_deser_error();
-                dead.push(input.dead_letter(e));
-            }
-        }
-    }
-    transform_metrics
-        .deserialise_duration
-        .record(deser_start.elapsed().as_secs_f64());
-    if !events.is_empty() {
-        transform_metrics.record_format("json", events.len() as u64);
-    }
-
-    // Phase 2: VRL transform (CPU-bound) -- parallel via the pool. Each event
-    // is moved into its closure and transformed in place, never copied.
-    let vrl_start = Instant::now();
-    let vrl = |(mut value, input): (Value, Input)| -> VrlOutcome {
-        let ran = run_vrl(program, &mut value);
-        (input, ran.map(|_| value))
-    };
-    let vrl_results: Vec<VrlOutcome> = match worker_pool {
-        Some(pool) => pool.map_owned(events, vrl),
-        None => events.into_iter().map(vrl).collect(),
-    };
-
-    let mut transformed: Vec<(Value, Input)> = Vec::with_capacity(vrl_results.len());
-    for result in vrl_results {
-        match result {
-            (input, Ok(value)) => transformed.push((value, input)),
-            (input, Err(crate::Error::VrlAbort(ref reason))) => {
-                debug!(reason = %reason, index = input.index, "event dropped by VRL abort");
-                transform_metrics.abort_total.increment(1);
-                if let Some(ref dfe) = transform_metrics.dfe {
-                    dfe.records_filtered(1);
-                }
-            }
-            (input, Err(e)) => {
-                if log_sampled(&VRL_ERRORS, 1000) {
-                    debug!(error = %e, total = VRL_ERRORS.load(Ordering::Relaxed), "VRL transform error (sampled 1/1000)");
-                }
-                trace!(stage = "vrl_transform", error = %e, index = input.index, "message error routing");
-                transform_metrics.record_transform_error();
-                dead.push(input.dead_letter(e.to_string()));
-            }
-        }
-    }
-    transform_metrics
-        .execute_duration
-        .record(vrl_start.elapsed().as_secs_f64());
-
-    // Phase 3: serialise the surviving events back to JSON and build the
-    // output records, each keyed by the sink topic where there is one.
+    // Each record is parsed, run and serialised in one step, so its values drop
+    // before the next one starts and a block holds only the output bytes.
     let destination = (!sink_topic.is_empty()).then_some(sink_topic);
-    let ser_start = Instant::now();
-    // Each event and its input are dropped as soon as its bytes are built.
-    let mut out_records: Vec<Record> = Vec::with_capacity(transformed.len());
-    for (value, input) in transformed {
-        match serialize_event(&value) {
-            Ok(serialized) => {
-                out_records.push(Record {
-                    payload: Bytes::from(serialized),
+    let one = |input: Input| -> (Outcome, [Duration; 3]) {
+        let mut took = [Duration::ZERO; 3];
+        let start = Instant::now();
+        let parsed = deserialize_event(&input.payload);
+        let read = Instant::now();
+        took[0] = read - start;
+        let mut value = match parsed {
+            Ok(value) => value,
+            Err(e) => return (Outcome::NotJson(input, e.to_string()), took),
+        };
+
+        // The program's own result goes at once, the event it wrote stays.
+        let ran = run_capped(program, &mut value).map(drop);
+        let executed = Instant::now();
+        took[1] = executed - read;
+        match ran {
+            Ok(()) => {}
+            Err(crate::Error::VrlAbort(reason)) => {
+                let index = input.index;
+                return (Outcome::Aborted { index, reason }, took);
+            }
+            Err(e) => return (Outcome::Failed(input, e.to_string()), took),
+        }
+
+        let serialised = serialize_event(&value);
+        drop(value);
+        took[2] = executed.elapsed();
+        match serialised {
+            Ok(payload) => {
+                let record = Record {
+                    payload: Bytes::from(payload),
                     key: destination.cloned(),
                     headers: Vec::new(),
                     metadata: RecordMeta {
                         timestamp_ms: None,
                         format: PayloadFormat::Json,
                     },
-                });
+                };
+                (Outcome::Sent(record), took)
             }
-            Err(e) => {
+            Err(e) => (Outcome::NotSerialised(input, e.to_string()), took),
+        }
+    };
+    let outcomes = run_block(indexed, worker_pool, one);
+
+    let mut out_records: Vec<Record> = Vec::with_capacity(batch_len);
+    let mut dead = Vec::new();
+    let mut parsed = 0_u64;
+    let mut spent = [Duration::ZERO; 3];
+    for (outcome, took) in outcomes {
+        for (total, took) in spent.iter_mut().zip(took) {
+            *total += took;
+        }
+        parsed += u64::from(!matches!(outcome, Outcome::NotJson(..)));
+        match outcome {
+            Outcome::Sent(record) => out_records.push(record),
+            // The error text can quote the record, so it is logged at debug only.
+            Outcome::NotJson(input, e) => {
+                if log_sampled(&DESER_ERRORS, 1000) {
+                    debug!(error = %e, total = DESER_ERRORS.load(Ordering::Relaxed), "deserialise failure (sampled 1/1000)");
+                }
+                transform_metrics.record_deser_error();
+                dead.push(input.dead_letter(e));
+            }
+            Outcome::Aborted { index, reason } => {
+                debug!(reason = %reason, index, "event dropped by VRL abort");
+                transform_metrics.abort_total.increment(1);
+                if let Some(ref dfe) = transform_metrics.dfe {
+                    dfe.records_filtered(1);
+                }
+            }
+            Outcome::Failed(input, e) => {
+                if log_sampled(&VRL_ERRORS, 1000) {
+                    debug!(error = %e, total = VRL_ERRORS.load(Ordering::Relaxed), "VRL transform error (sampled 1/1000)");
+                }
+                trace!(stage = "vrl_transform", error = %e, index = input.index, "message error routing");
+                transform_metrics.record_transform_error();
+                dead.push(input.dead_letter(e));
+            }
+            Outcome::NotSerialised(input, e) => {
                 if log_sampled(&SER_ERRORS, 1000) {
                     warn!(error = %e, total = SER_ERRORS.load(Ordering::Relaxed), "serialise failure (sampled 1/1000)");
                 }
                 transform_metrics.record_serialise_error();
-                dead.push(input.dead_letter(e.to_string()));
+                dead.push(input.dead_letter(e));
             }
         }
     }
+
+    // Each phase's time is summed over the block's records.
+    let [deser_time, vrl_time, ser_time] = spent;
+    transform_metrics
+        .deserialise_duration
+        .record(deser_time.as_secs_f64());
+    if parsed > 0 {
+        transform_metrics.record_format("json", parsed);
+    }
+    transform_metrics
+        .execute_duration
+        .record(vrl_time.as_secs_f64());
     transform_metrics
         .serialise_duration
-        .record(ser_start.elapsed().as_secs_f64());
+        .record(ser_time.as_secs_f64());
 
     (out_records, dead)
 }
@@ -937,9 +985,14 @@ fn transform_records(
 ///
 /// Uses `sonic_rs` (SIMD-accelerated, 2-4x faster than `serde_json`). Its serde
 /// path refuses nesting past 254 levels, which a 2 MiB release worker stack
-/// holds, so this needs no depth pre-check.
+/// holds, so this needs no depth pre-check. A payload holding more values than
+/// `parse_json` takes fails before anything is built from it.
 #[doc(hidden)]
 pub fn deserialize_event(payload: &[u8]) -> crate::Result<Value> {
+    if json_units(payload) > MAX_VALUES {
+        let over = format!("payload holds more than {MAX_VALUES} JSON values");
+        return Err(crate::Error::Serialisation(over));
+    }
     sonic_rs::from_slice(payload)
         .map_err(|e| crate::Error::Serialisation(format!("payload is not JSON: {e}")))
 }
@@ -1050,6 +1103,14 @@ mod tests {
         let value = deserialize_event(json).unwrap();
         let obj = value.as_object().unwrap();
         assert_eq!(obj.get("key"), Some(&Value::from("value")));
+    }
+
+    #[test]
+    fn deserialize_event_takes_a_payload_to_its_value_limit_and_no_further() {
+        let zeros = |n: usize| format!("[{}]", vec!["0"; n].join(","));
+        assert!(deserialize_event(zeros(MAX_VALUES - 2).as_bytes()).is_ok());
+        let err = deserialize_event(zeros(MAX_VALUES - 1).as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("JSON values"), "got: {err}");
     }
 
     #[test]
@@ -1221,6 +1282,28 @@ mod tests {
         };
         let entry = input.dead_letter(format!("a{}", "\u{e9}".repeat(REASON_CAP)));
         assert_eq!(entry.reason.len(), REASON_CAP - 1);
+        // `shrink_to_fit` may leave some spare.
+        assert!(entry.reason.capacity() < 2 * REASON_CAP);
+    }
+
+    #[test]
+    fn a_failure_is_cut_before_its_block_holds_it() {
+        for source in ["assert!(false, message: string!(.m))", "abort string!(.m)"] {
+            let program = crate::engine::compiler::compile_vrl(source, None)
+                .expect("VRL compile")
+                .program;
+            let mut value = Value::from(serde_json::json!({ "m": "x".repeat(4 * REASON_CAP) }));
+            let held = match run_capped(&program, &mut value) {
+                Err(crate::Error::VrlRuntime(message) | crate::Error::VrlAbort(message)) => {
+                    Some(message.capacity())
+                }
+                _ => None,
+            };
+            assert!(
+                held.is_some_and(|held| held < 2 * REASON_CAP),
+                "{source}: {held:?}"
+            );
+        }
     }
 
     /// A record that fails to parse or transform is a dead letter, as it arrived,
@@ -1616,6 +1699,73 @@ mod tests {
 
         assert_eq!(out.len(), 3);
         assert!(out.iter().all(|r| r.key.is_none()));
+    }
+
+    /// A pool that starts with every thread open, four where the host has them.
+    fn pool_of_four() -> Arc<AdaptiveWorkerPool> {
+        let threads = std::thread::available_parallelism().map_or(1, |own| own.get().min(4));
+        Arc::new(AdaptiveWorkerPool::new(scalo::worker::WorkerPoolConfig {
+            min_threads: threads,
+            max_threads: threads,
+            ..Default::default()
+        }))
+    }
+
+    /// `run_block` gives each record's result in order, and no other record
+    /// starts or ends while a long one runs on the pool.
+    #[test]
+    fn a_long_record_runs_by_itself() {
+        let pool = pool_of_four();
+        let records = (0..16)
+            .map(|index| Input {
+                index,
+                payload: Bytes::from(vec![b'a'; if index % 3 == 0 { ALONE_BYTES } else { 1 }]),
+                key: None,
+            })
+            .collect();
+        let started = AtomicU64::new(0);
+        let running = AtomicU64::new(0);
+        let results = run_block(records, Some(&pool), |input| {
+            let others = running.fetch_add(1, Ordering::SeqCst);
+            let before = started.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(2));
+            let joined = started.load(Ordering::SeqCst) - before - 1;
+            running.fetch_sub(1, Ordering::SeqCst);
+            let long = input.payload.len() >= ALONE_BYTES;
+            let alone = others + joined == 0 && pool.active_threads() == 1;
+            (input.index, long && !alone)
+        });
+        let want: Vec<_> = (0..16).map(|index| (index, false)).collect();
+        assert_eq!(results, want);
+    }
+
+    #[test]
+    fn a_block_of_long_and_short_records_on_a_pool_keeps_its_order() {
+        let program = crate::engine::compiler::compile_vrl(".seen = true", None)
+            .expect("VRL compile")
+            .program;
+        let metrics = TransformMetrics::default();
+        let pool = pool_of_four();
+        let long = "a".repeat(ALONE_BYTES);
+        let records: Vec<Record> = json_records(8)
+            .into_iter()
+            .enumerate()
+            .map(|(id, mut record)| {
+                let text = if id % 2 == 0 { long.as_str() } else { "" };
+                record.payload = Bytes::from(format!(r#"{{"id":{id},"v":"{text}"}}"#));
+                record
+            })
+            .collect();
+
+        let (out, dead) =
+            transform_records(records, &program, &Arc::from(""), &metrics, Some(&pool));
+
+        assert!(dead.is_empty());
+        let ids: Vec<Value> = out
+            .iter()
+            .map(|r| deserialize_event(&r.payload).unwrap().as_object().unwrap()["id"].clone())
+            .collect();
+        assert_eq!(ids, (0..8).map(Value::from).collect::<Vec<_>>());
     }
 
     /// JSON records carrying `keep`, for a program that aborts the rest.
@@ -2035,7 +2185,8 @@ mod tests {
     #[test]
     fn a_deeply_nested_payload_is_refused_as_not_json() {
         on_stack(BOUND_STACK, || {
-            for depth in [20_000, 100_000] {
+            // Deep, and within the value limit, so the nesting is what refuses it.
+            for depth in [20_000, 80_000] {
                 for payload in [nested_array(depth), nested_object(depth)] {
                     let refused = deserialize_event(&payload)
                         .expect_err("a record nested this deep must be refused");

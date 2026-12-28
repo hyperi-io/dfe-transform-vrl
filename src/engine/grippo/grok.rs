@@ -18,19 +18,18 @@
 //! line that isn't UTF-8, a capture two groups write, or a search past
 //! grippo's backtrack budget.
 
-use std::sync::Arc;
-
 use bytes::Bytes;
-use scalo::grippo::grok::{Dialect, Grok, Library, Span};
+use regex_automata::nfa::thompson::NFA;
+use regex_automata::util::syntax::Config as Syntax;
+use scalo::grippo::grok::{Dialect, Grok, GrokBuildError, Library, Span};
 use scalo::grippo::parse::Fields;
 use scalo::grippo::path::keys;
-use vrl::compiler::expression::Expression;
+use vrl::compiler::Resolved;
 use vrl::compiler::function::ArgumentList;
 use vrl::compiler::state::TypeState;
-use vrl::compiler::{Context, Resolved};
 use vrl::value::{KeyString, ObjectMap, Value};
 
-use super::{Argument, Fast, argument, takes_value};
+use super::{Argument, argument, fell_back, settle};
 
 /// The error the stdlib gives a value no pattern matches.
 const NO_MATCH: &str = "unable to parse grok: value does not match any rule";
@@ -58,18 +57,14 @@ const TESTED_NAMES: &[&str] = &[
 ];
 
 /// `parse_groks(value, patterns: [...], aliases: {...})` with constant
-/// patterns and aliases.
-#[derive(Clone, Debug)]
-pub struct ParseGroks {
-    value: Box<dyn Expression>,
-    grok: Arc<Grok>,
-}
+/// patterns and aliases: one parser for each pattern, in the call's order.
+#[derive(Debug)]
+pub struct ParseGroks(Vec<Grok>);
 
-impl Fast for ParseGroks {
-    fn build(state: &TypeState, arguments: &ArgumentList) -> Option<Self> {
-        if !takes_value(state, arguments) {
-            return None;
-        }
+impl ParseGroks {
+    /// The parsers for a call with these arguments, or `None` to leave every
+    /// line to the stdlib.
+    pub fn build(state: &TypeState, arguments: &ArgumentList) -> Option<Self> {
         if !matches!(
             argument(state, arguments, "alias_sources"),
             Argument::Absent
@@ -96,18 +91,11 @@ impl Fast for ParseGroks {
             }
             Argument::Computed | Argument::Constant(_) => return None,
         }
-        let mut builder = Grok::builder("vrl:parse_groks")
-            .dialect(Dialect::Oniguruma)
-            .span(Span::Whole)
-            .drop_empty(true)
-            .atomic_number(true)
-            .ascii_classes(false)
-            .wide_ipv6_zone(true);
-        for pattern in &patterns {
-            if pattern.is_empty() || !readable(pattern, &alias_names) {
-                return None;
-            }
-            builder = builder.pattern(pattern.as_str());
+        if patterns
+            .iter()
+            .any(|p| p.is_empty() || !readable(p, &alias_names))
+        {
+            return None;
         }
         for name in &alias_names {
             if !readable(aliases.get(name)?, &alias_names) {
@@ -116,19 +104,32 @@ impl Fast for ParseGroks {
         }
         // A build grippo refuses, `GrokBuildError::Atomic` among them, leaves
         // the call to the stdlib.
-        let grok: Grok = builder
-            .aliases(aliases)
-            .build()
+        patterns
+            .iter()
+            .map(|pattern| parser(pattern, &aliases))
+            .collect::<Result<_, _>>()
             .inspect_err(|e| tracing::debug!(error = %e, "parse_groks call runs on the vrl stdlib"))
-            .ok()?;
-        Some(Self {
-            value: arguments.required("value"),
-            grok: Arc::new(grok),
-        })
+            .ok()
+            .map(Self)
     }
 
-    fn run(&self, ctx: &mut Context) -> Option<Resolved> {
-        let value = self.value.resolve(ctx).ok()?;
+    /// What each pattern weighs, `None` where the linear engine doesn't take it.
+    pub fn weights(&self) -> impl Iterator<Item = Option<usize>> {
+        self.0.iter().map(weight)
+    }
+
+    /// The call's result for `value`, or `None` to leave it to the stdlib.
+    pub fn parse(&self, value: &Value) -> Option<Resolved> {
+        let parsed = self.first_match(value);
+        if parsed.is_some() {
+            settle();
+        } else {
+            fell_back();
+        }
+        parsed
+    }
+
+    fn first_match(&self, value: &Value) -> Option<Resolved> {
         let line = value.as_bytes()?;
         // The stdlib reads a line that isn't UTF-8 with each bad byte as
         // U+FFFD, which grippo's classes and `.` don't match.
@@ -136,12 +137,42 @@ impl Fast for ParseGroks {
             return None;
         }
         let mut fields = Fields::new();
-        // A search past the backtrack budget runs the stdlib.
-        match self.grok.parse_indexed(line, &mut fields).ok()? {
-            None => Some(Err(NO_MATCH.into())),
-            Some(_) => nested(&fields).map(|map| Ok(Value::Object(map))),
+        for grok in &self.0 {
+            // A search past the backtrack budget runs the stdlib.
+            if grok.parse_indexed(line, &mut fields).ok()?.is_some() {
+                return nested(&fields).map(|map| Ok(Value::Object(map)));
+            }
         }
+        Some(Err(NO_MATCH.into()))
     }
+}
+
+/// `pattern` read as the stdlib reads it.
+fn parser(pattern: &str, aliases: &Library) -> Result<Grok, GrokBuildError> {
+    Grok::builder("vrl:parse_groks")
+        .dialect(Dialect::Oniguruma)
+        .span(Span::Whole)
+        .drop_empty(true)
+        .atomic_number(true)
+        .ascii_classes(false)
+        .wide_ipv6_zone(true)
+        .pattern(pattern)
+        .aliases(aliases.clone())
+        .build()
+}
+
+/// About the bytes one search of `grok` needs, read off the regex grippo
+/// expands its pattern to.
+fn weight(grok: &Grok) -> Option<usize> {
+    let explained = grok.explain();
+    let regex = explained.split_once('\n')?.1;
+    let regex = regex.strip_prefix("   ")?.trim_end_matches('\n');
+    let nfa = NFA::compiler()
+        .configure(NFA::config().utf8(false))
+        .syntax(Syntax::new().utf8(false))
+        .build(regex)
+        .ok()?;
+    Some(nfa.states().len() * nfa.group_info().slot_len() * 16)
 }
 
 /// The captures as the stdlib nests them, each name a path of keys. `None`
@@ -206,4 +237,21 @@ fn readable(text: &str, aliases: &[String]) -> bool {
 fn plain_path(path: &str) -> bool {
     path.split('.')
         .all(|key| !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A change to `explain`'s format would weigh every pattern as `None`.
+    #[test]
+    #[expect(
+        clippy::literal_string_with_formatting_args,
+        reason = "grok's %{NAME:field} is not a Rust format argument"
+    )]
+    fn a_plain_pattern_has_a_weight() {
+        let weigh = |pattern| weight(&parser(pattern, &Library::empty()).unwrap()).unwrap();
+        assert!(weigh("%{WORD:a}") > 0);
+        assert!(weigh("%{WORD:a} %{WORD:b}") > weigh("%{WORD:a}"));
+    }
 }
