@@ -16,7 +16,7 @@
 //! Two properties hold:
 //!
 //! - The table name is a compile-time literal validated against the registry,
-//!   so a typo fails at startup rather than on the millionth event, and VRL
+//!   so a typo fails at startup, and VRL
 //!   can never compute a table name.
 //! - The resolved table handle is captured at compile time, so the runtime
 //!   never takes a registry lookup per event. `ArcSwap` hot-reload still

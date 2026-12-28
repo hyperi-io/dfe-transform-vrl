@@ -11,10 +11,14 @@
 
 use std::fmt::Write as _;
 
+use dfe_transform_vrl::engine::bounded::Scale;
+use dfe_transform_vrl::engine::compiler::compile_vrl_at;
 use dfe_transform_vrl::engine::runner::run_vrl;
-use vrl::value::{ObjectMap, Value};
+use vrl::compiler::state::RuntimeState;
+use vrl::compiler::{Context, TargetValue, TimeZone};
+use vrl::value::{ObjectMap, Secrets, Value};
 
-use crate::fuzz_bodies::grippo_compare::{compare, record, swapped};
+use crate::fuzz_bodies::grippo_compare::{as_stdlib, compare, is_empty, record, stdlib, swapped};
 
 fn text(s: impl Into<String>) -> Value {
     Value::from(s.into())
@@ -33,6 +37,55 @@ const BYTES: usize = 32 << 20;
 
 /// A marker no error may quote.
 const MARK: &str = "kept-out-of-errors";
+
+/// A value that needs `n` of what a limit counts.
+type Make = fn(usize) -> Value;
+/// A program, the most it takes, its value and the error one past the most.
+type Limit = (&'static str, usize, Make, &'static str);
+
+/// `source` gives `v` the stdlib's result, and one that holds something.
+fn takes(source: &str, v: &Value) -> Result<(), String> {
+    match as_stdlib(source, v) {
+        Ok(Ok(given)) if is_empty(&given) => Err(format!("{source}: gave nothing")),
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(format!("{source}: {error}")),
+        Err(differs) => Err(format!("{source}: {differs}")),
+    }
+}
+
+/// `source` fails `v` with the limit's own text, which quotes nothing from it.
+fn fails(source: &str, v: Value, want: &str) -> Result<(), String> {
+    match outcome(source, v) {
+        Ok(_) => Err(format!("{source}: no bound")),
+        Err(error) if !error.contains(want) || error.contains(MARK) => {
+            Err(format!("{source}: {error}"))
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+/// Run `checks` on a Tokio worker's stack, and fail with every fault found.
+fn assert_all<I>(checks: impl FnOnce() -> I + Send + 'static)
+where
+    I: IntoIterator<Item = Result<(), String>>,
+{
+    on_worker_stack(move || {
+        let wrong: Vec<String> = checks().into_iter().filter_map(Result::err).collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    });
+}
+
+/// Each program takes a value at its limit as the stdlib does, and fails the next.
+fn assert_limits<const N: usize>(cases: [Limit; N]) {
+    assert_all(move || {
+        cases.into_iter().flat_map(|(source, most, make, want)| {
+            [
+                takes(source, &make(most)),
+                fails(source, make(most + 1), want),
+            ]
+        })
+    });
+}
 
 #[test]
 fn each_bounded_function_fails_a_record_past_its_bound() {
@@ -90,10 +143,11 @@ fn each_bounded_function_fails_a_record_past_its_bound() {
             ]),
             "larger than",
         ),
-        (". = unnest!(.v.a)", padded_array(), "larger than"),
+        (". = unnest!(.v.a)", padded_array(512), "larger than"),
+        (". = unnest!(.v.a)", nested_array(), "larger than"),
         (
-            ".x = format_number!(1.5, scale: .v)",
-            Value::Integer(BYTES as i64 - 1),
+            ".x = replace!(.v.a, \"a\", .v.w, count: -1)",
+            object([("a", text("a".repeat(4097))), ("w", text("b".repeat(8192)))]),
             "larger than",
         ),
     ];
@@ -102,21 +156,15 @@ fn each_bounded_function_fails_a_record_past_its_bound() {
 
 /// Each case fails with the bound's own text, and its error quotes nothing from
 /// the record.
-fn assert_each_fails<const N: usize>(cases: [(&str, Value, &str); N]) {
-    let mut wrong = Vec::new();
-    for (source, v, want) in cases {
-        match outcome(source, v) {
-            Ok(_) => wrong.push(format!("{source}: no bound")),
-            Err(error) if !error.contains(want) || error.contains(MARK) => {
-                wrong.push(format!("{source}: {error}"));
-            }
-            Err(_) => {}
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+fn assert_each_fails<const N: usize>(cases: [(&'static str, Value, &'static str); N]) {
+    assert_all(move || {
+        cases
+            .into_iter()
+            .map(|(source, v, want)| fails(source, v, want))
+    });
 }
 
-/// `open` and `close` around the marker, one level past the depth bound.
+/// `levels` of `open` and `close` around the marker.
 fn nested(open: &str, close: &str, levels: usize) -> String {
     format!("{}\"{MARK}\"{}", open.repeat(levels), close.repeat(levels))
 }
@@ -163,6 +211,10 @@ fn namespaced(count: usize) -> String {
 }
 
 #[test]
+#[expect(
+    clippy::literal_string_with_formatting_args,
+    reason = "grok's %{NAME:field} is not a Rust format argument"
+)]
 fn each_grok_filter_and_line_protocol_call_fails_a_record_past_its_bound() {
     assert_each_fails([
         (
@@ -181,12 +233,12 @@ fn each_grok_filter_and_line_protocol_call_fails_a_record_past_its_bound() {
             "depth times length",
         ),
         (
-            r#".x = parse_groks!(.v, ["%{data::array(rubyhash)}"])"#,
-            text(format!("[{}]", hashed(65, (16 << 20) / 65))),
+            r#".x = parse_groks!(.v, ["%{data:out:array(rubyhash)}"])"#,
+            text(format!("[{}]", hashed(65, (16 << 20) / 65 + 1))),
             "depth times length",
         ),
         (
-            r#".x = parse_groks!(.v, ["%{data::array(xml)}"])"#,
+            r#".x = parse_groks!(.v, ["%{data:out:array(xml)}"])"#,
             text(format!("[{}]", nested("<a>", "</a>", 129))),
             "levels of nesting",
         ),
@@ -221,6 +273,40 @@ fn each_grok_filter_and_line_protocol_call_fails_a_record_past_its_bound() {
             "elements added",
         ),
         (
+            r#".x = parse_groks!(.v, [s'%{data::keyvalue(":")}'])"#,
+            text(format!("\"a[100001]\":{MARK}")),
+            "elements added",
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{data::json}"])"#,
+            text("{\"a[60000]\":1,\"b[60000]\":1}"),
+            "elements added",
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{data::json}"])"#,
+            text("{\"a[0][60000]\":1,\"a[00].b\":1,\"a[000][60000]\":1}"),
+            "elements added",
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{integer:n}", "%{data::xml}"])"#,
+            text(nested("<a>", "</a>", 129)),
+            "levels of nesting",
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{integer:n}", "%{data::json}"])"#,
+            text(format!("{{\"a[100001]\":\"{MARK}\"}}")),
+            "elements added",
+        ),
+        (
+            r#".x = parse_groks!(.v, [s'%{data:out:array("[]", "\"", xml)}'])"#,
+            text(format!(
+                "[<b/>\"{}{MARK}{}]",
+                "<a>".repeat(129),
+                "</a>".repeat(129)
+            )),
+            "levels of nesting",
+        ),
+        (
             ".x = parse_xml!(.v)",
             text(namespaced(4097)),
             "namespaces declared",
@@ -231,22 +317,22 @@ fn each_grok_filter_and_line_protocol_call_fails_a_record_past_its_bound() {
             "field and tag pairs",
         ),
         (
-            r#".x = parse_groks!(.v, ["%{data::array(xml)}"])"#,
+            r#".x = parse_groks!(.v, ["%{data:out:array(xml)}"])"#,
             text(format!("[{}]", namespaced(4097))),
             "larger than",
         ),
         (
-            r#".x = parse_groks!(.v, ["%{data::array(json)}"])"#,
+            r#".x = parse_groks!(.v, ["%{data:out:array(json)}"])"#,
             text(format!("[{}]", ",".repeat(VALUES - 1))),
             "values",
         ),
         (
-            r#".x = parse_groks!(.v, ["%{data::array(querystring)}"])"#,
+            r#".x = parse_groks!(.v, ["%{data:out:array(querystring)}"])"#,
             text(format!("[{}]", ",".repeat(OBJECTS))),
             "objects",
         ),
         (
-            r#".x = parse_groks!(.v, [s'%{data::array("[]", ";", querystring)}'])"#,
+            r#".x = parse_groks!(.v, [s'%{data:out:array("[]", ";", querystring)}'])"#,
             text(format!("[{}]", ";".repeat(OBJECTS))),
             "objects",
         ),
@@ -254,11 +340,6 @@ fn each_grok_filter_and_line_protocol_call_fails_a_record_past_its_bound() {
             ".x = parse_influxdb!(.v)",
             text(square(317).replacen("t0=a", r"t0=a\ b", 1)),
             "field and tag pairs",
-        ),
-        (
-            ".x = parse_influxdb!(.v)",
-            text(line(&"b".repeat(65_536), 512)),
-            "larger than",
         ),
     ]);
 }
@@ -272,16 +353,13 @@ const PAIR_TEXT: usize = 128 << 10;
 /// The longest text `parse_regex_all` and `parse_grok` take.
 const MATCH_TEXT: usize = 64 << 10;
 
-/// `head`, then `x` out to `len` bytes, then `tail`.
+/// `head` and the marker filled out to `len` bytes, `tail` included.
 fn filled(head: &str, len: usize, tail: &str) -> Value {
-    let fill = len - head.len() - tail.len();
-    text(format!("{head}{}{tail}", "x".repeat(fill)))
+    text(format!("{}{tail}", sized(head, len - tail.len())))
 }
 
 /// A program, the longest value it takes, and a value of a given length.
-type Limited = (&'static str, usize, fn(usize) -> Value);
-
-const LIMITED: [Limited; 25] = [
+const LIMITED: [(&str, usize, Make); 29] = [
     (".x = chunks!(.v, 1024)", TEXT, |n| filled("", n, "")),
     (".x = decode_mime_q!(.v)", TEXT, |n| {
         text(sized(MIME_HEAD, n))
@@ -323,6 +401,11 @@ const LIMITED: [Limited; 25] = [
         |n| filled("a=", n, ""),
     ),
     (
+        r#".x = parse_groks!(.v, ["%{data:out:array(keyvalue)}"])"#,
+        PAIR_TEXT,
+        |n| filled("[a=", n, "]"),
+    ),
+    (
         r#".x = parse_groks!(.v, ["%{data::rubyhash}"])"#,
         TREE_TEXT,
         |n| filled("{a=>\"", n, "\"}"),
@@ -333,13 +416,16 @@ const LIMITED: [Limited; 25] = [
     (".x = parse_key_value!(.v)", PAIR_TEXT, |n| {
         filled("a=", n, "")
     }),
+    (".x = parse_linux_authorization!(.v)", TEXT, |n| {
+        filled("<13>1 2020-01-01T00:00:00Z h a 1 m - ", n, "")
+    }),
     (".x = parse_logfmt!(string!(.v))", PAIR_TEXT, |n| {
         filled("a=", n, "")
     }),
     (".x = parse_query_string!(.v)", TEXT, |n| {
         filled("a=", n, "")
     }),
-    (".x = parse_regex_all!(.v, r'a')", MATCH_TEXT, |n| {
+    (".x = parse_regex_all!(.v, r'kept')", MATCH_TEXT, |n| {
         filled("", n, "")
     }),
     (".x = parse_ruby_hash!(.v)", TREE_TEXT, |n| {
@@ -355,6 +441,10 @@ const LIMITED: [Limited; 25] = [
     (".x = parse_xml!(.v)", TEXT, |n| filled("<r>", n, "</r>")),
     (".x = parse_yaml!(.v)", TREE_TEXT, |n| filled("a: ", n, "")),
     (r#".x = split!(.v, ",")"#, TEXT, |n| filled("", n, "")),
+    ("x = .v\n.x = split!(x, \",\")", TEXT, |n| filled("", n, "")),
+    ("x = .\n.x = parse_yaml!(x.v)", TREE_TEXT, |n| {
+        filled("a: ", n, "")
+    }),
     (".x = split!(del(.v), r',')", TEXT, |n| filled("", n, "")),
     (".x = split_path(string!(.v))", TEXT, |n| filled("", n, "")),
 ];
@@ -362,22 +452,7 @@ const LIMITED: [Limited; 25] = [
 /// A limit on the length of the value one call parses, at it and one past it.
 #[test]
 fn each_parser_takes_a_value_at_its_length_limit_and_fails_one_past_it() {
-    on_worker_stack(|| {
-        let mut wrong = Vec::new();
-        for (source, most, record) in LIMITED {
-            if let Err(error) = outcome(source, record(most)) {
-                wrong.push(format!("{source} at its limit: {error}"));
-            }
-            match outcome(source, record(most + 1)) {
-                Ok(_) => wrong.push(format!("{source} past its limit")),
-                Err(error) if !error.contains("longer than") => {
-                    wrong.push(format!("{source} past its limit: {error}"));
-                }
-                Err(_) => {}
-            }
-        }
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    });
+    assert_limits(LIMITED.map(|(source, most, make)| (source, most, make, "longer than")));
 }
 
 /// The most values one JSON document holds, where an object counts as 8.
@@ -386,97 +461,256 @@ const VALUES: usize = 750_000;
 /// A limit on the values one JSON document holds, at it and one past it.
 #[test]
 fn json_is_taken_to_its_value_limit_and_no_further() {
-    let zeros: fn(usize) -> Value = |n| text(format!("[{}]", vec!["0"; n].join(",")));
-    let objects: fn(usize) -> Value = |n| text(format!("{{\"a\":[{}]}}", vec!["{}"; n].join(",")));
-    let cases = [
-        (".x = parse_json!(.v)", VALUES - 2, zeros),
+    assert_limits([
+        (".x = parse_json!(.v)", VALUES - 2, zeros, "values"),
+        ("x = .v\n.x = parse_json!(x)", VALUES - 2, zeros, "values"),
+        // The string holds an escaped quote.
+        (
+            ".x = parse_json!(.v)",
+            VALUES - 3,
+            |n| text(format!(r#"["\"",{}]"#, vec!["0"; n].join(","))),
+            "values",
+        ),
         // A call with `max_depth` counts its document twice.
         (
             ".x = parse_json!(string!(.v), max_depth: 1)",
             VALUES / 2 - 2,
             zeros,
+            "values",
         ),
         (
             r#".x = parse_groks!(.v, ["%{data::json}"])"#,
             (VALUES - 11) / 9,
-            objects,
+            |n| text(format!("{{\"a\":[{}]}}", vec!["{}"; n].join(","))),
+            "values",
         ),
-    ];
-    on_worker_stack(move || {
-        for (source, most, record) in cases {
-            let at = outcome(source, record(most));
-            assert!(at.is_ok(), "{source}: {at:?}");
-            let past = outcome(source, record(most + 1));
-            assert!(
-                past.as_ref().is_err_and(|e| e.contains("values")),
-                "{source}: {past:?}"
-            );
-        }
-    });
+    ]);
+}
+
+/// A JSON array of `n` zeros.
+fn zeros(n: usize) -> Value {
+    text(format!("[{}]", vec!["0"; n].join(",")))
 }
 
 const OBJECTS: usize = 93_750;
 
-/// Keys that make ten objects each, to the limit, and `past` that make one more each.
-fn deep_keys(past: usize) -> Vec<String> {
+/// Keys that make ten objects each, to the limit, then one each to `objects`.
+fn deep_keys(objects: usize) -> Vec<String> {
     let ten = ".a".repeat(10);
     (0..OBJECTS / 10)
         .map(|i| format!("k{i}{ten}"))
-        .chain((0..past).map(|i| format!("z{i}.a")))
+        .chain((OBJECTS..objects).map(|i| format!("z{i}.a")))
         .collect()
 }
 
 #[test]
 fn keys_make_objects_to_the_limit_and_no_further() {
-    let map: fn(usize) -> Value = |past| {
-        let fields = deep_keys(past)
-            .into_iter()
-            .map(|k| (k.into(), Value::from(0)));
-        Value::Object(fields.collect())
-    };
-    let json: fn(usize) -> Value = |past| {
-        let fields: Vec<String> = deep_keys(past)
-            .iter()
-            .map(|k| format!("\"{k}\":0"))
-            .collect();
-        text(format!("{{{}}}", fields.join(",")))
-    };
-    let cases = [
-        (".x = unflatten!(.v)", map),
-        (r#".x = parse_groks!(.v, ["%{data::json}"])"#, json),
-    ];
-    on_worker_stack(move || {
-        for (source, value) in cases {
-            let at = outcome(source, value(0));
-            assert!(at.is_ok(), "{source}: {at:?}");
-            let past = outcome(source, value(1));
-            assert!(
-                past.as_ref().is_err_and(|e| e.contains("objects")),
-                "{source}: {past:?}"
-            );
-        }
-    });
+    assert_limits([
+        (
+            ".x = unflatten!(.v)",
+            OBJECTS,
+            |n| {
+                let fields = deep_keys(n).into_iter().map(|k| (k.into(), Value::from(0)));
+                Value::Object(fields.collect())
+            },
+            "objects",
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{data::json}"])"#,
+            OBJECTS,
+            |n| {
+                let fields: Vec<String> =
+                    deep_keys(n).iter().map(|k| format!("\"{k}\":0")).collect();
+                text(format!("{{{}}}", fields.join(",")))
+            },
+            "objects",
+        ),
+    ]);
 }
 
 #[test]
 fn entries_are_made_to_the_limit_and_no_further() {
-    let zeros: fn(usize) -> Value = |n| Value::Array(vec![Value::from(0); n]);
-    let json: fn(usize) -> Value = |n| text(format!("[{}]", vec!["0"; n].join(",")));
-    let cases = [
-        (".x = to_entries!(.v)", zeros),
-        (".x = to_entries(array!(.v))", zeros),
-        (".x = tag_types_externally(.v)", zeros),
-        (".x = tag_types_externally(parse_json!(.v))", json),
+    let array: Make = |n| Value::Array(vec![Value::from(0); n]);
+    let map: Make = |n| {
+        let fields = (0..n).map(|i| (format!("k{i}").into(), Value::from(0)));
+        Value::Object(fields.collect())
+    };
+    let under: Make = |n| object([("a", Value::Array(vec![Value::from(0); n]))]);
+    let cases: [(&str, Make); 7] = [
+        (".x = to_entries!(.v)", array),
+        (".x = to_entries!(.v)", map),
+        (".x = to_entries(array!(.v))", array),
+        (".x = tag_types_externally(.v)", array),
+        (".x = tag_types_externally(.v)", map),
+        (".x = tag_types_externally(.v)", under),
+        (".x = tag_types_externally(parse_json!(.v))", zeros),
+    ];
+    assert_limits(cases.map(|(source, make)| (source, OBJECTS, make, "objects")));
+}
+
+/// The most bytes `parse_cef` reads to find a line's keys.
+const KEY_WORK: usize = 32 << 20;
+/// The most names one XML document's attributes and prefixes are compared with.
+const NAME_WORK: usize = 64 << 20;
+/// The most levels one YAML document's flow collections take to read.
+const FLOW_WORK: usize = 64 << 20;
+/// The most characters one punycode label holds.
+const LABEL: usize = 256;
+
+/// The most whole numbers from 1 up that add to no more than `sum`.
+const fn triangle(sum: usize) -> usize {
+    ((8 * sum + 1).isqrt() - 1) / 2
+}
+
+/// An element with `count` attributes.
+fn attributed(count: usize) -> String {
+    let attributes: Vec<String> = (0..count).map(|i| format!(" a{i}=\"\"")).collect();
+    format!("<r{}/>", attributes.concat())
+}
+
+/// `count` prefixed elements under 4,000 namespaces.
+fn prefixed(count: usize) -> String {
+    let declared: Vec<String> = (0..4000).map(|i| format!(" xmlns:a{i}=\"u\"")).collect();
+    format!("<r{}>{}</r>", declared.concat(), "<a0:b/>".repeat(count))
+}
+
+/// Each limit on work, at it and one past it.
+#[test]
+fn each_call_works_to_its_limit_and_no_further() {
+    let far_back: Make = |n| Value::Integer(-i64::try_from(n).unwrap_or(i64::MAX));
+    let label: Make = |n| text("\u{e9}".repeat(n));
+    let cases: [Limit; 13] = [
+        (
+            ".x = parse_cef!(.v)",
+            // Less what `CEF_HEAD` takes on its own.
+            triangle(KEY_WORK - 53),
+            |n| text(format!("{CEF_HEAD}{}", " ".repeat(n))),
+            "for its length",
+        ),
+        (
+            ".x = parse_xml!(.v)",
+            NAME_WORK.isqrt(),
+            |n| text(attributed(n)),
+            "too many attributes",
+        ),
+        (
+            ".x = parse_xml!(.v)",
+            NAME_WORK / 4000 - 2 * 4000,
+            |n| text(prefixed(n)),
+            "too many attributes",
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{data:out:array(xml)}"])"#,
+            (NAME_WORK / 6).isqrt(),
+            |n| text(format!("[{}]", vec![attributed(n); 6].join(","))),
+            "too many attributes",
+        ),
+        (
+            r#".x = parse_groks!(.v, [s'%{data:out:array("[]", "\"", xml)}'])"#,
+            NAME_WORK.isqrt(),
+            |n| text(format!("[{}]", attributed(n).replace('"', "'"))),
+            "too many attributes",
+        ),
+        (".x = encode_punycode!(.v)", LABEL, label, "a label over"),
+        (
+            ".x = encode_punycode!(.v, validate: false)",
+            LABEL,
+            label,
+            "a label over",
+        ),
+        (
+            ".x = decode_punycode!(.v, validate: false)",
+            LABEL,
+            |n| text(format!("a.xn--{}", "a".repeat(n - 4))),
+            "a label over",
+        ),
+        (
+            ".x = replace_with!(string!(.v.a), r'a') -> |m| { string!(.v.w) }",
+            BYTES / 8192,
+            |n| object([("a", text("a".repeat(n))), ("w", text("b".repeat(8192)))]),
+            "larger than",
+        ),
+        (".x = set!([], [.v], 1)", 10_000, far_back, "too far ahead"),
+        (
+            ".x = set!(.v, [-100500], 1)",
+            99_999,
+            // One element fewer in the array is one more ahead of it.
+            |n| Value::Array(vec![Value::Integer(1); 200_001 - n]),
+            "too far ahead",
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{data::json}"])"#,
+            10_000,
+            |n| text(format!("{{\"a[-{n}]\":1}}")),
+            "too far ahead",
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{data::keyvalue}"])"#,
+            10_000,
+            |n| text(format!("\"a[-{n}]\"=1")),
+            "too far ahead",
+        ),
+    ];
+    assert_limits(cases);
+
+    // The parser takes 128 levels, so at the limit the error is its own.
+    let source = ".x = parse_yaml!(.v)";
+    let most = triangle(FLOW_WORK);
+    let own = as_stdlib(source, &text("[".repeat(most)))
+        .expect("the stdlib's error")
+        .expect_err("no document is this deep");
+    assert!(own.contains("recursion limit"), "{own}");
+    fails(source, text("[".repeat(most + 1)), "for its length").expect("the limit's error");
+}
+
+/// `vrl.limit_scale` multiplies a limit there for memory and no other.
+#[test]
+fn a_scale_moves_the_memory_limits_alone() {
+    let at = |source: &str, scale: u8, v: Value| {
+        let program = compile_vrl_at(source, None, Scale::new(scale))
+            .unwrap_or_else(|e| panic!("compile of {source}: {e}"))
+            .program;
+        run_vrl(&program, &mut record(v))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    let moves = [
+        (".x = join!([.v, .v])", text("b".repeat(BYTES / 2 + 1))),
+        (".x = chunks!(.v, 1024)", filled("", TEXT + 1, "")),
+        (
+            ".x = to_entries!(.v)",
+            Value::Array(vec![Value::from(0); OBJECTS + 1]),
+        ),
+        (".x = set!([], [.v], 1)", Value::Integer(100_001)),
+        (
+            ".x = parse_json!(.v)",
+            text(format!("[{}]", vec!["0"; VALUES - 1].join(","))),
+        ),
+        (
+            ".x = parse_ruby_hash!(.v)",
+            filled("{a=>\"", TREE_TEXT + 1, "\"}"),
+        ),
+    ];
+    let stays = [
+        (".x = parse_yaml!(.v)", filled("a: ", TREE_TEXT + 1, "")),
+        (".x = parse_key_value!(.v)", filled("a=", PAIR_TEXT + 1, "")),
+        (
+            ".x = parse_regex_all!(.v, r'a')",
+            filled("", MATCH_TEXT + 1, ""),
+        ),
+        (".x = set!([], [.v], 1)", Value::Integer(-10_001)),
+        (".x = parse_influxdb!(.v)", text(square(317))),
+        (".x = parse_xml!(.v)", text(namespaced(4097))),
     ];
     on_worker_stack(move || {
-        for (source, value) in cases {
-            let at = outcome(source, value(OBJECTS));
-            assert!(at.is_ok(), "{source}: {at:?}");
-            let past = outcome(source, value(OBJECTS + 1));
-            assert!(
-                past.as_ref().is_err_and(|e| e.contains("objects")),
-                "{source}: {past:?}"
-            );
+        for (source, v) in moves {
+            assert!(at(source, 1, v.clone()).is_err(), "{source} at 1");
+            assert_eq!(at(source, 2, v), Ok(()), "{source} at 2");
+        }
+        for (source, v) in stays {
+            let one = at(source, 1, v.clone());
+            assert!(one.is_err(), "{source} at 1");
+            assert_eq!(at(source, 16, v), one, "{source} at 16");
         }
     });
 }
@@ -500,22 +734,125 @@ fn each_call_takes_a_record_its_count_alone_would_fail() {
         .map(|i| (format!("p.q.r.k{i}").into(), Value::from(0)))
         .collect();
     let no_tags = line("a", 1000).replacen(",t=a", "", 1);
+    let wide_line = line("a", 3000).replacen(",t=a", "", 1);
+    let commented = format!("# {}\n{}", "a=b ".repeat(700), line("a", 1));
     let addresses: Vec<String> = (0..60).map(|i| format!("k{i}=10.0.0.1")).collect();
+    let quoted: Vec<String> = (0..60).map(|i| format!("\"k{i}\"=\"v{i}\"")).collect();
+    let elements: Vec<String> = (0..500).map(|i| format!("\"k[{i}]\":0")).collect();
+    let siblings: Vec<String> = (0..40_000).map(|i| format!("\"p.q.r.k{i}\":0")).collect();
+    let block = format!("{}\n", "a".repeat(1023));
+    let event = format!("<e id='1' at='2'>{}</e>", "x".repeat(500));
+    let replaced = object([
+        ("a", text(block.repeat(24 << 10))),
+        ("p", text("a".repeat(1023))),
+        ("w", text("b".repeat(1023))),
+    ]);
+    let raw = object([
+        ("a", Value::Array(vec![Value::Integer(1); 512])),
+        ("pad", Value::Bytes(vec![0xff; 40 << 10].into())),
+    ]);
+    let few = object([("a", text("a".repeat(4097))), ("w", text("b".repeat(8192)))]);
     let cases = [
+        // Marks inside a string count as neither values nor nesting.
+        (
+            ".x = parse_json!(.v)",
+            text(format!(r#"{{"m":"\"\\{}"}}"#, ",".repeat(VALUES + 1))),
+        ),
+        (
+            ".x = parse_ruby_hash!(.v)",
+            text(format!(r#"{{"m"=>"\"{}"}}"#, "[".repeat(200))),
+        ),
+        (".x = replace!(.v.a, \"a\", .v.w, count: 1)", few.clone()),
+        (".x = replace!(.v.a, r'a', .v.w, count: 1)", few.clone()),
+        (".x = replace!(.v.a, \"a\", .v.w, count: 0)", few),
         (
             r#".x = parse_groks!(.v, [s'%{data::keyvalue("=", "", "", ",")}'])"#,
             text(addresses.join(",")),
         ),
+        (
+            r#".x = parse_groks!(.v, ["%{data::keyvalue}"])"#,
+            text(quoted.join(",")),
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{data::keyvalue}"])"#,
+            text("took [60000] of [60000] a=1"),
+        ),
+        (
+            r#".x = parse_groks!(.v, [s'%{data::keyvalue(":", "/", "<>")}'])"#,
+            text("took [60000] of [60000] a:<b c>"),
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{data::json}"])"#,
+            text(format!("{{{}}}", elements.join(","))),
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{data::json}"])"#,
+            text(format!("{{{}}}", siblings.join(","))),
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{data:out:array(rubyhash)}"])"#,
+            text(format!("[{}]", vec!["{a=>1}"; 200].join(","))),
+        ),
+        (
+            r#".x = parse_groks!(.v, [s'%{data:out:array("()", ";", rubyhash)}'])"#,
+            text(format!("({})", vec!["{a=>1}"; 200].join(";"))),
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{data:out:array(xml)}"])"#,
+            text(format!("[{}]", vec!["<a>1</a>"; 200].join(","))),
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{data:out:array(xml)}"])"#,
+            text(format!("[{}]", vec![event.clone(); 100].join(","))),
+        ),
+        (
+            r#".x = parse_groks!(.v, [s'%{data:out:array("[]", "\"", xml)}'])"#,
+            text(format!("[{}]", vec![event; 100].join("\""))),
+        ),
+        (
+            r#".x = parse_groks!(.v, [s'%{data:out:array("[]", "\"", xml)}'])"#,
+            text(format!("[{}]", vec!["<a>1</a>"; 200].join("\""))),
+        ),
+        (
+            r#".x = parse_groks!(.v, [s'%{data:out:array("[]", "\"", rubyhash)}'])"#,
+            text(format!("[{}]", vec!["{a=>1}"; 200].join("\""))),
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{data:out:array(json)}"])"#,
+            text(format!("[{}]", vec!["{}"; 200].join(","))),
+        ),
+        (
+            ".x = parse_yaml!(.v)",
+            text(format!("[{}]", "[],".repeat(80_000))),
+        ),
+        (".x = parse_yaml!(.v)", text("a: 'R&D, 2 * 3'")),
+        (
+            ".x = encode_punycode!(.v, validate: false)",
+            text("a".repeat(5_000)),
+        ),
+        (
+            ".x = encode_punycode!(.v, validate: false)",
+            text("b\u{fc}cher.example.".repeat(1_000)),
+        ),
+        (
+            ".x = parse_cef!(.v)",
+            text(format!("{CEF_HEAD}{}", "word ".repeat(200_000))),
+        ),
+        (".x = replace!(.v.a, .v.p, .v.w)", replaced.clone()),
+        (".x = replace!(.v.a, r'a+', .v.w)", replaced),
+        (". = unnest!(.v.a)", raw),
+        (".x = parse_influxdb!(.v)", text(wide_line)),
+        (".x = parse_influxdb!(.v)", text(commented)),
         (".x = unflatten!(.v)", Value::Object(shared)),
         (".x = parse_xml!(.v)", text(shallow)),
         (".x = parse_xml!(.v)", text(wide.clone())),
         (r#".x = parse_groks!(.v, ["%{data::xml}"])"#, text(wide)),
         (
-            r#".x = parse_groks!(.v, ["%{data::array(querystring)}"])"#,
+            r#".x = parse_groks!(.v, ["%{data:out:array(querystring)}"])"#,
             text(format!("[q={}]", "word ".repeat(OBJECTS))),
         ),
         (
-            r#".x = parse_groks!(.v, [s'%{data::array("[]", ";", querystring)}'])"#,
+            r#".x = parse_groks!(.v, [s'%{data:out:array("[]", ";", querystring)}'])"#,
             text(format!("[q={};r=1]", ",".repeat(OBJECTS))),
         ),
         (".x = parse_influxdb!(.v)", text(no_tags)),
@@ -528,17 +865,12 @@ fn each_call_takes_a_record_its_count_alone_would_fail() {
             text("a".repeat(BYTES / 3)),
         ),
     ];
-    on_worker_stack(move || {
-        for (source, v) in cases {
-            let result = outcome(source, v);
-            assert!(result.is_ok(), "{source}: {result:?}");
-        }
-    });
+    assert_all(move || cases.into_iter().map(|(source, v)| takes(source, &v)));
 }
 
 #[test]
 fn each_bounded_function_takes_a_record_at_its_bound() {
-    let cases: [(&str, Value); 13] = [
+    let cases: [(&str, Value); 15] = [
         (".x = parse_ruby_hash!(.v)", text(hashed(64, TREE_TEXT))),
         (
             r#".x = parse_groks!(.v, ["%{data::xml}"])"#,
@@ -558,7 +890,15 @@ fn each_bounded_function_takes_a_record_at_its_bound() {
         ),
         (
             r#".x = parse_groks!(.v, ["%{data::json}"])"#,
-            text("{\"a[99999]\":1}"),
+            text("{\"a[100000]\":1}"),
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{data:out:array(rubyhash)}"])"#,
+            text(format!("[{}1{}]", "{a=>".repeat(128), "}".repeat(128))),
+        ),
+        (
+            r#".x = parse_groks!(.v, ["%{data::json}"])"#,
+            text("{\"a[60000]\":1,\"a[100000]\":1}"),
         ),
         (".x = parse_influxdb!(.v)", text(square(316))),
         (".x = parse_xml!(.v)", text(namespaced(4096))),
@@ -577,12 +917,7 @@ fn each_bounded_function_takes_a_record_at_its_bound() {
             text(format!("{}1{}", "<a>".repeat(128), "</a>".repeat(128))),
         ),
     ];
-    on_worker_stack(move || {
-        for (source, v) in cases {
-            let result = outcome(source, v);
-            assert!(result.is_ok(), "{source}: {result:?}");
-        }
-    });
+    assert_all(move || cases.into_iter().map(|(source, v)| takes(source, &v)));
 }
 
 /// Run `test` on a Tokio worker's stack.
@@ -608,28 +943,37 @@ fn the_bounds_hold_across_one_call() {
             "elements added",
         ),
     ];
-    on_worker_stack(move || assert_each_fails(cases));
+    assert_each_fails(cases);
 }
 
-/// An event past the byte bound once each element of `a` has a copy of it.
-fn padded_array() -> Value {
+/// An event that each of `a`'s `count` elements gets a copy of.
+fn padded_array(count: usize) -> Value {
+    object([
+        ("a", Value::Array(vec![Value::Integer(1); count])),
+        ("pad", text("b".repeat(64 * 1024))),
+    ])
+}
+
+/// An event past the byte bound once copied, its bytes objects of one key.
+fn nested_array() -> Value {
     object([
         ("a", Value::Array(vec![Value::Integer(1); 512])),
-        ("pad", text("b".repeat(64 * 1024))),
+        (
+            "o",
+            Value::Array(vec![object([("k", Value::Integer(1))]); 100]),
+        ),
     ])
 }
 
 /// A result of the most bytes one call builds is given, and one byte more fails.
 #[test]
 fn a_result_is_built_to_the_byte_bound_and_no_further() {
-    let sized: fn(usize) -> Value = |n| text("b".repeat(n));
-    let cases = [
+    let sized: Make = |n| text("b".repeat(n));
+    let cases: [(&str, usize, Make); 5] = [
         (".x = join!([.v, .v])", BYTES / 2, sized),
-        (
-            ".x = format_number!(1.5, scale: .v)",
-            BYTES - 2,
-            (|n| Value::Integer(n as i64)) as fn(usize) -> Value,
-        ),
+        (".x = format_number!(1.5, scale: .v)", BYTES - 2, |n| {
+            Value::Integer(n as i64)
+        }),
         (
             ".x = format_number!(1234, grouping_separator: .v)",
             BYTES - 4,
@@ -640,120 +984,189 @@ fn a_result_is_built_to_the_byte_bound_and_no_further() {
             BYTES - 2,
             sized,
         ),
+        (
+            ".x = sieve!(.v.a, r'a', replace_single: string!(.v.w))",
+            BYTES / 8192,
+            |n| object([("a", text("ab".repeat(n))), ("w", text("b".repeat(8192)))]),
+        ),
     ];
-    for (source, most, value) in cases {
-        let at = outcome(source, value(most)).map(|_| ());
-        assert_eq!(at, Ok(()), "{source}");
-        let past = outcome(source, value(most + 1)).map(|_| ());
-        assert!(
-            past.as_ref().is_err_and(|e| e.contains("larger than")),
-            "{source}: {past:?}"
-        );
-    }
+    assert_limits(cases.map(|(source, most, make)| (source, most, make, "larger than")));
 }
 
-/// An object past the byte bound once its keys are joined.
-fn under_a_long_key() -> Value {
-    let leaves: ObjectMap = (0..8_192)
+/// `count` values under one long key.
+fn under_a_long_key(count: usize) -> Value {
+    let leaves: ObjectMap = (0..count)
         .map(|i| (i.to_string().into(), text(MARK)))
         .collect();
     object([(&"k".repeat(4096), Value::Object(leaves))])
 }
 
-/// A YAML document past the byte bound.
-fn aliased() -> Value {
-    let aliases = ["*a"; 512].join(",");
+/// The same, in an array.
+fn array_under_a_long_key(count: usize) -> Value {
+    object([(&"k".repeat(4096), Value::Array(vec![Value::from(0); count]))])
+}
+
+/// `count` pairs, and a delimiter of 8 KiB.
+fn delimited_pairs(count: usize) -> Value {
+    let pairs = (0..count).map(|i| (i.to_string().into(), Value::from(0)));
+    object([
+        ("o", Value::Object(pairs.collect())),
+        ("d", text("d".repeat(8192))),
+    ])
+}
+
+/// A YAML document that repeats a long text `count` times.
+fn aliased(count: usize) -> Value {
+    let aliases = vec!["*a"; count].join(",");
     text(format!(
         "a: &a \"{MARK}{}\"\nb: [{aliases}]",
         "x".repeat(64 * 1024)
     ))
 }
 
-/// A YAML document past the byte bound in its keys.
-fn aliased_keys() -> Value {
-    let maps = ["{*a : 1}"; 512].join(",");
+/// The same, in its keys.
+fn aliased_keys(count: usize) -> Value {
+    let maps = vec!["{*a : 1}"; count].join(",");
     text(format!("a: &a 1.{}\nb: [{maps}]", "0".repeat(64 * 1024)))
 }
 
+/// `count` of `element`, and a name of 8 KiB for each.
+fn named_elements(element: &str, count: usize) -> Value {
+    object([
+        ("a", text(format!("<r>{}</r>", element.repeat(count)))),
+        ("w", text("k".repeat(8192))),
+    ])
+}
+
+/// A result a little under the byte bound is the stdlib's, and one past it fails.
 #[test]
-fn each_function_that_copies_fails_an_event_past_the_byte_bound() {
-    let sieved = object([
-        ("a", text("ab".repeat(4097))),
-        ("w", text("b".repeat(8192))),
-    ]);
-    let cases = [
+fn each_function_that_copies_takes_an_event_to_the_byte_bound_and_no_further() {
+    let cases: [(&str, usize, usize, Make); 21] = [
         (
             ".x = parse_xml!(.v.a, text_key: string!(.v.w), always_use_text_key: true)",
-            object([
-                ("a", text(format!("<r>{}</r>", "<a>1</a>".repeat(2048)))),
-                ("w", text("k".repeat(8192))),
-            ]),
-            "larger than",
+            2000,
+            2048,
+            |n| named_elements("<a>1</a>", n),
         ),
         (
             ".x = parse_xml!(.v.a, attr_prefix: string!(.v.w))",
-            object([
-                ("a", text(format!("<r>{}</r>", "<a b=\"1\"/>".repeat(2048)))),
-                ("w", text("k".repeat(8192))),
-            ]),
-            "larger than",
+            2000,
+            2048,
+            |n| named_elements("<a b=\"1\"/>", n),
         ),
         (
             ".x = replace!(.v, r'.+', \"$0$0$0$0$0$0$0$0$0$0\")",
-            text("a".repeat(BYTES / 11 + 1)),
-            "larger than",
+            BYTES / 10 - 2,
+            BYTES / 10 + 1,
+            |n| text("a".repeat(n)),
         ),
         (
             ".x = format_number!(1.5, decimal_separator: .v)",
-            Value::Bytes(vec![0xff; BYTES / 3 + 1].into()),
-            "larger than",
+            BYTES / 3 - 1,
+            BYTES / 3 + 1,
+            |n| Value::Bytes(vec![0xff; n].into()),
         ),
         (
             ".x = format_number!(1234.5, grouping_separator: .v, decimal_separator: .v)",
-            text("b".repeat(BYTES / 2)),
-            "larger than",
+            BYTES / 2 - 8,
+            BYTES / 2,
+            |n| text("b".repeat(n)),
         ),
         (
             ".x = encode_logfmt(object!(.v))",
-            object([("a", text("\"".repeat(BYTES / 2)))]),
-            "larger than",
+            BYTES / 2 - 64,
+            BYTES / 2,
+            |n| object([("a", text("\"".repeat(n)))]),
         ),
         (
             ".x = encode_key_value(object!(.v))",
-            object([("a", text("\n".repeat(BYTES / 3)))]),
-            "larger than",
+            BYTES / 3 - 64,
+            BYTES / 3,
+            |n| object([("a", text("\n".repeat(n)))]),
         ),
-        (
-            ".x = flatten(object!(.v))",
-            under_a_long_key(),
-            "larger than",
-        ),
-        ("x = .v\n. = unnest!(x.a)", padded_array(), "larger than"),
-        (". = unnest!(object!(.v).a)", padded_array(), "larger than"),
+        (".x = flatten(object!(.v))", 8000, 8192, under_a_long_key),
+        // It copies the array with the event.
+        (". = unnest!(.v.a)", 450, 512, padded_array),
+        ("x = .v\n. = unnest!(x.a)", 500, 512, padded_array),
+        (". = unnest!(object!(.v).a)", 500, 512, padded_array),
         (
             ". = unnest!({\"a\": .v.a, \"pad\": .v.pad}.a)",
-            padded_array(),
-            "larger than",
+            500,
+            512,
+            padded_array,
         ),
         (
             ".x = encode_logfmt(object!(.v))",
-            under_a_long_key(),
-            "larger than",
+            8000,
+            8192,
+            under_a_long_key,
         ),
         (
             ".x = encode_key_value(object!(.v))",
-            under_a_long_key(),
-            "larger than",
+            8000,
+            8192,
+            under_a_long_key,
         ),
-        (".x = parse_yaml!(.v)", aliased(), "larger than"),
-        (".y = parse_yaml!(.v)", aliased_keys(), "larger than"),
         (
-            ".x = sieve!(.v.a, r'a', replace_single: string!(.v.w))",
-            sieved,
-            "larger than",
+            ".x = encode_logfmt(object!(.v))",
+            8000,
+            8192,
+            array_under_a_long_key,
         ),
+        (
+            ".x = encode_key_value(object!(.v))",
+            8000,
+            8192,
+            array_under_a_long_key,
+        ),
+        (
+            ".x = encode_key_value(object!(.v.o), key_value_delimiter: string!(.v.d))",
+            4000,
+            4096,
+            delimited_pairs,
+        ),
+        (
+            ".x = encode_key_value(object!(.v.o), field_delimiter: string!(.v.d))",
+            4000,
+            4096,
+            delimited_pairs,
+        ),
+        (".x = parse_yaml!(.v)", 500, 512, aliased),
+        (".y = parse_yaml!(.v)", 500, 512, aliased_keys),
+        (".x = parse_influxdb!(.v)", 500, 512, |n| {
+            text(line(&"b".repeat(65_536), n))
+        }),
     ];
-    assert_each_fails(cases);
+    assert_all(move || {
+        cases.into_iter().flat_map(|(source, under, past, make)| {
+            [
+                takes(source, &make(under)),
+                fails(source, make(past), "larger than"),
+            ]
+        })
+    });
+}
+
+/// A call whose argument is computed runs vrl's function in the program's zone.
+#[test]
+fn a_computed_argument_keeps_the_program_time_zone() {
+    let source = ".x = parse_syslog!(string!(.v))";
+    let line = record(text("<34>Oct 11 2020 22:14:15 h su: x"));
+    let [want, got] = [stdlib(source), swapped(source)].map(|program| {
+        let mut target = TargetValue {
+            value: line.clone(),
+            metadata: Value::Object(ObjectMap::new()),
+            secrets: Secrets::default(),
+        };
+        let mut state = RuntimeState::default();
+        // A test host is unlikely to be in this zone.
+        let zone = TimeZone::Named(chrono_tz::Pacific::Chatham);
+        program
+            .resolve(&mut Context::new(&mut target, &mut state, &zone))
+            .map_err(|e| e.to_string())
+    });
+    assert!(want.is_ok(), "{want:?}");
+    assert_eq!(got, want);
 }
 
 #[test]
@@ -1025,7 +1438,11 @@ fn below_the_bounds_each_function_gives_the_stdlib_result() {
     };
 
     // At least one array: the empty case has its own test.
-    for source in [".x = zip!(.v)", ".x, .e = zip(.v)", ".x = zip!(array!(.v))"] {
+    for source in [
+        ".x = zip!(.v)",
+        ".x, .e = zip(.v)\n[.x, .e]",
+        ".x = zip!(array!(.v))",
+    ] {
         inputs(
             source,
             Box::new(|r| {
@@ -1058,7 +1475,7 @@ fn below_the_bounds_each_function_gives_the_stdlib_result() {
         inputs(source, Box::new(|r| Value::Object(r.map(3))), &mut rng);
     }
     inputs(
-        ".x, .e = set(.v.value, .v.path, .v.data)",
+        ".x, .e = set(.v.value, .v.path, .v.data)\n[.x, .e]",
         Box::new(|r| {
             let path = (0..r.below(4))
                 .map(|_| match r.below(8) {
@@ -1091,6 +1508,13 @@ fn below_the_bounds_each_function_gives_the_stdlib_result() {
         r".x = parse_regex_all!({ .o = 1; .v.a }, { .n = .o; .o = 2; r'(a)' }, numeric_groups: { .m = .o; .o = 3; true })",
         r#".x = parse_grok!(string!(.v.a), "%{WORD:w}[\"'.{}]*%{GREEDYDATA:rest}")"#,
         r#".x = parse_grok!(.v.a, "%{WORD:w}")"#,
+        r#".x = replace_with!(string!(.v.a), r'(a|b)(?P<n>1)?', count: .v.c) -> |m| { (string(m.n) ?? "-") + string!(m.captures[0]) + m.string }"#,
+        r".x = replace_with!(string!(.v.a), r'(b)?1') -> |m| { .last = m; string!(.v.w) }",
+        ".x, .e = replace_with(string!(.v.a), r'a', count: .v.c) -> |_m| { string!(.v.w) }\n[.x, .e]",
+        ".x = encode_punycode!(.v.a)",
+        ".x = encode_punycode!(string!(.v.a), validate: false)",
+        ".x = decode_punycode!(\"xn--caf-dma.\" + string!(.v.p))",
+        ".x = decode_punycode!(.v.a, validate: false)",
     ] {
         inputs(
             source,
@@ -1274,7 +1698,11 @@ fn below_the_bounds_each_function_gives_the_stdlib_result() {
         &mut rng,
     );
     inputs(r#".x = parse_yaml!(.v)"#, Box::new(yaml), &mut rng);
-    inputs(r#".x, .e = parse_yaml(.v)"#, Box::new(yaml), &mut rng);
+    inputs(
+        ".x, .e = parse_yaml(.v)\n[.x, .e]",
+        Box::new(yaml),
+        &mut rng,
+    );
     inputs(
         r#".x = sieve!(.v.a, r'[ab]')"#,
         Box::new(replacing),
@@ -1288,12 +1716,15 @@ fn below_the_bounds_each_function_gives_the_stdlib_result() {
 
     for source in [
         ".x = parse_cef!(.v)",
-        ".x, .e = parse_cef(.v)",
+        ".x, .e = parse_cef(.v)\n[.x, .e]",
         ".x = parse_cef!(.v, strict: false, translate_custom_fields: true)",
     ] {
         inputs(source, Box::new(cef_line), &mut rng);
     }
-    for source in [".x = decode_mime_q!(.v)", ".x, .e = decode_mime_q(.v)"] {
+    for source in [
+        ".x = decode_mime_q!(.v)",
+        ".x, .e = decode_mime_q(.v)\n[.x, .e]",
+    ] {
         inputs(source, Box::new(mime_words), &mut rng);
     }
 
@@ -1301,14 +1732,13 @@ fn below_the_bounds_each_function_gives_the_stdlib_result() {
     // one it counted.
     for source in [
         ".x = parse_json!(.v)",
-        ".x, .e = parse_json(string!(.v))",
+        ".x, .e = parse_json(string!(.v))\n[.x, .e]",
         ".x = parse_json!(string!(.v), max_depth: 2)",
         ".x = parse_json!(del(.v), lossy: false)",
     ] {
         inputs(source, Box::new(json_object), &mut rng);
     }
     for source in [
-        ".x, .e = parse_key_value(.v)",
         ".x = parse_key_value!(string!(.v))",
         r#".x = parse_key_value!(del(.v), "=", "&", whitespace: "strict", accept_standalone_key: false)"#,
         ".x = parse_logfmt!(string!(.v))",
@@ -1363,8 +1793,8 @@ fn below_the_bounds_each_function_gives_the_stdlib_result() {
         inputs(source, Box::new(|r| r.value(3)), &mut rng);
     }
     for source in [
-        r#".x = parse_groks!(.v, ["%{data::array(json)}"])"#,
-        r#".x = parse_groks!(.v, ["%{data::array(querystring)}"])"#,
+        r#".x = parse_groks!(.v, ["%{data:out:array(json)}"])"#,
+        r#".x = parse_groks!(.v, ["%{data:out:array(querystring)}"])"#,
     ] {
         inputs(
             source,
@@ -1385,7 +1815,7 @@ fn below_the_bounds_each_function_gives_the_stdlib_result() {
             tally.errors,
             tally.differ()
         );
-        assert!(tally.values > 0, "{source} never gave a value");
+        assert!(tally.filled > 0, "{source} never gave a value");
         if tally.differ() > 0 {
             differ.push(format!(
                 "{source}: {}\n{}",

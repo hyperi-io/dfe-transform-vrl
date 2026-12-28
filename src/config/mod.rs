@@ -26,5 +26,5 @@ pub mod validate;
 pub use loader::{
     Config, ENV_PREFIX, EnrichmentSourceConfig, EnrichmentTableConfig, FileFormat, PipelineConfig,
     RefreshConfig, SaslConfig, SaslMechanism, SinkConfig, SourceConfig, TlsConfig, TransformConfig,
-    Transport,
+    Transport, VrlConfig,
 };

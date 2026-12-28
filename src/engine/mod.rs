@@ -9,7 +9,7 @@
 //! VRL transform engine.
 //!
 //! Compiles VRL source code at startup and executes compiled programs
-//! against events in-process. No Vector subprocess needed.
+//! against events in-process.
 
 pub mod bounded;
 pub mod budget;

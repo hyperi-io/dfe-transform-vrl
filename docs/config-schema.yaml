@@ -5,8 +5,8 @@ description: |-
 
   ## This struct is the wrapper's half of the `--config` file
 
-  It owns `pipeline`, `source`, `sink`, `transforms`, `enrichment_tables` and
-  `dlq`.
+  It owns `pipeline`, `source`, `sink`, `transforms`, `vrl`, `enrichment_tables`
+  and `dlq`.
   scalo's own sections -- `metrics`, `logger`, `memory`, `scaling`,
   `worker_pool`, `batch_processing`, `self_regulation`, `version_check`,
   `otel_tracing` --
@@ -24,6 +24,7 @@ description: |-
   - `sink.max_buffer_bytes` -- rdkafka `queue.buffering.max.kbytes` at creation
   - `sink.librdkafka_options` -- passed to `ClientConfig` at creation
   - `transforms.*` -- VRL programs compiled at startup, immutable for process lifetime
+  - `vrl.*` -- the limits compiled into the programs
   - `dlq.*` -- the dead-letter queue is spawned at startup
 type: object
 properties:
@@ -101,6 +102,10 @@ properties:
     default:
       dir: null
       files: null
+  vrl:
+    $ref: "#/$defs/VrlConfig"
+    default:
+      limit_scale: 1
   enrichment_tables:
     type: array
     items:
@@ -827,6 +832,19 @@ $defs:
         items:
           type: string
         default: null
+  VrlConfig:
+    description: How the VRL programs run.
+    type: object
+    properties:
+      limit_scale:
+        description: |-
+          Multiplies the limits on the bytes and values one record may take, for a
+          pod given more memory. A limit that is there for time stays as it is.
+        type: integer
+        format: uint8
+        minimum: 1
+        maximum: 16
+        default: 1
   EnrichmentTableConfig:
     description: |-
       Enrichment table configuration.

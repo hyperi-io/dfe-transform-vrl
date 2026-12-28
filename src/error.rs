@@ -34,6 +34,9 @@ pub enum Error {
     #[error("serialisation error: {0}")]
     Serialisation(String),
 
+    #[error("payload holds more than {0} JSON values")]
+    OverValueLimit(usize),
+
     #[error("YAML error: {0}")]
     Yaml(#[from] scalo::yaml::YamlError),
 

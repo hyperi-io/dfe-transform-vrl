@@ -126,6 +126,9 @@ pipeline:
 #   #   - "/etc/dfe-transform-vrl/transforms/02_enrich.vrl"
 #   #   - "/etc/dfe-transform-vrl/transforms/03_filter.vrl"
 
+# vrl:
+#   limit_scale: 1                                   # 1 to 16, multiplies the memory limits on one record
+
 # --- OPTIONAL: bundled filebeat-compat pipeline (LEGACY, DFE/XDR 2.0 and 2.1) -
 # Pre-canned pure-VRL port of the DFE 2.1 filebeat templates (Cisco Meraki /
 # IOS / Umbrella). Being replaced by dfe-transform-elastic - see

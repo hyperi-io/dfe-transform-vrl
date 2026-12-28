@@ -19,7 +19,7 @@
 mod guards;
 mod values;
 
-pub(crate) use values::{MAX_VALUES, json_units};
+pub(crate) use values::json_units;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -31,13 +31,14 @@ use super::grippo::{ParseGroks, resolves_again_alike};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use vrl::compiler::expression::{Expr, FunctionExpression, Query, Target as QueryTarget};
-use vrl::compiler::function::{ArgumentList, Compiled, Example, FunctionCompileContext, Parameter};
+use vrl::compiler::expression::{Expr, FunctionExpression, Target as QueryTarget};
+use vrl::compiler::function::{
+    ArgumentList, Closure, Compiled, Example, FunctionCompileContext, Parameter, closure,
+};
 use vrl::compiler::state::TypeState;
 use vrl::compiler::value::{ValueError, VrlValueConvert};
 use vrl::compiler::{Context, Expression, ExpressionError, Function, Resolved, TypeDef};
 use vrl::core::encode_key_value;
-use vrl::datadog_grok::parse_grok_rules::GrokRule;
 use vrl::diagnostic::{DiagnosticMessage, Label, Span};
 use vrl::parsing::ruby_hash::parse_ruby_hash;
 use vrl::parsing::xml::{Document, Node as XmlNode, ParseXmlConfig, XML_RE, process_node};
@@ -46,18 +47,66 @@ use vrl::value::{KeyString, Kind, ObjectMap, Value, kind::Collection};
 
 /// The most levels of nesting one call builds or reads from a record.
 const MAX_DEPTH: usize = 128;
-/// The most elements one `set` call adds to arrays ahead of the ones it sets.
-const MAX_PADDING: usize = 100_000;
-/// The most bytes one call builds.
-const MAX_BYTES: usize = 32 << 20;
+/// The most elements that move while negative indexes add ahead of an array's
+/// first, since vrl adds each one at the front.
+const MAX_MOVED: usize = 50_000_000;
 /// The most `xmlns` one document holds, since each element that declares a
 /// namespace takes a copy of every one it inherits.
 const MAX_NAMESPACES: usize = 4096;
 /// The most depth times length, in bytes, one hash literal holds.
 const MAX_DEPTH_BYTES: usize = 16 << 20;
-/// The most objects one call builds from its value's items or the parts of its
-/// keys, each weighing 8 of the values a record may hold.
-const MAX_OBJECTS: usize = values::MAX_VALUES / 8;
+/// The most bytes `parse_cef` reads to find one line's keys.
+const MAX_KEY_WORK: usize = 32 << 20;
+/// The most names one XML document's attributes and prefixes are compared with.
+const MAX_NAME_WORK: usize = 64 << 20;
+/// The most levels one YAML document's flow collections take to read.
+const MAX_FLOW_WORK: usize = 64 << 20;
+/// The most characters one punycode label holds. The work grows with the square.
+const MAX_LABEL: usize = 256;
+
+/// `vrl.limit_scale`, which multiplies the limits on bytes and counts. A limit
+/// that is there for time stays as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scale(u8);
+
+impl Default for Scale {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+impl Scale {
+    #[must_use]
+    pub const fn new(scale: u8) -> Self {
+        Self(scale)
+    }
+
+    const fn of(self, limit: usize) -> usize {
+        limit.saturating_mul(self.0 as usize)
+    }
+
+    /// The most values one JSON document holds, an object counting as
+    /// [`values::OBJECT`].
+    pub(crate) const fn values(self) -> usize {
+        self.of(values::MAX_VALUES)
+    }
+
+    /// The most objects one call builds from its value's items or the parts of
+    /// its keys, each weighing [`values::OBJECT`] of the values a record may hold.
+    const fn objects(self) -> usize {
+        self.values() / values::OBJECT
+    }
+
+    /// The most bytes one call builds.
+    const fn bytes(self) -> usize {
+        self.of(32 << 20)
+    }
+
+    /// The most elements one call adds to arrays ahead of the ones it sets.
+    const fn padding(self) -> usize {
+        self.of(100_000)
+    }
+}
 
 /// The most one `parse_groks` pattern weighs once compiled, in bytes.
 const MAX_PATTERN_WEIGHT: usize = 32 << 20;
@@ -68,7 +117,7 @@ const MAX_PATTERNS_WEIGHT: usize = 128 << 20;
 type Run = fn(&Call, &mut Context) -> Resolved;
 
 /// Functions whose run resolves the call's arguments itself.
-const BOUNDED: [(&str, Run); 12] = [
+const BOUNDED: [(&str, Run); 13] = [
     ("encode_key_value", key_value),
     ("encode_logfmt", logfmt),
     ("flatten", flatten),
@@ -77,6 +126,7 @@ const BOUNDED: [(&str, Run); 12] = [
     ("parse_groks", guards::groks),
     ("parse_ruby_hash", ruby_hash),
     ("parse_xml", xml),
+    ("replace_with", replace_with),
     ("set", set),
     ("sieve", sieve),
     ("unflatten", unflatten),
@@ -84,19 +134,23 @@ const BOUNDED: [(&str, Run); 12] = [
 ];
 
 /// Functions whose run checks the call's arguments and then runs vrl's.
-const CHECKED: [(&str, Run); 7] = [
+const CHECKED: [(&str, Run); 10] = [
+    ("decode_punycode", punycode),
+    ("encode_punycode", punycode),
+    ("parse_cef", cef),
     ("parse_influxdb", guards::influxdb),
     ("parse_json", values::json),
     ("parse_yaml", yaml),
     ("replace", replace),
-    ("tag_types_externally", values::entries),
-    ("to_entries", values::entries),
+    ("tag_types_externally", values::tag_types),
+    ("to_entries", values::to_entries),
     ("zip", zip),
 ];
 
-/// `functions` with each one that has a bounded version replaced by it.
+/// `functions` with each one that has a bounded version replaced by it, on
+/// limits multiplied by `scale`.
 #[must_use]
-pub fn bound(functions: Vec<Box<dyn Function>>) -> Vec<Box<dyn Function>> {
+pub fn bound(functions: Vec<Box<dyn Function>>, scale: Scale) -> Vec<Box<dyn Function>> {
     functions
         .into_iter()
         .map(|upstream| {
@@ -105,7 +159,7 @@ pub fn bound(functions: Vec<Box<dyn Function>>) -> Vec<Box<dyn Function>> {
                 let found = table.iter().find(|(bounded, _)| *bounded == name);
                 found.map(|&(_, run)| run)
             };
-            let limit = values::limit(name);
+            let limit = values::limit(name, scale);
             let (run, checked) = match (run_in(&BOUNDED), run_in(&CHECKED)) {
                 (Some(run), _) => (run, false),
                 (None, Some(run)) => (run, true),
@@ -117,6 +171,7 @@ pub fn bound(functions: Vec<Box<dyn Function>>) -> Vec<Box<dyn Function>> {
                 run,
                 checked,
                 limit: limit.unwrap_or(usize::MAX),
+                scale,
                 weight: AtomicUsize::new(0),
             }) as Box<dyn Function>
         })
@@ -132,6 +187,7 @@ struct Bounded {
     checked: bool,
     /// The longest value the function takes.
     limit: usize,
+    scale: Scale,
     /// What the program's `parse_groks` patterns compiled so far weigh.
     weight: AtomicUsize,
 }
@@ -181,24 +237,8 @@ impl Function for Bounded {
         self.upstream.category()
     }
 
-    fn internal_failure_reasons(&self) -> &'static [&'static str] {
-        self.upstream.internal_failure_reasons()
-    }
-
     fn return_kind(&self) -> u16 {
         self.upstream.return_kind()
-    }
-
-    fn return_rules(&self) -> &'static [&'static str] {
-        self.upstream.return_rules()
-    }
-
-    fn notices(&self) -> &'static [&'static str] {
-        self.upstream.notices()
-    }
-
-    fn pure(&self) -> bool {
-        self.upstream.pure()
     }
 
     fn examples(&self) -> &'static [Example] {
@@ -209,16 +249,16 @@ impl Function for Bounded {
         self.upstream.parameters()
     }
 
+    fn closure(&self) -> Option<closure::Definition> {
+        self.upstream.closure()
+    }
+
     fn compile(
         &self,
         state: &TypeState,
         ctx: &mut FunctionCompileContext,
         arguments: ArgumentList,
     ) -> Compiled {
-        let query = match self.upstream.identifier() {
-            "unnest" => Some(arguments.required_query("path")?),
-            _ => None,
-        };
         // The compiler reports an `except` that isn't a list of constant strings.
         let except = match self.upstream.identifier() {
             "flatten" => arguments
@@ -234,33 +274,30 @@ impl Function for Bounded {
                 .collect(),
             _ => Vec::new(),
         };
-        let (patterns, groks) = match self.upstream.identifier() {
-            "parse_groks" => (
-                guards::Patterns::read(state, &arguments),
-                ParseGroks::build(state, &arguments),
-            ),
-            _ => (None, None),
+        let patterns = match self.upstream.identifier() {
+            "parse_groks" => guards::Patterns::read(state, &arguments),
+            _ => None,
         };
+        let groks = patterns
+            .as_ref()
+            .and_then(|read| ParseGroks::build(&read.patterns, &read.aliases));
         let mut values: Vec<_> = self
             .upstream
             .parameters()
             .iter()
-            .filter_map(|p| Some((p.keyword, arguments.optional(p.keyword)?)))
+            .filter(|p| arguments.optional(p.keyword).is_some())
+            .map(|p| (p.keyword, arguments.required_expr(p.keyword)))
             .collect();
         // vrl resolves `pattern` after a call's other arguments.
         values.sort_by_key(|(keyword, _)| *keyword == "pattern");
-        let first = values
-            .first()
-            .map(|(keyword, _)| arguments.required_expr(keyword));
         // A checked call resolves its arguments to check them, so where one
         // can't resolve twice the function reads the values checked.
-        let steady = values
-            .iter()
-            .all(|(k, _)| resolves_again_alike(&arguments.required_expr(k)));
+        let steady = values.iter().all(|(_, expr)| resolves_again_alike(expr));
         let program = (self.checked && !steady).then(|| {
             let keywords = values.iter().map(|(k, _)| *k);
             values::source(state, &arguments, keywords)
         });
+        let closure = arguments.optional_closure().cloned();
         let upstream = self.upstream.compile(state, ctx, arguments)?;
         if let Some(groks) = &groks {
             self.weigh(groks)
@@ -280,20 +317,17 @@ impl Function for Bounded {
                 Some(compiled.ok_or_else(failed)?)
             }
         };
-        let rules = patterns.and_then(|patterns| patterns.rules()).map(|rules| {
-            let needed = guards::checks(&rules);
-            (Arc::new(rules), needed)
-        });
+        let rules = patterns.and_then(|patterns| patterns.rules());
         Ok(Call {
             run: self.run,
             name: self.upstream.identifier(),
             limit: self.limit,
+            scale: self.scale,
             values,
-            query,
+            closure,
             except,
-            first,
             once,
-            rules,
+            rules: rules.map(|rules| Arc::new(rules.into())),
             groks: groks.map(Arc::new),
             upstream,
         }
@@ -308,16 +342,17 @@ struct Call {
     run: Run,
     name: &'static str,
     limit: usize,
-    values: Vec<(&'static str, Box<dyn Expression>)>,
-    query: Option<Query>,
+    scale: Scale,
+    /// The arguments given, the one a checked call checks first.
+    values: Vec<(&'static str, Expr)>,
+    /// The block `replace_with` runs on each match.
+    closure: Option<Closure>,
     except: Vec<KeyString>,
-    /// The call's first argument, which a checked call reads where it is.
-    first: Option<Expr>,
     /// The function compiled to read a checked call's values, where the call's
     /// arguments can't resolve twice.
     once: Option<Box<dyn Expression>>,
     /// `parse_groks`'s compiled patterns and what their filters need checked.
-    rules: Option<(Arc<Vec<GrokRule>>, guards::Checks)>,
+    rules: Option<Arc<guards::Rules>>,
     /// `parse_groks`'s patterns on grippo, where it takes them.
     groks: Option<Arc<ParseGroks>>,
     upstream: Box<dyn Expression>,
@@ -349,20 +384,38 @@ impl FunctionExpression for Call {
     }
 }
 
+/// Optional text, or its default.
+fn text_or<'a>(given: Option<&'a Value>, default: &'a str) -> Result<Cow<'a, str>, ValueError> {
+    given.map_or(Ok(Cow::Borrowed(default)), Value::try_bytes_utf8_lossy)
+}
+
 fn too_deep(function: &str) -> ExpressionError {
     format!("{function}: more than {MAX_DEPTH} levels of nesting").into()
 }
 
-fn too_large(function: &str) -> ExpressionError {
-    format!("{function}: the result would be larger than {MAX_BYTES} bytes").into()
+fn too_large(function: &str, scale: Scale) -> ExpressionError {
+    let most = scale.bytes();
+    format!("{function}: the result would be larger than {most} bytes").into()
 }
 
-fn too_many_objects(function: &str) -> ExpressionError {
-    format!("{function}: more than {MAX_OBJECTS} objects to build").into()
+fn too_many_objects(function: &str, scale: Scale) -> ExpressionError {
+    let most = scale.objects();
+    format!("{function}: more than {most} objects to build").into()
 }
 
-fn too_padded(function: &str) -> ExpressionError {
-    format!("{function}: more than {MAX_PADDING} elements added ahead of the ones set").into()
+fn too_padded(function: &str, scale: Scale) -> ExpressionError {
+    let most = scale.padding();
+    format!("{function}: more than {most} elements added ahead of the ones set").into()
+}
+
+fn too_far_back(function: &str) -> ExpressionError {
+    format!("{function}: a negative index is too far ahead of an array's first element").into()
+}
+
+/// How many elements move when `added` go in one at a time ahead of `len`.
+const fn moved(len: usize, added: usize) -> usize {
+    let own = added.saturating_mul(added.saturating_sub(1)) / 2;
+    added.saturating_mul(len).saturating_add(own)
 }
 
 /// vrl's `zip` never returns for one argument that holds no arrays.
@@ -383,6 +436,12 @@ struct Node {
     under: BTreeMap<KeyString, Self>,
 }
 
+/// The objects one `unflatten` call has made.
+struct Made {
+    objects: usize,
+    scale: Scale,
+}
+
 /// `map` with each key split on `separator` into nested objects. `levels` is how
 /// much further the keys may nest.
 fn nest(
@@ -390,7 +449,7 @@ fn nest(
     separator: &str,
     recursive: bool,
     levels: usize,
-    made: &mut usize,
+    made: &mut Made,
 ) -> Result<ObjectMap, ExpressionError> {
     let mut root = Node::default();
     for (key, value) in map {
@@ -406,9 +465,9 @@ fn nest(
             node = match node.under.entry(part.into()) {
                 Entry::Occupied(made_already) => made_already.into_mut(),
                 Entry::Vacant(entry) => {
-                    *made += 1;
-                    if *made > MAX_OBJECTS {
-                        return Err(too_many_objects("unflatten"));
+                    made.objects += 1;
+                    if made.objects > made.scale.objects() {
+                        return Err(too_many_objects("unflatten", made.scale));
                     }
                     entry.insert(Node::default())
                 }
@@ -425,7 +484,7 @@ fn build(
     separator: &str,
     recursive: bool,
     levels: usize,
-    made: &mut usize,
+    made: &mut Made,
 ) -> Result<ObjectMap, ExpressionError> {
     let mut object = ObjectMap::new();
     for (key, node) in nodes {
@@ -452,32 +511,28 @@ fn unflatten(call: &Call, ctx: &mut Context) -> Resolved {
     let value = call.get(ctx, "value")?;
     let separator = call.optional(ctx, "separator")?;
     let recursive = call.optional(ctx, "recursive")?;
-    let separator = separator.map_or_else(
-        || Ok(".".into()),
-        |s| s.try_bytes_utf8_lossy().map(Cow::into_owned),
-    )?;
+    let separator = text_or(separator.as_ref(), ".")?;
     let recursive = recursive.map_or(Ok(true), Value::try_boolean)?;
     let map = value.try_object()?;
     if separator.is_empty() {
         return Err("unflatten: the separator must not be empty".into());
     }
-    Ok(Value::Object(nest(
-        map,
-        &separator,
-        recursive,
-        MAX_DEPTH - 1,
-        &mut 0,
-    )?))
+    let mut made = Made {
+        objects: 0,
+        scale: call.scale,
+    };
+    let nested = nest(map, &separator, recursive, MAX_DEPTH - 1, &mut made)?;
+    Ok(Value::Object(nested))
 }
 
-/// Fail a `path` that nests past the bound, or that pads an array of `value`
-/// past it.
-fn bounded_path(value: &Value, path: &OwnedValuePath) -> Result<(), ExpressionError> {
+/// Fail a `path` that nests past the bound, or that pads the arrays of `value`
+/// past one.
+fn bounded_path(value: &Value, path: &OwnedValuePath, scale: Scale) -> Result<(), ExpressionError> {
     if path.segments.len() > MAX_DEPTH {
         return Err(too_deep("set"));
     }
     let mut current = Some(value);
-    let mut padding = 0_usize;
+    let (mut padding, mut shifted) = (0_usize, 0_usize);
     for segment in &path.segments {
         current = match segment {
             OwnedSegment::Field(field) => current
@@ -490,8 +545,14 @@ fn bounded_path(value: &Value, path: &OwnedValuePath) -> Result<(), ExpressionEr
                     .unsigned_abs()
                     .saturating_add(usize::from(*index >= 0));
                 padding = padding.saturating_add(needed.saturating_sub(len.saturating_add(1)));
-                if padding > MAX_PADDING {
-                    return Err(too_padded("set"));
+                if padding > scale.padding() {
+                    return Err(too_padded("set", scale));
+                }
+                if *index < 0 {
+                    shifted = shifted.saturating_add(moved(len, needed.saturating_sub(len)));
+                }
+                if shifted > MAX_MOVED {
+                    return Err(too_far_back("set"));
                 }
                 let at = if *index >= 0 {
                     Some(index.unsigned_abs())
@@ -520,7 +581,7 @@ fn set(call: &Call, ctx: &mut Context) -> Resolved {
         }
     };
     let path = OwnedValuePath::try_from(segments)?;
-    bounded_path(&value, &path)?;
+    bounded_path(&value, &path, call.scale)?;
     value.insert(&path, data);
     Ok(value)
 }
@@ -577,8 +638,67 @@ fn element_starts(text: &str) -> usize {
         .count()
 }
 
+/// The longest document that can't pass [`MAX_NAME_WORK`], since an attribute is
+/// five bytes or more.
+const FEW_NAMES: usize = 32 << 10;
+
+/// The names compared to read `text` as XML. Each attribute is compared with the
+/// ones ahead of it on its element, and each prefix with the namespaces in scope.
+fn name_work(text: &str) -> usize {
+    let mut work = 0_usize;
+    // The namespaces in scope in each open element.
+    let mut scopes = Vec::new();
+    let mut rest = text;
+    while let Some((_, markup)) = rest.split_once('<') {
+        let skipped = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")]
+            .into_iter()
+            .find_map(|(open, close)| Some((markup.strip_prefix(open)?, close)));
+        if let Some((inside, close)) = skipped {
+            rest = inside.split_once(close).map_or("", |(_, after)| after);
+            continue;
+        }
+        let (mut attributes, mut prefixes) = (0_usize, 0_usize);
+        let (mut quote, mut end) = (None, markup.len());
+        for (at, b) in markup.bytes().enumerate() {
+            match (quote, b) {
+                (Some(open), _) => quote = (b != open).then_some(open),
+                (None, b'"' | b'\'') => quote = Some(b),
+                (None, b'=') => attributes += 1,
+                (None, b':') => prefixes += 1,
+                (None, b'>') => {
+                    end = at;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let (tag, after) = markup.split_at(end);
+        rest = after;
+        if tag.starts_with('/') {
+            scopes.pop();
+            continue;
+        }
+        let inherited = scopes.last().copied().unwrap_or(0_usize);
+        let scope = inherited + tag.matches("xmlns").count();
+        if !tag.ends_with('/') {
+            scopes.push(scope);
+        }
+        work = work
+            .saturating_add(attributes.saturating_mul(attributes))
+            .saturating_add(prefixes.saturating_mul(scope));
+    }
+    work
+}
+
+fn names_fit(work: usize, function: &str) -> Result<(), ExpressionError> {
+    if work > MAX_NAME_WORK {
+        return Err(format!("{function}: too many attributes on an element, or prefixes").into());
+    }
+    Ok(())
+}
+
 /// The value of an XML document, or the parser's error, where the document stays
-/// within the bounds on namespaces and depth.
+/// within the bounds on names, namespaces and depth.
 fn read_xml(
     text: &str,
     trim: bool,
@@ -594,6 +714,9 @@ fn read_xml(
     } else {
         Cow::Borrowed(text)
     };
+    if read.len() > FEW_NAMES {
+        names_fit(name_work(&read), function)?;
+    }
     let document = match Document::parse(&read) {
         Ok(document) => document,
         Err(e) => return Ok(Err(format!("unable to parse xml: {e}"))),
@@ -623,19 +746,13 @@ fn xml(call: &Call, ctx: &mut Context) -> Resolved {
     let parse_number = call.optional(ctx, "parse_number")?;
     values::within(&value, call.limit, call.name)?;
     let flag = |given: Option<Value>, default| given.map_or(Ok(default), Value::try_boolean);
-    let name = |given: Option<Value>, default: &'static str| {
-        given.map_or(Ok(Cow::Borrowed(default)), |name| {
-            let name = name.try_bytes_utf8_lossy()?.into_owned();
-            Ok::<_, ValueError>(Cow::Owned(name))
-        })
-    };
     let text = value.try_bytes_utf8_lossy()?;
     let trim = flag(trim, true)?;
     // The defaults are vrl's.
     let config = ParseXmlConfig {
         include_attr: flag(include_attr, true)?,
-        attr_prefix: name(attr_prefix, "@")?,
-        text_key: name(text_key, "text")?,
+        attr_prefix: text_or(attr_prefix.as_ref(), "@")?,
+        text_key: text_or(text_key.as_ref(), "text")?,
         always_use_text_key: flag(always_use_text_key, false)?,
         parse_bool: flag(parse_bool, true)?,
         parse_null: flag(parse_null, true)?,
@@ -644,8 +761,8 @@ fn xml(call: &Call, ctx: &mut Context) -> Resolved {
     // The most bytes one key name adds to each element or attribute.
     let longest = config.attr_prefix.len().max(config.text_key.len());
     let named = text.bytes().filter(|&b| b == b'<' || b == b'=').count();
-    if named.saturating_mul(longest) > MAX_BYTES {
-        return Err(too_large("parse_xml"));
+    if named.saturating_mul(longest) > call.scale.bytes() {
+        return Err(too_large("parse_xml", call.scale));
     }
     read_xml(&text, trim, &config, "parse_xml")?.map_err(Into::into)
 }
@@ -659,10 +776,7 @@ fn join(call: &Call, ctx: &mut Context) -> Resolved {
         .map(Value::to_str_lossy)
         .collect::<Option<Vec<_>>>()
         .ok_or("all array items must be strings")?;
-    let separator = match &separator {
-        None => Cow::Borrowed(""),
-        Some(value) => value.try_bytes_utf8_lossy()?,
-    };
+    let separator = text_or(separator.as_ref(), "")?;
     let between = separator
         .len()
         .saturating_mul(items.len().saturating_sub(1));
@@ -670,15 +784,15 @@ fn join(call: &Call, ctx: &mut Context) -> Resolved {
         .iter()
         .map(|i| i.len())
         .fold(between, usize::saturating_add);
-    if length > MAX_BYTES {
-        return Err(too_large("join"));
+    if length > call.scale.bytes() {
+        return Err(too_large("join", call.scale));
     }
     Ok(items.join(&*separator).into())
 }
 
 /// The most bytes replacing `matches` matches in a value of `value` bytes builds,
-/// each of the replacement's `marks` `$` standing for at most the text matched,
-/// which is `covered` bytes over every match.
+/// each of the replacement's `marks` `$` standing for at most the text matched.
+/// That is `covered` bytes over every match, which the result leaves out.
 const fn replaced_length(
     value: usize,
     with: usize,
@@ -689,27 +803,34 @@ const fn replaced_length(
     matches
         .saturating_mul(with)
         .saturating_add(covered.saturating_mul(marks))
-        .saturating_add(value)
+        .saturating_add(value.saturating_sub(covered))
 }
 
-/// Whether a `replace` call stays within the bound. A count of 0 replaces
-/// nothing, and an argument of the wrong type builds nothing.
-fn replace_fits(value: &Value, with: &Value, count: Option<&Value>, pattern: &Value) -> bool {
+/// Whether a `replace` call builds no more than `most` bytes. A count of 0
+/// replaces nothing, and an argument of the wrong type builds nothing.
+fn replace_fits(
+    value: &Value,
+    with: &Value,
+    count: Option<&Value>,
+    pattern: &Value,
+    most: usize,
+) -> bool {
     let (Some(value), Some(with)) = (value.as_bytes(), with.as_bytes()) else {
         return true;
     };
     let limit = match count {
         None => usize::MAX,
-        Some(Value::Integer(0)) => return true,
-        Some(Value::Integer(count)) => usize::try_from(*count).unwrap_or(usize::MAX),
+        // A negative count replaces every match.
+        Some(Value::Integer(count)) if *count != 0 => usize::try_from(*count).unwrap_or(usize::MAX),
         Some(_) => return true,
     };
-    let marks = with.iter().map(|&b| usize::from(b == b'$')).sum();
+    let marks: usize = with.iter().map(|&b| usize::from(b == b'$')).sum();
     // Text is at most three times longer once each broken byte is U+FFFD.
     let (longest, widest) = (value.len().saturating_mul(3), with.len().saturating_mul(3));
-    let most = longest.saturating_add(1).min(limit);
+    let matches = longest.saturating_add(1).min(limit);
     // Matches are counted only where the most there could be is past the bound.
-    if replaced_length(longest, widest, marks, most, longest) <= MAX_BYTES {
+    let expanded = longest.saturating_mul(marks.saturating_add(1));
+    if replaced_length(expanded, widest, 0, matches, 0) <= most {
         return true;
     }
     let (value, with) = (
@@ -717,19 +838,21 @@ fn replace_fits(value: &Value, with: &Value, count: Option<&Value>, pattern: &Va
         String::from_utf8_lossy(with),
     );
     // A `$` in the replacement stands for text only where the pattern is a regex.
-    let (matches, covered) = match pattern {
-        Value::Regex(regex) => regex
-            .find_iter(&value)
-            .take(limit)
-            .fold((0, 0), |(matches, covered), own| {
-                (matches + 1, covered + own.len())
-            }),
+    let (marks, matches, covered) = match pattern {
+        Value::Regex(regex) => {
+            let own = regex.find_iter(&value).take(limit).map(|own| own.len());
+            let (matches, covered) = own.fold((0, 0), |(n, sum), len| (n + 1, sum + len));
+            (marks, matches, covered)
+        }
         other => match other.to_str_lossy() {
-            Some(pattern) => (value.matches(&*pattern).take(limit).count(), 0),
+            Some(pattern) => {
+                let matches = value.matches(&*pattern).take(limit).count();
+                (0, matches, matches * pattern.len())
+            }
             None => return true,
         },
     };
-    replaced_length(value.len(), with.len(), marks, matches, covered) <= MAX_BYTES
+    replaced_length(value.len(), with.len(), marks, matches, covered) <= most
 }
 
 fn replace(call: &Call, ctx: &mut Context) -> Resolved {
@@ -737,20 +860,96 @@ fn replace(call: &Call, ctx: &mut Context) -> Resolved {
     let with = call.get(ctx, "with")?;
     let count = call.optional(ctx, "count")?;
     let pattern = call.get(ctx, "pattern")?;
-    if !replace_fits(&value, &with, count.as_ref(), &pattern) {
-        return Err(too_large("replace"));
+    let most = call.scale.bytes();
+    if !replace_fits(&value, &with, count.as_ref(), &pattern, most) {
+        return Err(too_large("replace", call.scale));
     }
     let given = [("value", value), ("with", with), ("pattern", pattern)];
     let count = count.map(|count| ("count", count));
     values::run(call, given.into_iter().chain(count), ctx)
 }
 
-/// The keys a call builds are charged here as it builds them.
-fn spend(budget: &mut usize, bytes: usize, function: &str) -> Result<(), ExpressionError> {
-    *budget = budget
-        .checked_sub(bytes)
-        .ok_or_else(|| too_large(function))?;
-    Ok(())
+/// The bytes one call has left to build, charged as it builds them.
+struct Budget {
+    left: usize,
+    function: &'static str,
+    scale: Scale,
+}
+
+impl Budget {
+    const fn new(call: &Call) -> Self {
+        Self {
+            left: call.scale.bytes(),
+            function: call.name,
+            scale: call.scale,
+        }
+    }
+
+    fn spend(&mut self, bytes: usize) -> Result<(), ExpressionError> {
+        self.left = self
+            .left
+            .checked_sub(bytes)
+            .ok_or_else(|| too_large(self.function, self.scale))?;
+        Ok(())
+    }
+}
+
+/// The fields vrl gives `replace_with`'s block beside the named groups.
+const WHOLE_MATCH: &str = "string";
+const GROUPS: &str = "captures";
+
+/// vrl's `replace_with`, its result charged as each match is replaced.
+fn replace_with(call: &Call, ctx: &mut Context) -> Resolved {
+    let Some(block) = &call.closure else {
+        return call.upstream.resolve(ctx);
+    };
+    let value = call.get(ctx, "value")?;
+    let Value::Regex(pattern) = call.get(ctx, "pattern")? else {
+        return Err("failed to resolve regex".into());
+    };
+    let names = pattern.capture_names();
+    let is_taken = |name: &str| name == WHOLE_MATCH || name == GROUPS;
+    if names.clone().flatten().any(is_taken) {
+        return Err(r#"Capture group cannot be named "string" or "captures""#.into());
+    }
+    let count = call.optional(ctx, "count")?;
+    let text = value.try_bytes_utf8_lossy()?;
+    let limit = match count.map_or(Ok(-1), Value::try_integer)? {
+        0 => return Ok(value),
+        // A negative count replaces every match.
+        count => usize::try_from(count).unwrap_or(usize::MAX),
+    };
+    let runner = closure::Runner::new(&block.variables, |ctx| block.block.resolve(ctx));
+    let mut budget = Budget::new(call);
+    let mut replaced = String::with_capacity(text.len().min(call.scale.bytes()));
+    let mut last_end = 0;
+    for captures in pattern.captures_iter(&text).take(limit) {
+        let Some(whole) = captures.get(0) else {
+            continue;
+        };
+        let mut given = ObjectMap::from([(WHOLE_MATCH.into(), whole.as_str().into())]);
+        let mut groups = Vec::with_capacity(captures.len() - 1);
+        for (group, name) in captures.iter().zip(names.clone()).skip(1) {
+            let group = group.map_or(Value::Null, |group| group.as_str().into());
+            if let Some(name) = name {
+                given.insert(name.into(), group.clone());
+            }
+            groups.push(group);
+        }
+        given.insert(GROUPS.into(), groups.into());
+        let mut with = Value::Object(given);
+        runner.map_value(ctx, &mut with)?;
+        let with = with.try_bytes_utf8_lossy()?;
+        let kept = &text[last_end..whole.start()];
+        budget.spend(kept.len() + with.len())?;
+        replaced.push_str(kept);
+        replaced.push_str(&with);
+        last_end = whole.end();
+    }
+    let kept = &text[last_end..];
+    budget.spend(kept.len())?;
+    replaced.push_str(kept);
+    Ok(replaced.into())
 }
 
 /// `map`'s entries, each nested object outside `except` joined into its keys.
@@ -759,7 +958,7 @@ fn join_keys(
     parent: Option<&str>,
     separator: &str,
     except: &[KeyString],
-    budget: &mut usize,
+    budget: &mut Budget,
     out: &mut ObjectMap,
 ) -> Result<(), ExpressionError> {
     for (key, value) in map {
@@ -768,7 +967,7 @@ fn join_keys(
             None => key,
             Some(parent) => {
                 let length = parent.len() + separator.len() + key.len();
-                spend(budget, length, "flatten")?;
+                budget.spend(length)?;
                 format!("{parent}{separator}{key}").into()
             }
         };
@@ -796,10 +995,7 @@ fn join_arrays(array: Vec<Value>, out: &mut Vec<Value>) {
 fn flatten(call: &Call, ctx: &mut Context) -> Resolved {
     let value = call.get(ctx, "value")?;
     let separator = call.optional(ctx, "separator")?;
-    let separator = match &separator {
-        None => Cow::Borrowed("."),
-        Some(separator) => separator.try_bytes_utf8_lossy()?,
-    };
+    let separator = text_or(separator.as_ref(), ".")?;
     match value {
         Value::Array(array) => {
             let mut out = Vec::new();
@@ -808,7 +1004,7 @@ fn flatten(call: &Call, ctx: &mut Context) -> Resolved {
         }
         Value::Object(map) => {
             let mut out = ObjectMap::new();
-            let mut budget = MAX_BYTES;
+            let mut budget = Budget::new(call);
             join_keys(map, None, &separator, &call.except, &mut budget, &mut out)?;
             Ok(Value::Object(out))
         }
@@ -853,26 +1049,25 @@ fn charge_pairs(
     value: &Value,
     key_length: usize,
     per_pair: usize,
-    budget: &mut usize,
-    function: &str,
+    budget: &mut Budget,
 ) -> Result<(), ExpressionError> {
     let under = |length: usize| key_length.saturating_add(length).saturating_add(1);
     match value {
         Value::Object(map) => {
             for (key, value) in map {
                 let key = under(escaped(key));
-                spend(budget, key, function)?;
-                charge_pairs(value, key, per_pair, budget, function)?;
+                budget.spend(key)?;
+                charge_pairs(value, key, per_pair, budget)?;
             }
         }
         Value::Array(array) => {
             for (i, value) in array.iter().enumerate() {
                 let digits = i.checked_ilog10().unwrap_or(0) as usize + 1;
-                spend(budget, under(digits), function)?;
-                charge_pairs(value, under(digits), per_pair, budget, function)?;
+                budget.spend(under(digits))?;
+                charge_pairs(value, under(digits), per_pair, budget)?;
             }
         }
-        leaf => spend(budget, per_pair.saturating_add(leaf_length(leaf)), function)?,
+        leaf => budget.spend(per_pair.saturating_add(leaf_length(leaf)))?,
     }
     Ok(())
 }
@@ -885,7 +1080,7 @@ struct Encoding {
     flatten_boolean: Value,
 }
 
-fn encode(value: Value, with: Encoding, function: &str) -> Resolved {
+fn encode(value: Value, with: Encoding, call: &Call) -> Resolved {
     let fields = with
         .fields
         .try_array()?
@@ -902,15 +1097,15 @@ fn encode(value: Value, with: Encoding, function: &str) -> Resolved {
     let field = with.field.try_bytes_utf8_lossy()?;
     let flatten_boolean = with.flatten_boolean.try_boolean()?;
     let per_pair = key_value.len().saturating_add(field.len());
-    let mut budget = MAX_BYTES;
+    let mut budget = Budget::new(call);
     for (key, value) in &object {
         let key = escaped(key);
-        spend(&mut budget, key, function)?;
-        charge_pairs(value, key, per_pair, &mut budget, function)?;
+        budget.spend(key)?;
+        charge_pairs(value, key, per_pair, &mut budget)?;
     }
     encode_key_value::to_string(&object, &fields, &key_value, &field, flatten_boolean)
         .map(Value::from)
-        .map_err(|e| format!("{function}: {e}").into())
+        .map_err(|e| format!("{}: {e}", call.name).into())
 }
 
 fn key_value(call: &Call, ctx: &mut Context) -> Resolved {
@@ -925,7 +1120,7 @@ fn key_value(call: &Call, ctx: &mut Context) -> Resolved {
         field: field.unwrap_or_else(|| " ".into()),
         flatten_boolean: flatten_boolean.unwrap_or(Value::Boolean(false)),
     };
-    encode(value, with, "encode_key_value")
+    encode(value, with, call)
 }
 
 fn logfmt(call: &Call, ctx: &mut Context) -> Resolved {
@@ -937,11 +1132,14 @@ fn logfmt(call: &Call, ctx: &mut Context) -> Resolved {
         field: " ".into(),
         flatten_boolean: Value::Boolean(true),
     };
-    encode(value, with, "encode_logfmt")
+    encode(value, with, call)
 }
 
-/// What a YAML mapping holds beyond its keys and values.
+/// What a YAML mapping holds beyond its keys and values, once it has one.
 const MAPPING_BYTES: usize = 512;
+/// The most one byte of YAML comes to where no alias repeats it. The shortest
+/// mapping, `{a},`, is a mapping, a key and a null in four bytes.
+const YAML_BYTE: usize = (MAPPING_BYTES + 3 * size_of::<Value>() + 1).div_ceil(4);
 
 /// Walks a YAML document as vrl's value would be built from it, aliases
 /// expanded, and builds nothing.
@@ -951,9 +1149,13 @@ struct Measure<'a> {
 }
 
 impl Measure<'_> {
+    /// Charge a value and the `bytes` of its text.
     fn charge<E: serde::de::Error>(&mut self, bytes: usize) -> Result<(), E> {
-        let cost = bytes.saturating_add(size_of::<Value>());
-        let Some(left) = self.budget.checked_sub(cost) else {
+        self.hold(bytes.saturating_add(size_of::<Value>()))
+    }
+
+    fn hold<E: serde::de::Error>(&mut self, bytes: usize) -> Result<(), E> {
+        let Some(left) = self.budget.checked_sub(bytes) else {
             *self.spent = true;
             return Err(E::custom("too large"));
         };
@@ -992,15 +1194,7 @@ impl<'de> Visitor<'de> for Measure<'_> {
         self.charge(0)
     }
 
-    fn visit_i128<E: serde::de::Error>(mut self, _: i128) -> Result<(), E> {
-        self.charge(0)
-    }
-
     fn visit_u64<E: serde::de::Error>(mut self, _: u64) -> Result<(), E> {
-        self.charge(0)
-    }
-
-    fn visit_u128<E: serde::de::Error>(mut self, _: u128) -> Result<(), E> {
         self.charge(0)
     }
 
@@ -1016,14 +1210,6 @@ impl<'de> Visitor<'de> for Measure<'_> {
         self.charge(0)
     }
 
-    fn visit_none<E: serde::de::Error>(mut self) -> Result<(), E> {
-        self.charge(0)
-    }
-
-    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_any(self)
-    }
-
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
         self.charge(0)?;
         while seq.next_element_seed(self.under())?.is_some() {}
@@ -1031,8 +1217,12 @@ impl<'de> Visitor<'de> for Measure<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
-        self.charge(MAPPING_BYTES)?;
+        self.charge(0)?;
+        let mut is_first = true;
         while map.next_key_seed(Key(self.under()))?.is_some() {
+            if std::mem::take(&mut is_first) {
+                self.hold(MAPPING_BYTES)?;
+            }
             map.next_value_seed(self.under())?;
         }
         Ok(())
@@ -1062,6 +1252,27 @@ impl Visitor<'_> for Key<'_> {
     }
 }
 
+/// The levels YAML's scanner reads for `text`'s flow collections, where a mark can
+/// cost one for each collection open around it. A bracket in a scalar counts too.
+fn flow_work(text: &[u8]) -> usize {
+    let (mut open, mut work) = (0_usize, 0_usize);
+    for b in text {
+        match b {
+            b'[' | b'{' => {
+                open += 1;
+                work = work.saturating_add(open);
+            }
+            b']' | b'}' => {
+                work = work.saturating_add(open);
+                open = open.saturating_sub(1);
+            }
+            b',' | b':' => work = work.saturating_add(open),
+            _ => {}
+        }
+    }
+    work
+}
+
 fn yaml(call: &Call, ctx: &mut Context) -> Resolved {
     values::unless(call, ctx, |value| {
         if let Err(long) = values::within(value, call.limit, call.name) {
@@ -1069,18 +1280,72 @@ fn yaml(call: &Call, ctx: &mut Context) -> Resolved {
         }
         let bytes = value.as_bytes()?;
         let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-        // A document with no `*` holds no alias, so it needs no measuring.
-        if !text.contains(&b'*') {
+        if flow_work(text) > MAX_FLOW_WORK {
+            let over = format!("{}: nested too deep for its length", call.name);
+            return Some(Err(over.into()));
+        }
+        // An alias needs an anchor, so a document without both needs no measuring.
+        if !text.contains(&b'*') || !text.contains(&b'&') {
             return None;
         }
-        let (mut budget, mut spent) = (MAX_BYTES, false);
+        let most = call.scale.bytes().max(text.len().saturating_mul(YAML_BYTE));
+        let (mut budget, mut spent) = (most, false);
         let measure = Measure {
             budget: &mut budget,
             spent: &mut spent,
         };
         // An unreadable document stops this pass no later than vrl's, which reports it.
         let _ = measure.deserialize(serde_yaml_ng::Deserializer::from_slice(text));
-        spent.then(|| Err(too_large("parse_yaml")))
+        spent.then(|| Err(too_large("parse_yaml", call.scale)))
+    })
+}
+
+/// The bytes vrl reads to find the keys in `text`. It looks for one at each space
+/// and `|`, past the rest of that run and on to the next space, `=` or `\`.
+fn key_work(text: &[u8]) -> usize {
+    let (mut work, mut stop) = (0_usize, text.len());
+    // Where the search from any part of the run being read ends.
+    let mut run = None;
+    for (at, b) in text.iter().enumerate().rev() {
+        if matches!(b, b' ' | b'|') {
+            let end = *run.get_or_insert(stop);
+            work = work.saturating_add(end - at);
+        } else {
+            run = None;
+        }
+        if matches!(b, b' ' | b'=' | b'\\') {
+            stop = at;
+        }
+    }
+    work
+}
+
+fn cef(call: &Call, ctx: &mut Context) -> Resolved {
+    values::unless(call, ctx, |value| {
+        if let Err(long) = values::within(value, call.limit, call.name) {
+            return Some(Err(long));
+        }
+        (key_work(value.as_bytes()?) > MAX_KEY_WORK).then(|| {
+            let over = format!("{}: too many spaces or `|` for its length", call.name);
+            Err(over.into())
+        })
+    })
+}
+
+/// `encode_punycode` and `decode_punycode`, on labels within the length limit. An
+/// ASCII label without the prefix can be any length.
+fn punycode(call: &Call, ctx: &mut Context) -> Resolved {
+    values::unless(call, ctx, |value| {
+        let text = value.to_str_lossy()?;
+        let is_coded = |label: &str| {
+            let prefix = label.as_bytes().get(..4);
+            !label.is_ascii() || prefix.is_some_and(|p| p.eq_ignore_ascii_case(b"xn--"))
+        };
+        let is_long = |label: &str| is_coded(label) && label.chars().count() > MAX_LABEL;
+        text.split('.').any(is_long).then(|| {
+            let over = format!("{}: a label over {MAX_LABEL} characters", call.name);
+            Err(over.into())
+        })
     })
 }
 
@@ -1090,25 +1355,11 @@ fn sieve(call: &Call, ctx: &mut Context) -> Resolved {
     let single = call.optional(ctx, "replace_single")?;
     let repeated = call.optional(ctx, "replace_repeated")?;
     let value = value.try_bytes_utf8_lossy()?;
-    let single = match &single {
-        None => Cow::Borrowed(""),
-        Some(single) => single.try_bytes_utf8_lossy()?,
-    };
-    let repeated = match &repeated {
-        None => Cow::Borrowed(""),
-        Some(repeated) => repeated.try_bytes_utf8_lossy()?,
-    };
-    let regex = match permitted {
-        Value::Regex(regex) => regex,
-        other => {
-            return Err(ValueError::Expected {
-                got: other.kind(),
-                expected: Kind::regex(),
-            }
-            .into());
-        }
-    };
-    let mut result = String::with_capacity(value.len().min(MAX_BYTES));
+    let single = text_or(single.as_ref(), "")?;
+    let repeated = text_or(repeated.as_ref(), "")?;
+    let regex = permitted.try_regex()?;
+    let most = call.scale.bytes();
+    let mut result = String::with_capacity(value.len().min(most));
     let mut last_end = 0;
     for found in regex.find_iter(&value) {
         let gap = match found.start() - last_end {
@@ -1116,8 +1367,8 @@ fn sieve(call: &Call, ctx: &mut Context) -> Resolved {
             1 => &*single,
             _ => &*repeated,
         };
-        if result.len() + gap.len() + found.len() > MAX_BYTES {
-            return Err(too_large("sieve"));
+        if result.len() + gap.len() + found.len() > most {
+            return Err(too_large("sieve", call.scale));
         }
         result += gap;
         result += found.as_str();
@@ -1126,20 +1377,25 @@ fn sieve(call: &Call, ctx: &mut Context) -> Resolved {
     Ok(result.into())
 }
 
+/// The room an object's first node has for keys and values.
+const NODE_BYTES: usize = 11 * (size_of::<KeyString>() + size_of::<Value>());
+
 /// About the bytes `value` holds in memory.
 fn size(value: &Value) -> usize {
     let held = match value {
-        Value::Object(map) => map.iter().map(|(k, v)| k.len() + size(v)).sum(),
+        Value::Object(map) if map.is_empty() => 0,
+        Value::Object(map) => map.iter().fold(NODE_BYTES, |held, (k, v)| {
+            held + size_of::<KeyString>() + k.len() + size(v)
+        }),
         Value::Array(array) => array.iter().map(size).sum(),
-        Value::Bytes(_) | Value::String(_) => value.to_str_lossy().map_or(0, |s| s.len()),
-        _ => 0,
+        text => text.as_bytes().map_or(0, bytes::Bytes::len),
     };
     held + std::mem::size_of::<Value>()
 }
 
 /// One copy of `root` for each element of the array at `path`, holding that
 /// element there.
-fn copies(root: &Value, path: &OwnedValuePath) -> Resolved {
+fn copies(root: &Value, path: &OwnedValuePath, scale: Scale) -> Resolved {
     let mut rest = root.clone();
     let elements = rest
         .remove(path, true)
@@ -1151,8 +1407,8 @@ fn copies(root: &Value, path: &OwnedValuePath) -> Resolved {
     let built = size(&rest)
         .saturating_mul(elements.len())
         .saturating_add(elements.iter().map(size).sum());
-    if built > MAX_BYTES {
-        return Err(too_large("unnest"));
+    if built > scale.bytes() {
+        return Err(too_large("unnest", scale));
     }
     Ok(Value::Array(
         elements
@@ -1167,7 +1423,7 @@ fn copies(root: &Value, path: &OwnedValuePath) -> Resolved {
 }
 
 fn unnest(call: &Call, ctx: &mut Context) -> Resolved {
-    let Some(query) = &call.query else {
+    let Some((_, Expr::Query(query))) = call.values.first() else {
         return call.upstream.resolve(ctx);
     };
     let path = query.path();
@@ -1175,7 +1431,7 @@ fn unnest(call: &Call, ctx: &mut Context) -> Resolved {
         QueryTarget::External(prefix) => {
             let root = OwnedTargetPath::root(*prefix);
             match ctx.target().target_get(&root) {
-                Ok(Some(value)) => copies(value, path),
+                Ok(Some(value)) => copies(value, path, call.scale),
                 _ => call.upstream.resolve(ctx),
             }
         }
@@ -1184,10 +1440,10 @@ fn unnest(call: &Call, ctx: &mut Context) -> Resolved {
                 .state()
                 .variable(variable.ident())
                 .unwrap_or(&Value::Null);
-            copies(value, path)
+            copies(value, path, call.scale)
         }
-        QueryTarget::Container(container) => copies(&container.resolve(ctx)?, path),
-        QueryTarget::FunctionCall(function) => copies(&function.resolve(ctx)?, path),
+        QueryTarget::Container(container) => copies(&container.resolve(ctx)?, path, call.scale),
+        QueryTarget::FunctionCall(function) => copies(&function.resolve(ctx)?, path, call.scale),
     }
 }
 
@@ -1234,8 +1490,8 @@ fn format_number(call: &Call, ctx: &mut Context) -> Resolved {
     let length = groups
         .saturating_add(fractional)
         .saturating_add(whole.len());
-    if length > MAX_BYTES {
-        return Err(too_large("format_number"));
+    if length > call.scale.bytes() {
+        return Err(too_large("format_number", call.scale));
     }
 
     let mut out = String::with_capacity(length);
@@ -1257,8 +1513,12 @@ fn format_number(call: &Call, ctx: &mut Context) -> Resolved {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::engine::compiler::compile_vrl;
 
     /// A name vrl drops or renames would leave its successor with no bound.
     #[test]
@@ -1270,5 +1530,46 @@ mod tests {
             .filter(|name| !vrl.contains(name))
             .collect();
         assert!(missing.is_empty(), "not in vrl: {missing:?}");
+    }
+
+    /// A `parse_groks` call whose pattern has `fields` fields, and its weight.
+    fn groks_of(fields: usize) -> (String, usize) {
+        let fields: Vec<String> = (0..fields).map(|i| format!("%{{WORD:f{i}}}")).collect();
+        let pattern = fields.join(" ");
+        let call = format!(r#".x = parse_groks!(.v, ["{pattern}"])"#);
+        let groks = ParseGroks::build(&[pattern], &BTreeMap::new()).unwrap();
+        (call, groks.weights().next().flatten().unwrap())
+    }
+
+    /// Patterns compile up to each weight limit, and one past it fails the
+    /// compile at its own call.
+    #[test]
+    fn patterns_compile_to_each_weight_limit_and_no_further() {
+        let compiled = |calls: &[&str]| {
+            compile_vrl(&calls.join("\n"), None)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        // The most fields one pattern takes.
+        let (mut most, mut past) = (1, 1 << 9);
+        while past - most > 1 {
+            let middle = usize::midpoint(most, past);
+            if groks_of(middle).1 > 32 << 20 {
+                past = middle;
+            } else {
+                most = middle;
+            }
+        }
+        assert_eq!(compiled(&[&groks_of(most).0]), Ok(()));
+        let error = compiled(&[".y = 1", &groks_of(past).0]).unwrap_err();
+        assert!(error.contains("pattern 0 compiles to more than"), "{error}");
+        assert!(error.contains(":2:"), "{error}");
+
+        let (call, weight) = groks_of(most / 4);
+        let fit = (128 << 20) / weight;
+        assert_eq!(compiled(&vec![&*call; fit]), Ok(()));
+        let error = compiled(&vec![&*call; fit + 1]).unwrap_err();
+        assert!(error.contains("the program's patterns"), "{error}");
+        assert!(error.contains(&format!(":{}:", fit + 1)), "{error}");
     }
 }

@@ -95,24 +95,8 @@ impl<F: Fast> Function for Swap<F> {
         self.upstream.category()
     }
 
-    fn internal_failure_reasons(&self) -> &'static [&'static str] {
-        self.upstream.internal_failure_reasons()
-    }
-
     fn return_kind(&self) -> u16 {
         self.upstream.return_kind()
-    }
-
-    fn return_rules(&self) -> &'static [&'static str] {
-        self.upstream.return_rules()
-    }
-
-    fn notices(&self) -> &'static [&'static str] {
-        self.upstream.notices()
-    }
-
-    fn pure(&self) -> bool {
-        self.upstream.pure()
     }
 
     fn examples(&self) -> &'static [Example] {

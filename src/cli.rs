@@ -223,8 +223,9 @@ async fn run_transform_service(
     };
 
     let program = {
-        let compilation = compiler::compile_vrl(&vrl_source, enrichment_registry.clone())
-            .map_err(|e| anyhow::anyhow!("VRL compilation failed: {e}"))?;
+        let compilation =
+            compiler::compile_vrl_at(&vrl_source, enrichment_registry.clone(), config.vrl.scale())
+                .map_err(|e| anyhow::anyhow!("VRL compilation failed: {e}"))?;
         Arc::new(compilation.program)
     };
     budget::log_compiled(vrl_source.len() as u64);

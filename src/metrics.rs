@@ -91,12 +91,18 @@ pub struct TransformMetrics {
 
     // Security-log gates for records rejected as input.
     not_json: RejectionLog,
+    over_limit: RejectionLog,
     vrl_failed: RejectionLog,
 }
 
 /// The security-log gate for a record that is not JSON.
 const fn not_json_log() -> RejectionLog {
     RejectionLog::new("deserialise", "payload_not_json")
+}
+
+/// The security-log gate for a record that holds too many JSON values.
+const fn over_limit_log() -> RejectionLog {
+    RejectionLog::new("deserialise", "payload_over_value_limit")
 }
 
 /// The security-log gate for a record the VRL program fails on.
@@ -154,6 +160,7 @@ impl TransformMetrics {
                 "Unix timestamp of last successful enrichment table reload",
             ),
             not_json: not_json_log(),
+            over_limit: over_limit_log(),
             vrl_failed: vrl_failed_log(),
         }
     }
@@ -172,6 +179,18 @@ impl TransformMetrics {
         )
         .increment(1);
         self.not_json.report();
+    }
+
+    /// Count a record that holds too many JSON values, and report it to the
+    /// security log.
+    #[inline]
+    pub fn record_over_limit(&self) {
+        metrics::counter!(
+            "records_error_total",
+            "stage" => "value_limit"
+        )
+        .increment(1);
+        self.over_limit.report();
     }
 
     /// Record a VRL transform error, and report it to the security log.
@@ -320,6 +339,7 @@ impl Default for TransformMetrics {
                 "enrichment_table_last_reload_timestamp"
             ),
             not_json: not_json_log(),
+            over_limit: over_limit_log(),
             vrl_failed: vrl_failed_log(),
         }
     }
@@ -335,12 +355,22 @@ pub(crate) mod capture {
     use std::sync::{Arc, Mutex};
 
     /// Every counter by its name and labels, as a Prometheus series is keyed,
-    /// every gauge's last value by name, and every histogram key registered.
+    /// every gauge's last value by name, and every value a histogram took.
     #[derive(Default)]
     pub struct Capture {
         counters: Mutex<HashMap<metrics::Key, Arc<AtomicU64>>>,
         gauges: Mutex<HashMap<String, Arc<AtomicU64>>>,
-        histograms: Mutex<Vec<metrics::Key>>,
+        histograms: Mutex<HashMap<metrics::Key, Arc<Samples>>>,
+    }
+
+    /// The values one histogram series took, in order.
+    #[derive(Default)]
+    struct Samples(Mutex<Vec<f64>>);
+
+    impl metrics::HistogramFn for Samples {
+        fn record(&self, value: f64) {
+            self.0.lock().unwrap().push(value);
+        }
     }
 
     /// The labels of `key` as owned pairs, sorted.
@@ -395,12 +425,22 @@ pub(crate) mod capture {
                 .sum()
         }
 
+        /// The values the unlabelled histogram `name` took.
+        pub fn histogram(&self, name: &str) -> Vec<f64> {
+            self.histograms
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(key, _)| is_series(key, name, &[]))
+                .map_or_else(Vec::new, |(_, samples)| samples.0.lock().unwrap().clone())
+        }
+
         /// Whether the histogram series `name` with exactly `labels` was registered.
         pub fn has_histogram(&self, name: &str, labels: &[(&str, &str)]) -> bool {
             self.histograms
                 .lock()
                 .unwrap()
-                .iter()
+                .keys()
                 .any(|key| is_series(key, name, labels))
         }
 
@@ -410,7 +450,7 @@ pub(crate) mod capture {
             let histograms = self.histograms.lock().unwrap();
             counters
                 .keys()
-                .chain(histograms.iter())
+                .chain(histograms.keys())
                 .filter(|key| labels_of(key).iter().any(|(k, v)| k == label && v == value))
                 .map(|key| key.name().to_string())
                 .collect()
@@ -471,8 +511,14 @@ pub(crate) mod capture {
             key: &metrics::Key,
             _: &metrics::Metadata<'_>,
         ) -> metrics::Histogram {
-            self.histograms.lock().unwrap().push(key.clone());
-            metrics::Histogram::noop()
+            let samples = Arc::clone(
+                self.histograms
+                    .lock()
+                    .unwrap()
+                    .entry(key.clone())
+                    .or_default(),
+            );
+            metrics::Histogram::from_arc(samples)
         }
     }
 }
@@ -683,16 +729,23 @@ mod tests {
         metrics::with_local_recorder(&capture, || {
             let m = TransformMetrics::new(&manager, "0.1.0", "eeee");
             m.record_deser_error();
+            m.record_over_limit();
             m.record_transform_error();
             m.record_serialise_error();
             m.record_produce_error();
         });
         assert_eq!(
             capture.counter_total("records_error_total"),
-            4,
-            "four errors read as four across every stage"
+            5,
+            "five errors read as five across every stage"
         );
-        for stage in ["deserialise", "transform", "serialise", "produce"] {
+        for stage in [
+            "deserialise",
+            "value_limit",
+            "transform",
+            "serialise",
+            "produce",
+        ] {
             assert_eq!(
                 capture.counter("records_error_total", &[("stage", stage)]),
                 Some(1),

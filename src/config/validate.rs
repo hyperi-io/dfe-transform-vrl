@@ -13,7 +13,8 @@ use scalo::grippo::strmatch::StrMatcher;
 
 use crate::Result;
 use crate::config::loader::{
-    Config, EnrichmentSourceConfig, EnrichmentTableConfig, SaslConfig, SaslMechanism,
+    Config, EnrichmentSourceConfig, EnrichmentTableConfig, MAX_LIMIT_SCALE, SaslConfig,
+    SaslMechanism,
 };
 
 /// Shortest gap between two reloads of one enrichment table, in seconds.
@@ -80,6 +81,13 @@ impl Config {
 
         validate_kafka_security(self)?;
         validate_dlq(self)?;
+
+        if !(1..=MAX_LIMIT_SCALE).contains(&self.vrl.limit_scale) {
+            return Err(crate::Error::Validation(format!(
+                "vrl.limit_scale must be from 1 to {MAX_LIMIT_SCALE} (got {})",
+                self.vrl.limit_scale
+            )));
+        }
 
         for table in &self.enrichment_tables {
             validate_refresh(table)?;
@@ -350,6 +358,15 @@ mod tests {
     fn test_valid_config() {
         let config = minimal_config();
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn the_limit_scale_is_from_1_to_16() {
+        for (scale, is_valid) in [(0, false), (1, true), (16, true), (17, false)] {
+            let mut config = minimal_config();
+            config.vrl.limit_scale = scale;
+            assert_eq!(config.validate().is_ok(), is_valid, "{scale}");
+        }
     }
 
     #[test]

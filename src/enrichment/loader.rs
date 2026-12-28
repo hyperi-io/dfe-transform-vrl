@@ -570,7 +570,7 @@ fn json_objects_to_map(
 
         let mut row = ObjectMap::new();
         for (k, v) in obj {
-            let cell = schema.coerce_value(table_name, k, json_to_vrl_value(v))?;
+            let cell = schema.coerce_value(table_name, k, Value::from(v.clone()))?;
             row.insert(KeyString::from(k.as_str()), cell);
         }
 
@@ -601,11 +601,6 @@ fn validate_key_columns(
         }
     }
     Ok(())
-}
-
-/// Convert a `serde_json::Value` to a VRL `Value`.
-fn json_to_vrl_value(v: &serde_json::Value) -> Value {
-    Value::from(v.clone())
 }
 
 /// Estimate the memory footprint of a materialised enrichment table.
