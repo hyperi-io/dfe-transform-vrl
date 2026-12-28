@@ -152,7 +152,7 @@ const WITHOUT_FILE_ARGUMENT: [WithoutFileArgument<&'static dyn Function>; 2] = [
         file_argument: "psl",
     },
     WithoutFileArgument {
-        inner: &super::grippo::PARSE_GROKS,
+        inner: &vrl::stdlib::ParseGroks,
         file_argument: "alias_sources",
     },
 ];
@@ -208,7 +208,8 @@ impl Function for WithoutFileArgument<&'static dyn Function> {
 ///
 /// Uses the VRL stdlib, less any function that reads the host, a file the
 /// program names, or decompresses without a bound, plus custom enrichment
-/// functions. A refused function is an undefined one.
+/// functions. A refused function is an undefined one, and some are bounded
+/// (`engine::bounded`).
 ///
 /// The `EnrichmentRegistry` is injected into the compile config, and the
 /// enrichment functions use it to resolve the table named in each call. The
@@ -244,6 +245,7 @@ pub fn compile_vrl(
             .map(|w| Box::new(*w) as Box<dyn Function>),
     );
     fns.extend(vrl_functions::enrichment_functions());
+    let fns = super::bounded::bound(fns);
 
     let mut config = CompileConfig::default();
     if let Some(reg) = registry {

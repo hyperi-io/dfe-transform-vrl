@@ -29,9 +29,9 @@ mod kv;
 mod regex;
 mod time;
 
-/// `parse_groks` on grippo's grok. The compiler wraps it to refuse
-/// `alias_sources`, so it isn't in [`functions`].
-pub(crate) static PARSE_GROKS: Swap<grok::ParseGroks> = Swap::new(&vrl::stdlib::ParseGroks);
+/// `parse_groks` on grippo's grok, which `engine::bounded` runs on the line it
+/// has checked, so it isn't in [`functions`].
+pub(crate) use grok::ParseGroks;
 
 /// The swapped functions, each replacing the stdlib function of its name.
 #[must_use]
@@ -165,6 +165,11 @@ pub fn settled() -> u64 {
     SETTLED.get()
 }
 
+/// Count one call a grippo path settled.
+fn settle() {
+    SETTLED.set(SETTLED.get() + 1);
+}
+
 /// Count one call a grippo path left to the stdlib's code.
 pub(crate) fn fell_back() {
     FALLBACKS.set(FALLBACKS.get() + 1);
@@ -173,7 +178,7 @@ pub(crate) fn fell_back() {
 impl<F: Fast> FunctionExpression for Swapped<F> {
     fn resolve(&self, ctx: &mut Context) -> Resolved {
         if let Some(resolved) = self.fast.run(ctx) {
-            SETTLED.set(SETTLED.get() + 1);
+            settle();
             return resolved;
         }
         fell_back();

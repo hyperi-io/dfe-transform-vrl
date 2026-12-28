@@ -68,6 +68,10 @@ mod fuzz_bodies;
 mod grippo_equivalence;
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "integration/bounded_functions.rs"]
+mod bounded_functions;
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/vrl_edge_cases.rs"]
 mod vrl_edge_cases;
 

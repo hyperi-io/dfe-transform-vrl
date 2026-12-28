@@ -11,6 +11,8 @@
 //! `ignoring_case` asks for the same rows in another case, and `scan` pins a
 //! column that is not the key, which reads every row.
 
+#![expect(clippy::panic, reason = "a bench stops on a broken fixture")]
+
 use std::fmt::Write as _;
 use std::hint::black_box;
 

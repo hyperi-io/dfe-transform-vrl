@@ -126,14 +126,16 @@ impl TransformMetrics {
 
             execute_duration: manager.histogram(
                 "execute_duration_seconds",
-                "VRL execution time per batch (excluding deser/ser)",
+                "VRL execution time per batch, summed over its records (excluding deser/ser)",
             ),
             deserialise_duration: manager.histogram(
                 "deserialise_duration_seconds",
-                "Deserialisation time per batch",
+                "Deserialisation time per batch, summed over its records",
             ),
-            serialise_duration: manager
-                .histogram("serialise_duration_seconds", "Serialisation time per batch"),
+            serialise_duration: manager.histogram(
+                "serialise_duration_seconds",
+                "Serialisation time per batch, summed over its records",
+            ),
             records_format: manager.counter("records_format_total", "Records received by format"),
             abort_total: manager.counter("abort_total", "Events dropped by VRL abort"),
             batch_size: manager.histogram("batch_size", "Events per transform batch"),
