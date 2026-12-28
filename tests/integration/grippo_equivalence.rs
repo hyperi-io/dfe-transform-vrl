@@ -14,7 +14,6 @@
 use std::fmt::Write as _;
 
 use crate::fuzz_bodies::grippo_compare::{Tally, compare};
-use dfe_transform_vrl::engine::compiler::compile_vrl;
 use vrl::value::Value;
 
 /// One line per program, for the probe log.
@@ -744,33 +743,6 @@ fn parse_groks_takes_a_computed_value_on_grippo() {
     let lines = ["10.0.0.1", "GET", "a b"].map(Value::from);
     let tally = compare(&format!(".x = {call}"), lines);
     assert_eq!((tally.settled, tally.differ()), (3, 0), "{:?}", tally.first);
-}
-
-/// `count` grok fields, each with a name of its own.
-fn grok_fields(count: usize) -> String {
-    let fields: Vec<String> = (0..count).map(|i| format!("%{{WORD:f{i}}}")).collect();
-    fields.join(" ")
-}
-
-/// Patterns that grow, in one pattern and over a program's calls, fail the
-/// compile at the call that passes the limit.
-#[test]
-fn patterns_past_a_weight_limit_fail_the_compile() {
-    let one: fn(usize) -> String = |n| format!(r#".x = parse_groks!(.v, ["{}"])"#, grok_fields(n));
-    let calls: fn(usize) -> String = |n| {
-        let call = format!(r#".x = parse_groks!(.v, ["{}"])"#, grok_fields(16));
-        vec![call; n].join("\n")
-    };
-    for (program, want) in [
-        (one, "pattern 0 compiles to more than"),
-        (calls, "the program's patterns compile to more than"),
-    ] {
-        assert!(compile_vrl(&program(1), None).is_ok());
-        let refusal = (1..10).find_map(|power| compile_vrl(&program(1 << power), None).err());
-        let error = refusal.map_or_else(String::new, |e| e.to_string());
-        assert!(error.contains(want), "{want}: {error}");
-        assert!(error.contains("this call"), "{want}: {error}");
-    }
 }
 
 /// Line shapes that make a backtracking grok quadratic: long runs of the

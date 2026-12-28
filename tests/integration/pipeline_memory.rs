@@ -135,14 +135,23 @@ async fn file_dlq(eng: &BatchEngine, dir: &std::path::Path) -> scalo::dlq::Dlq {
         .unwrap()
 }
 
-/// The payloads dead-lettered under `dir`, sorted.
-fn dead_payloads(dir: &std::path::Path) -> Vec<String> {
-    let mut held: Vec<String> = dlq_entries(dir)
-        .iter()
-        .map(|entry| String::from_utf8_lossy(&entry.payload).into_owned())
+/// The dead letters under `dir` are `want`, in order: each payload as it arrived
+/// up to the queue's cut, with a reason that contains the text beside it.
+fn assert_dead(dir: &std::path::Path, want: &[(&str, &str)]) {
+    let mut held: Vec<(String, String)> = dlq_entries(dir)
+        .into_iter()
+        .map(|entry| {
+            let payload = String::from_utf8_lossy(&entry.payload).into_owned();
+            (payload, entry.reason)
+        })
         .collect();
     held.sort_unstable();
-    held
+    assert_eq!(held.len(), want.len());
+    for ((payload, reason), (arrived, why)) in held.iter().zip(want) {
+        let kept = arrived.len().min(scalo::dlq::DEFAULT_MAX_PAYLOAD_BYTES);
+        assert!(*payload == arrived[..kept], "{reason}");
+        assert!(reason.contains(why), "{reason}");
+    }
 }
 
 #[tokio::test]
@@ -292,6 +301,9 @@ async fn test_pipeline_skips_malformed_json_but_continues() {
     h.source
         .send("", Bytes::from_static(b"{not valid json{"))
         .await;
+    // One value past what a record may hold
+    let too_many = format!("[{}]", vec!["0"; 749_999].join(","));
+    h.send_json(&too_many).await;
     h.send_json(r#"{"id": "good-2", "value": 2}"#).await;
 
     let prog = compile_program(".");
@@ -324,7 +336,13 @@ async fn test_pipeline_skips_malformed_json_but_continues() {
     pipeline.await.unwrap().unwrap();
     dlq.shutdown().await.unwrap();
 
-    assert_eq!(dead_payloads(dir.path()), ["{not valid json{"]);
+    assert_dead(
+        dir.path(),
+        &[
+            (&too_many, "JSON values"),
+            ("{not valid json{", "payload is not JSON"),
+        ],
+    );
     assert_eq!(out.len(), 2, "both good events pass through");
     let all = out
         .iter()
@@ -343,8 +361,12 @@ async fn test_pipeline_vrl_runtime_error_skips_event() {
     h.send_json(r#"{"id": "s2", "name": 42}"#).await;
     h.send_json(r#"{"id": "s3", "name": "bob"}"#).await;
 
+    // One byte past what `split` takes
+    let too_long = format!(r#"{{"id": "s4", "name": "{}"}}"#, "a".repeat((1 << 20) + 1));
+    h.send_json(&too_long).await;
+
     // Infallible coercion -- fails for numeric input
-    let prog = compile_program(".name = upcase!(string!(.name))");
+    let prog = compile_program(".name = upcase!(string!(.name))\n.words = split!(.name, \" \")");
 
     let source = Arc::clone(&h.source);
     let sink = Arc::clone(&h.sink);
@@ -374,7 +396,13 @@ async fn test_pipeline_vrl_runtime_error_skips_event() {
     pipeline.await.unwrap().unwrap();
     dlq.shutdown().await.unwrap();
 
-    assert_eq!(dead_payloads(dir.path()), [r#"{"id": "s2", "name": 42}"#]);
+    assert_dead(
+        dir.path(),
+        &[
+            (r#"{"id": "s2", "name": 42}"#, "expected string"),
+            (&too_long, "longer than"),
+        ],
+    );
     assert_eq!(out.len(), 2, "s1 and s3 pass through");
     let all = out
         .iter()
@@ -442,7 +470,10 @@ async fn test_pipeline_large_batch_of_mixed_events() {
         50,
         "an abort or a runtime error reached the sink"
     );
-    let dead = dead_payloads(dir.path());
+    let dead: Vec<String> = dlq_entries(dir.path())
+        .iter()
+        .map(|entry| String::from_utf8_lossy(&entry.payload).into_owned())
+        .collect();
     assert_eq!(dead.len(), 25, "one dead letter a runtime error: {dead:?}");
     assert!(dead.iter().all(|p| p.contains(r#""name":42"#)), "{dead:?}");
 }

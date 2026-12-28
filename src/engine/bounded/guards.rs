@@ -20,6 +20,8 @@ use vrl::compiler::function::{ArgumentList, Compiled, Example, FunctionCompileCo
 use vrl::compiler::state::{RuntimeState, TypeState};
 use vrl::compiler::value::VrlValueConvert;
 use vrl::compiler::{Context, Expression, ExpressionError, Function, Resolved, TargetValue};
+use vrl::datadog_grok::filters::array;
+use vrl::datadog_grok::filters::keyvalue::KeyValueFilter;
 use vrl::datadog_grok::parse_grok::parse_grok;
 use vrl::datadog_grok::parse_grok_rules::{GrokRule, parse_grok_rules};
 use vrl::parsing::query_string::parse_query_string;
@@ -29,17 +31,20 @@ use vrl::path::{OwnedSegment, parse_value_path};
 use vrl::value::{KeyString, ObjectMap, Secrets, Value};
 
 use super::{
-    Call, MAX_BYTES, MAX_DEPTH, MAX_NAMESPACES, MAX_OBJECTS, MAX_PADDING, bracket_depth,
-    element_starts, hash_fits, read_xml, too_deep, too_large, too_many_objects, too_padded, values,
+    Call, FEW_NAMES, MAX_DEPTH, MAX_MOVED, MAX_NAMESPACES, Scale, bracket_depth, element_starts,
+    hash_fits, moved, name_work, names_fit, read_xml, too_deep, too_far_back, too_large,
+    too_many_objects, too_padded, values,
 };
 
-/// What one metric holds beside its line's text.
+/// What one metric holds beside its measurement and tags.
 const METRIC_BYTES: usize = 8 * size_of::<Value>();
+/// The most field and tag pairs one `parse_influxdb` call makes.
+const MAX_PAIRS: usize = 100_000;
 
 /// `parse_groks`'s patterns and aliases, which the program fixes when it compiles.
 pub(super) struct Patterns {
-    patterns: Vec<String>,
-    aliases: BTreeMap<KeyString, String>,
+    pub(super) patterns: Vec<String>,
+    pub(super) aliases: BTreeMap<KeyString, String>,
 }
 
 impl Patterns {
@@ -72,16 +77,19 @@ impl Patterns {
 }
 
 /// What one grok filter does with the text it receives.
+#[derive(Debug)]
 enum Step {
     Json,
     Query,
     RubyHash,
     Xml,
-    KeyValue,
-    /// Splits the text, and hands each part to a parser that recurses.
-    SplitRecursing {
-        hashes: bool,
-    },
+    /// `None` where the filter's settings can't be read.
+    KeyValue(Option<Box<KeyValueFilter>>),
+    /// Splits the text, and hands each part to `rubyhash`. `None` where the
+    /// split can't be read.
+    SplitHashes(Option<Split>),
+    /// The same, to `xml`.
+    SplitDocuments(Option<Split>),
     /// Splits the text, and hands each part to `keyvalue`.
     SplitPairs,
     /// Splits the text, and hands each part to `json`.
@@ -91,6 +99,66 @@ enum Step {
     SplitQueries(Option<Box<str>>),
     /// Neither recurses on the text nor reads it as keys.
     Other,
+}
+
+/// How an `array` filter splits its text.
+#[derive(Debug)]
+struct Split {
+    open: Box<str>,
+    close: Box<str>,
+    delimiter: Box<str>,
+}
+
+impl Split {
+    /// The split of an `array` around `filter`, read off its debug form.
+    fn read(array: &str, filter: &str) -> Option<Self> {
+        let delimiter = delimiter(array, filter)?;
+        let brackets = array.strip_prefix("Array(")?;
+        let (open, close) = if brackets.starts_with("None, ") {
+            ("[", "]")
+        } else {
+            let (pair, _) = brackets.strip_prefix("Some((\"")?.split_once("\"))")?;
+            pair.split_once("\", \"")?
+        };
+        Some(Self {
+            open: unescaped(open)?.into(),
+            close: unescaped(close)?.into(),
+            delimiter: delimiter.into(),
+        })
+    }
+
+    /// The parts vrl's filter makes of `text`, none where it can't split it.
+    fn parts(&self, text: &str) -> Vec<Value> {
+        let brackets = Some((&*self.open, &*self.close));
+        array::parse(text, brackets, Some(&*self.delimiter)).unwrap_or_default()
+    }
+}
+
+/// The `keyvalue` filter vrl compiled, read off its debug form.
+fn key_value_filter(debug: &str) -> Option<KeyValueFilter> {
+    let fields = debug
+        .strip_prefix("KeyValue(KeyValueFilter { re_pattern: ")?
+        .strip_suffix("] })")?;
+    let (pattern, mut pairs) = fields.rsplit_once(", quotes: [")?;
+    let mut quotes = Vec::new();
+    while !pairs.is_empty() {
+        let (open, rest) = shown_char(pairs.strip_prefix('(')?)?;
+        let (close, rest) = shown_char(rest.strip_prefix(", ")?)?;
+        quotes.push((open, close));
+        let rest = rest.strip_prefix(')')?;
+        pairs = rest.strip_prefix(", ").unwrap_or(rest);
+    }
+    Some(KeyValueFilter {
+        re_pattern: pattern.parse().ok()?,
+        quotes,
+    })
+}
+
+/// The ASCII character whose debug form starts `text`, and what follows it.
+fn shown_char(text: &str) -> Option<(char, &str)> {
+    (0..=0x7f_u8)
+        .map(char::from)
+        .find_map(|c| Some((c, text.strip_prefix(&format!("{c:?}"))?)))
 }
 
 /// What a program's filters need.
@@ -114,19 +182,23 @@ impl Step {
             "QueryString" => Self::Query,
             "RubyHash" => Self::RubyHash,
             "Xml" => Self::Xml,
-            "KeyValue(..)" => Self::KeyValue,
-            // A split's inner filter shows only in its debug form.
+            "KeyValue(..)" => {
+                Self::KeyValue(key_value_filter(&format!("{filter:?}")).map(Box::new))
+            }
+            // A split's inner filter shows only at the end of its debug form.
             "Array(..)" => {
-                let inner = format!("{filter:?}");
-                let hashes = inner.contains("Rubyhash");
-                if hashes || inner.contains("Xml") {
-                    Self::SplitRecursing { hashes }
-                } else if inner.contains("KeyValue") {
-                    Self::SplitPairs
-                } else if inner.contains("Json") {
+                let array = format!("{filter:?}");
+                let inner = array.trim_end_matches(')');
+                if inner.ends_with("Rubyhash") {
+                    Self::SplitHashes(Split::read(&array, "Rubyhash"))
+                } else if inner.ends_with("Xml") {
+                    Self::SplitDocuments(Split::read(&array, "Xml"))
+                } else if inner.ends_with("Json") {
                     Self::SplitJson
-                } else if inner.contains("Querystring") {
-                    Self::SplitQueries(delimiter(&inner).map(Into::into))
+                } else if inner.ends_with("Querystring") {
+                    Self::SplitQueries(delimiter(&array, "Querystring").map(Into::into))
+                } else if inner.contains("KeyValueFilter") {
+                    Self::SplitPairs
                 } else {
                     Self::Other
                 }
@@ -138,32 +210,58 @@ impl Step {
     const fn checks(&self) -> Checks {
         match self {
             Self::Other => Checks::Nothing,
-            Self::KeyValue | Self::SplitPairs => Checks::Pairs,
-            Self::RubyHash | Self::SplitRecursing { hashes: true } => Checks::Hashes,
+            Self::KeyValue(_) | Self::SplitPairs => Checks::Pairs,
+            Self::RubyHash | Self::SplitHashes(_) => Checks::Hashes,
             _ => Checks::Each,
         }
     }
 }
 
-/// What the filters in `rules` need checked.
-pub(super) fn checks(rules: &[GrokRule]) -> Checks {
-    rules
-        .iter()
-        .flat_map(|rule| rule.fields.values())
-        .flat_map(|field| &field.filters)
-        .map(|filter| Step::of(filter).checks())
-        .max()
-        .unwrap_or(Checks::Nothing)
+/// `parse_groks`'s compiled rules, with what each field's filters do.
+#[derive(Debug)]
+pub(super) struct Rules {
+    compiled: Vec<GrokRule>,
+    /// One map a rule, by field name.
+    steps: Vec<BTreeMap<String, Vec<Step>>>,
+    needed: Checks,
+}
+
+impl From<Vec<GrokRule>> for Rules {
+    fn from(rules: Vec<GrokRule>) -> Self {
+        let steps: Vec<BTreeMap<String, Vec<Step>>> = rules
+            .iter()
+            .map(|rule| {
+                let fields = rule.fields.iter();
+                fields
+                    .map(|(name, field)| {
+                        (name.clone(), field.filters.iter().map(Step::of).collect())
+                    })
+                    .collect()
+            })
+            .collect();
+        let needed = steps
+            .iter()
+            .flat_map(BTreeMap::values)
+            .flatten()
+            .map(Step::checks)
+            .max()
+            .unwrap_or(Checks::Nothing);
+        Self {
+            compiled: rules,
+            steps,
+            needed,
+        }
+    }
 }
 
 pub(super) fn groks(call: &Call, ctx: &mut Context) -> Resolved {
     let value = call.get(ctx, "value")?;
-    let Some((rules, needed)) = &call.rules else {
+    let Some(checked) = &call.rules else {
         return Err("parse_groks: the patterns can't be checked".into());
     };
-    let most = match needed {
-        Checks::Pairs => values::MAX_PAIR_TEXT,
-        Checks::Hashes => values::MAX_TREE_TEXT,
+    let most = match checked.needed {
+        Checks::Pairs => values::MAX_PAIR_TEXT.at(call.scale),
+        Checks::Hashes => values::MAX_TREE_TEXT.at(call.scale),
         _ => call.limit,
     };
     values::within(&value, most, call.name)?;
@@ -171,9 +269,9 @@ pub(super) fn groks(call: &Call, ctx: &mut Context) -> Resolved {
         return parsed;
     }
     let text = value.try_bytes_utf8_lossy()?;
-    let rules = match needed {
-        Checks::Nothing => rules,
-        _ => captures_fit(rules, &text)?,
+    let rules = match checked.needed {
+        Checks::Nothing => &checked.compiled[..],
+        _ => captures_fit(checked, &text, call.scale)?,
     };
     parse_grok(&text, rules)
         .map(|object| object.parsed)
@@ -182,8 +280,13 @@ pub(super) fn groks(call: &Call, ctx: &mut Context) -> Resolved {
 
 /// Check what the first rule matching `text` captures, and give the rules from
 /// that one on for `parse_grok` to run.
-fn captures_fit<'a>(rules: &'a [GrokRule], text: &str) -> Result<&'a [GrokRule], ExpressionError> {
-    for (i, rule) in rules.iter().enumerate() {
+fn captures_fit<'a>(
+    checked: &'a Rules,
+    text: &str,
+    scale: Scale,
+) -> Result<&'a [GrokRule], ExpressionError> {
+    let rules = &checked.compiled;
+    for (i, (rule, steps)) in rules.iter().zip(&checked.steps).enumerate() {
         // `parse_grok` reports a match that fails.
         let Ok(found) = rule.pattern.match_against(text) else {
             return Ok(&rules[i..]);
@@ -191,15 +294,15 @@ fn captures_fit<'a>(rules: &'a [GrokRule], text: &str) -> Result<&'a [GrokRule],
         let Some(captures) = found else {
             continue;
         };
-        let (mut padding, mut levels) = (0, 0);
+        let mut added = Added::default();
         // A field has at most a number filter ahead of its named one, so each
         // filter is given the captured text.
         for (name, captured) in captures.iter() {
             if !captured.is_empty()
-                && let Some(field) = rule.fields.get(name)
+                && let Some(steps) = steps.get(name)
             {
-                for filter in &field.filters {
-                    filter_fits(&Step::of(filter), captured, &mut padding, &mut levels)?;
+                for step in steps {
+                    filter_fits(step, captured, &mut added, scale)?;
                 }
             }
         }
@@ -213,12 +316,16 @@ fn captures_fit<'a>(rules: &'a [GrokRule], text: &str) -> Result<&'a [GrokRule],
 fn filter_fits(
     step: &Step,
     captured: &str,
-    padding: &mut usize,
-    levels: &mut usize,
+    added: &mut Added,
+    scale: Scale,
 ) -> Result<(), ExpressionError> {
     let parsed = match step {
         Step::Json => {
-            values::fits(values::json_units(captured.as_bytes()), "parse_groks")?;
+            values::fits(
+                values::json_units(captured.as_bytes()),
+                "parse_groks",
+                scale,
+            )?;
             match serde_json::from_str::<serde_json::Value>(captured) {
                 Ok(object @ serde_json::Value::Object(_)) => Value::from(object),
                 _ => return Ok(()),
@@ -235,54 +342,125 @@ fn filter_fits(
                 Err(_) => return Ok(()),
             }
         }
-        Step::Xml => {
-            // The options the filter gives vrl's parser.
-            let config = ParseXmlConfig {
-                include_attr: true,
-                attr_prefix: Cow::Borrowed(""),
-                text_key: Cow::Borrowed("value"),
-                always_use_text_key: false,
-                parse_bool: false,
-                parse_null: false,
-                parse_number: false,
+        Step::Xml => match document(captured)? {
+            Ok(object) => object,
+            Err(_) => return Ok(()),
+        },
+        Step::KeyValue(filter) => {
+            let Err(over) = tokens_fit(captured, added, scale) else {
+                return Ok(());
             };
-            match read_xml(captured, true, &config, "parse_groks")? {
+            let Some(filter) = filter else {
+                return Err(over);
+            };
+            match filter.apply_filter(&captured.into()) {
                 Ok(object) => object,
                 Err(_) => return Ok(()),
             }
         }
-        Step::KeyValue => return tokens_fit(captured, padding),
-        Step::SplitRecursing { hashes } => return parts_fit(captured, *hashes),
-        Step::SplitJson => return values::fits(values::mark_units(captured), "parse_groks"),
-        Step::SplitQueries(delimiter) => return queries_fit(captured, delimiter.as_deref()),
+        Step::SplitHashes(split) => return hashes_fit(captured, split.as_ref()),
+        Step::SplitDocuments(split) => return documents_fit(captured, split.as_ref(), scale),
+        Step::SplitJson => {
+            return values::fits(values::mark_units(captured), "parse_groks", scale);
+        }
+        Step::SplitQueries(delimiter) => {
+            return queries_fit(captured, delimiter.as_deref(), scale);
+        }
         Step::SplitPairs | Step::Other => return Ok(()),
     };
-    keys_fit(&parsed, 0, padding, levels)
+    keys_fit(&parsed, added, scale)
 }
 
-/// Every part of a split is inside `text`, so its counts bound each part's.
-fn parts_fit(text: &str, hashes: bool) -> Result<(), ExpressionError> {
+/// The value grok's `xml` filter gives, or its parser's error.
+fn document(text: &str) -> Result<Result<Value, String>, ExpressionError> {
+    // The options the filter gives vrl's parser.
+    let config = ParseXmlConfig {
+        include_attr: true,
+        attr_prefix: Cow::Borrowed(""),
+        text_key: Cow::Borrowed("value"),
+        always_use_text_key: false,
+        parse_bool: false,
+        parse_null: false,
+        parse_number: false,
+    };
+    read_xml(text, true, &config, "parse_groks")
+}
+
+/// Fail where a part of `text` is a hash literal past a bound. The text is split
+/// only where the brackets of every part together pass one.
+fn hashes_fit(text: &str, split: Option<&Split>) -> Result<(), ExpressionError> {
     let openers = text.bytes().filter(|&b| matches!(b, b'{' | b'[')).count();
-    if openers > MAX_DEPTH || element_starts(text) > MAX_DEPTH {
-        return Err(too_deep("parse_groks"));
-    }
-    if hashes {
-        hash_fits(text, openers, "parse_groks")?;
-    }
-    if text.matches("xmlns").count() > MAX_NAMESPACES {
-        return Err(too_large("parse_groks"));
-    }
-    Ok(())
+    let whole = hash_fits(text, openers, "parse_groks");
+    let (Err(_), Some(split)) = (&whole, split) else {
+        return whole;
+    };
+    split.parts(text).iter().try_for_each(|part| {
+        let part = part.to_str_lossy().unwrap_or_default();
+        hash_fits(&part, bracket_depth(&part), "parse_groks")
+    })
 }
 
-/// What an `array(querystring)` filter splits on, read off its debug form.
-fn delimiter(array: &str) -> Option<&str> {
-    let split = array.strip_suffix(", Some(Querystring))")?;
+/// Fail where a part of `text` is a document past a bound, or all the parts
+/// together hold too many names or namespaces.
+fn documents_fit(text: &str, split: Option<&Split>, scale: Scale) -> Result<(), ExpressionError> {
+    if text.matches("xmlns").count() > MAX_NAMESPACES {
+        return Err(too_large("parse_groks", scale));
+    }
+    let may_be_deep = element_starts(text) > MAX_DEPTH;
+    if !may_be_deep && text.len() <= FEW_NAMES {
+        return Ok(());
+    }
+    let Some(split) = split else {
+        names_fit(name_work(text), "parse_groks")?;
+        return if may_be_deep {
+            Err(too_deep("parse_groks"))
+        } else {
+            Ok(())
+        };
+    };
+    let mut work = 0_usize;
+    split.parts(text).iter().try_for_each(|part| {
+        let part = part.to_str_lossy().unwrap_or_default();
+        work = work.saturating_add(name_work(&part));
+        names_fit(work, "parse_groks")?;
+        document(&part).map(drop)
+    })
+}
+
+/// The text whose debug form, inside its quotes, is `shown`.
+fn unescaped(shown: &str) -> Option<String> {
+    let mut out = String::with_capacity(shown.len());
+    let mut rest = shown;
+    while let Some((plain, escape)) = rest.split_once('\\') {
+        out.push_str(plain);
+        if let Some(code) = escape.strip_prefix("u{") {
+            let (digits, after) = code.split_once('}')?;
+            out.push(char::from_u32(u32::from_str_radix(digits, 16).ok()?)?);
+            rest = after;
+            continue;
+        }
+        let mut chars = escape.chars();
+        out.push(match chars.next()? {
+            '0' => '\0',
+            't' => '\t',
+            'r' => '\r',
+            'n' => '\n',
+            c => c,
+        });
+        rest = chars.as_str();
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// What an `array` around `filter` splits on, read off its debug form.
+fn delimiter(array: &str, filter: &str) -> Option<String> {
+    let split = array.strip_suffix(&format!(", Some({filter}))"))?;
     if split.ends_with(", None") {
-        return Some(",");
+        return Some(",".to_owned());
     }
     let (_, quoted) = split.strip_suffix("\")")?.rsplit_once("Some(\"")?;
-    (!quoted.is_empty() && !quoted.contains('\\')).then_some(quoted)
+    unescaped(quoted).filter(|text| !text.is_empty())
 }
 
 /// How often `text`'s most common byte is in it.
@@ -296,48 +474,95 @@ fn most_common(text: &str) -> usize {
 
 /// Each part of a split makes an object. Whatever byte ends a part, `text` holds
 /// no more of it than of its most common one.
-fn queries_fit(text: &str, delimiter: Option<&str>) -> Result<(), ExpressionError> {
-    if text.len() < MAX_OBJECTS {
+fn queries_fit(text: &str, delimiter: Option<&str>, scale: Scale) -> Result<(), ExpressionError> {
+    let most = scale.objects();
+    if text.len() < most {
         return Ok(());
     }
     let ends = delimiter.map_or_else(|| most_common(text), |own| text.matches(own).count());
-    if ends >= MAX_OBJECTS {
-        return Err(too_many_objects("parse_groks"));
+    if ends >= most {
+        return Err(too_many_objects("parse_groks", scale));
     }
     Ok(())
 }
 
-/// Fail where reading `value`'s keys as paths would nest it past the bound or
-/// pad an array past it, or make too many objects over all of them. `depth` is
-/// the levels above `value`.
-fn keys_fit(
-    value: &Value,
-    depth: usize,
-    padding: &mut usize,
-    levels: &mut usize,
-) -> Result<(), ExpressionError> {
+/// What reading a record's keys as paths adds beside the values they hold.
+#[derive(Clone, Copy, Default)]
+struct Added {
+    /// Array elements ahead of the ones the keys set.
+    padding: usize,
+    /// Objects and arrays above the last part of a key.
+    objects: usize,
+    /// Elements that move as negative indexes add ahead of an array's first.
+    moved: usize,
+}
+
+impl Added {
+    const fn with(self, other: Self) -> Self {
+        Self {
+            padding: self.padding.saturating_add(other.padding),
+            objects: self.objects.saturating_add(other.objects),
+            moved: self.moved.saturating_add(other.moved),
+        }
+    }
+
+    /// The most a key's `index` adds, which is what it adds to an empty array.
+    const fn index(self, index: isize) -> Self {
+        let far = index.unsigned_abs();
+        self.with(Self {
+            padding: far,
+            objects: 0,
+            moved: if index < 0 { moved(0, far) } else { 0 },
+        })
+    }
+
+    fn fits(self, scale: Scale) -> Result<Self, ExpressionError> {
+        if self.padding > scale.padding() {
+            return Err(too_padded("parse_groks", scale));
+        }
+        if self.objects > scale.objects() {
+            return Err(too_many_objects("parse_groks", scale));
+        }
+        if self.moved > MAX_MOVED {
+            return Err(too_far_back("parse_groks"));
+        }
+        Ok(self)
+    }
+}
+
+/// Fail where reading `value`'s keys as paths would nest it past the bound, or
+/// add too much to what the record's other keys have `added`. What the keys
+/// share is worked out only where counting each on its own passes a bound.
+fn keys_fit(value: &Value, added: &mut Added, scale: Scale) -> Result<(), ExpressionError> {
+    let mut alone = Added::default();
+    count_alone(value, 0, &mut alone)?;
+    *added = added.with(alone).fits(scale).or_else(|_| {
+        let mut shared = Added::default();
+        count_shared(value, &mut shared);
+        added.with(shared).fits(scale)
+    })?;
+    Ok(())
+}
+
+/// Count what each key adds on its own, and fail one that nests past the bound.
+/// `depth` is the levels above `value`.
+fn count_alone(value: &Value, depth: usize, added: &mut Added) -> Result<(), ExpressionError> {
     match value {
         Value::Object(map) => map.iter().try_for_each(|(key, under)| {
             // A key that isn't a path stays one level.
             let path = parse_value_path(key.as_str()).ok();
             let segments = path.as_ref().map_or(&[][..], |p| &p.segments);
+            added.objects += segments.len().saturating_sub(1);
             for segment in segments {
                 if let OwnedSegment::Index(index) = segment {
-                    *padding = padding.saturating_add(index.unsigned_abs());
+                    *added = added.index(*index);
                 }
-            }
-            if *padding > MAX_PADDING {
-                return Err(too_padded("parse_groks"));
-            }
-            *levels = levels.saturating_add(segments.len().saturating_sub(1));
-            if *levels > MAX_OBJECTS {
-                return Err(too_many_objects("parse_groks"));
             }
             let below = depth + segments.len().max(1);
             if below > MAX_DEPTH {
                 return Err(too_deep("parse_groks"));
             }
-            keys_fit(under, below, padding, levels)
+            count_alone(under, below, added)
         }),
         Value::Array(items) => {
             if depth >= MAX_DEPTH {
@@ -345,63 +570,161 @@ fn keys_fit(
             }
             items
                 .iter()
-                .try_for_each(|item| keys_fit(item, depth + 1, padding, levels))
+                .try_for_each(|item| count_alone(item, depth + 1, added))
         }
         _ => Ok(()),
     }
 }
 
+/// Count what `value`'s keys add as vrl inserts them, in order.
+fn count_shared(value: &Value, added: &mut Added) {
+    match value {
+        Value::Object(map) => {
+            let mut built = Built {
+                fields: Some(BTreeMap::new()),
+                items: None,
+            };
+            for (key, under) in map {
+                match parse_value_path(key.as_str()) {
+                    Ok(path) => built.insert(&path.segments, added),
+                    Err(_) => built.insert(&[OwnedSegment::Field(key.clone())], added),
+                }
+                count_shared(under, added);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| count_shared(item, added)),
+        _ => {}
+    }
+}
+
+/// The containers the keys read so far have made at one path. A key that puts
+/// another kind there drops them, so making them again counts again.
+#[derive(Default)]
+struct Built {
+    fields: Option<BTreeMap<KeyString, Self>>,
+    items: Option<Items>,
+}
+
+/// An array's elements by position. A negative index can add ahead of the first
+/// element, so positions start at `from`.
+#[derive(Default)]
+struct Items {
+    at: BTreeMap<isize, Built>,
+    from: isize,
+    to: isize,
+}
+
+impl Built {
+    fn insert(&mut self, path: &[OwnedSegment], added: &mut Added) {
+        let Some((first, rest)) = path.split_first() else {
+            *self = Self::default();
+            return;
+        };
+        let under = match first {
+            OwnedSegment::Field(name) => {
+                self.items = None;
+                added.objects += usize::from(self.fields.is_none());
+                let fields = self.fields.get_or_insert_default();
+                fields.entry(name.clone()).or_default()
+            }
+            OwnedSegment::Index(index) => {
+                self.fields = None;
+                added.objects += usize::from(self.items.is_none());
+                self.items.get_or_insert_default().reach(*index, added)
+            }
+        };
+        under.insert(rest, added);
+    }
+}
+
+impl Items {
+    /// The element at `index`, the array grown to hold it.
+    fn reach(&mut self, index: isize, added: &mut Added) -> &mut Built {
+        let (place, grown) = if index < 0 {
+            let place = self.to.saturating_add(index);
+            let grown = self.from.saturating_sub(place);
+            let len = usize::try_from(self.to.saturating_sub(self.from)).unwrap_or(0);
+            added.moved = added
+                .moved
+                .saturating_add(moved(len, usize::try_from(grown).unwrap_or(0)));
+            self.from = self.from.min(place);
+            (place, grown)
+        } else {
+            let place = self.from.saturating_add(index);
+            let end = place.saturating_add(1);
+            let grown = end.saturating_sub(self.to);
+            self.to = self.to.max(end);
+            (place, grown)
+        };
+        let padding = usize::try_from(grown).unwrap_or(0).saturating_sub(1);
+        added.padding = added.padding.saturating_add(padding);
+        self.at.entry(place).or_default()
+    }
+}
+
+/// Add the most the keys in `text` can, and fail where that passes a bound.
+///
 /// `keyvalue` drops a key that holds a space, and a path without quotes holds
 /// only field characters, `.` and brackets, so each such run bounds one key.
 /// Every segment after the first follows a `.`, `[`, `]` or `"`, and only `[`,
 /// digits and `]` pad an array.
-fn tokens_fit(text: &str, padding: &mut usize) -> Result<(), ExpressionError> {
+fn tokens_fit(text: &str, added: &mut Added, scale: Scale) -> Result<(), ExpressionError> {
+    let mut most = *added;
     for token in text.split(' ') {
         let quoted = token.contains('"');
         let ends_key = |c: char| !(quoted || c.is_ascii_alphanumeric() || "_@-.[]".contains(c));
         for run in token.split(ends_key) {
-            run_fits(run, padding)?;
+            let marks = run.bytes().filter(|b| b".[]\"".contains(b)).count();
+            if marks >= MAX_DEPTH {
+                return Err(too_deep("parse_groks"));
+            }
+            most = indexes(run).fold(most, Added::index);
         }
     }
+    *added = most.fits(scale)?;
     Ok(())
 }
 
-fn run_fits(run: &str, padding: &mut usize) -> Result<(), ExpressionError> {
-    let marks = run.bytes().filter(|b| b".[]\"".contains(b)).count();
-    if marks >= MAX_DEPTH {
-        return Err(too_deep("parse_groks"));
-    }
-    for after in run.split('[').skip(1) {
-        let digits = after.strip_prefix('-').unwrap_or(after);
-        let end = digits
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(digits.len());
-        if end > 0 && digits[end..].starts_with(']') {
-            let index = digits[..end].parse().unwrap_or(usize::MAX);
-            *padding = padding.saturating_add(index);
-        }
-    }
-    if *padding > MAX_PADDING {
-        return Err(too_padded("parse_groks"));
-    }
-    Ok(())
+/// The indexes in `run`.
+fn indexes(run: &str) -> impl Iterator<Item = isize> {
+    run.split('[').skip(1).filter_map(|after| {
+        let (index, _) = after.split_once(']')?;
+        let digits = index.strip_prefix('-').unwrap_or(index);
+        let is_index = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+        is_index.then(|| index.parse().unwrap_or(isize::MAX))
+    })
 }
 
 pub(super) fn influxdb(call: &Call, ctx: &mut Context) -> Resolved {
     values::unless(call, ctx, |value| {
         values::within(value, call.limit, call.name)
-            .and_then(|()| lines_fit(value))
+            .and_then(|()| lines_fit(value, call.scale))
             .err()
             .map(Err)
     })
 }
 
+/// `text` from its first line that isn't a comment, as the parser reads it.
+fn past_comments(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start_matches([' ', '\t', '\n']);
+        if !text.starts_with('#') {
+            return text;
+        }
+        text = text.find('\n').map_or("", |end| &text[end..]);
+    }
+}
+
+/// How many `=` are in `text`.
+fn marks(text: &str) -> usize {
+    text.bytes().filter(|&b| b == b'=').count()
+}
+
 /// The most field and tag pairs `line` makes, where every tag and every field
-/// holds one of its `marks` `=`. The first space ends the tags unless it's
-/// escaped, so a line with a `\` counts the space that gives the most.
-fn most_pairs(line: &str, marks: usize) -> usize {
-    let line = line.trim_start();
-    let is_plain = !line.contains('\\') && !line.starts_with('#');
+/// holds one `=`. The first space ends the tags unless it's escaped, so a line
+/// with a `\` counts the space that gives the most.
+fn most_pairs(line: &str) -> usize {
+    let (marks, is_plain) = (marks(line), !line.contains('\\'));
     let (mut tags, mut most) = (0_usize, 0_usize);
     for byte in line.bytes() {
         match byte {
@@ -418,23 +741,38 @@ fn most_pairs(line: &str, marks: usize) -> usize {
     most
 }
 
+/// The most bytes `line`'s metrics hold, each with a copy of the measurement and
+/// tags. Those end no later than the first space without a `\` ahead of it, and
+/// the fields start no earlier than the first space.
+fn metric_bytes(line: &str) -> usize {
+    let Some(first) = line.find(' ') else {
+        return 0;
+    };
+    let head = line
+        .match_indices(' ')
+        .map(|(at, _)| at)
+        .find(|&at| !line[..at].ends_with('\\'))
+        .unwrap_or(line.len());
+    marks(&line[first..])
+        .saturating_mul(head.saturating_add(METRIC_BYTES))
+        .saturating_add(line.len())
+}
+
 /// Fail line protocol that makes too many pairs, or metrics too large together.
-fn lines_fit(value: &Value) -> Result<(), ExpressionError> {
+fn lines_fit(value: &Value, scale: Scale) -> Result<(), ExpressionError> {
     let Some(text) = value.to_str_lossy() else {
         return Ok(());
     };
     let (mut pairs, mut bytes) = (0_usize, 0_usize);
-    for line in split_lines(&text) {
-        let marks = line.bytes().filter(|&b| b == b'=').count();
-        pairs = pairs.saturating_add(most_pairs(line, marks));
-        let metric = line.len().saturating_add(METRIC_BYTES);
-        bytes = bytes.saturating_add(marks.saturating_mul(metric));
+    for line in split_lines(&text).map(past_comments) {
+        pairs = pairs.saturating_add(most_pairs(line));
+        bytes = bytes.saturating_add(metric_bytes(line));
     }
-    if pairs > MAX_PADDING {
-        return Err(format!("parse_influxdb: more than {MAX_PADDING} field and tag pairs").into());
+    if pairs > MAX_PAIRS {
+        return Err(format!("parse_influxdb: more than {MAX_PAIRS} field and tag pairs").into());
     }
-    if bytes > MAX_BYTES {
-        return Err(too_large("parse_influxdb"));
+    if bytes > scale.bytes() {
+        return Err(too_large("parse_influxdb", scale));
     }
     Ok(())
 }

@@ -21,6 +21,8 @@ use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::engine::bounded::Scale;
+
 /// SASL authentication for Kafka.
 ///
 /// `password` is a [`SensitiveString`] so every serialise path redacts it by
@@ -144,8 +146,8 @@ fn removed_key_file<'de, D: serde::Deserializer<'de>>(
 ///
 /// ## This struct is the wrapper's half of the `--config` file
 ///
-/// It owns `pipeline`, `source`, `sink`, `transforms`, `enrichment_tables` and
-/// `dlq`.
+/// It owns `pipeline`, `source`, `sink`, `transforms`, `vrl`, `enrichment_tables`
+/// and `dlq`.
 /// scalo's own sections -- `metrics`, `logger`, `memory`, `scaling`,
 /// `worker_pool`, `batch_processing`, `self_regulation`, `version_check`,
 /// `otel_tracing` --
@@ -163,6 +165,7 @@ fn removed_key_file<'de, D: serde::Deserializer<'de>>(
 /// - `sink.max_buffer_bytes` -- rdkafka `queue.buffering.max.kbytes` at creation
 /// - `sink.librdkafka_options` -- passed to `ClientConfig` at creation
 /// - `transforms.*` -- VRL programs compiled at startup, immutable for process lifetime
+/// - `vrl.*` -- the limits compiled into the programs
 /// - `dlq.*` -- the dead-letter queue is spawned at startup
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
@@ -171,6 +174,7 @@ pub struct Config {
     pub source: SourceConfig,
     pub sink: SinkConfig,
     pub transforms: TransformConfig,
+    pub vrl: VrlConfig,
     #[serde(default)]
     pub enrichment_tables: Vec<EnrichmentTableConfig>,
     /// Where a record goes that no retry can deliver: one that is not JSON,
@@ -194,6 +198,7 @@ impl Default for Config {
             source: SourceConfig::default(),
             sink: SinkConfig::default(),
             transforms: TransformConfig::default(),
+            vrl: VrlConfig::default(),
             enrichment_tables: Vec::new(),
             dlq: dlq_defaults(),
         }
@@ -608,6 +613,32 @@ pub struct TransformConfig {
     pub files: Option<Vec<String>>,
 }
 
+/// The most `vrl.limit_scale` multiplies a limit by.
+pub const MAX_LIMIT_SCALE: u8 = 16;
+
+/// How the VRL programs run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct VrlConfig {
+    /// Multiplies the limits on the bytes and values one record may take, for a
+    /// pod given more memory. A limit that is there for time stays as it is.
+    #[schemars(range(min = 1, max = MAX_LIMIT_SCALE))]
+    pub limit_scale: u8,
+}
+
+impl Default for VrlConfig {
+    fn default() -> Self {
+        Self { limit_scale: 1 }
+    }
+}
+
+impl VrlConfig {
+    #[must_use]
+    pub const fn scale(&self) -> Scale {
+        Scale::new(self.limit_scale)
+    }
+}
+
 // =============================================================================
 // Config loading cascade -- uses scalo flat_env helpers
 // =============================================================================
@@ -762,6 +793,7 @@ impl Config {
         registry::register("source", &self.source);
         registry::register("sink", &self.sink);
         registry::register("transforms", &self.transforms);
+        registry::register("vrl", &self.vrl);
     }
 }
 

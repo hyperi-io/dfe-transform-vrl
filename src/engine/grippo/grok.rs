@@ -18,6 +18,8 @@
 //! line that isn't UTF-8, a capture two groups write, or a search past
 //! grippo's backtrack budget.
 
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use regex_automata::nfa::thompson::NFA;
 use regex_automata::util::syntax::Config as Syntax;
@@ -25,11 +27,9 @@ use scalo::grippo::grok::{Dialect, Grok, GrokBuildError, Library, Span};
 use scalo::grippo::parse::Fields;
 use scalo::grippo::path::keys;
 use vrl::compiler::Resolved;
-use vrl::compiler::function::ArgumentList;
-use vrl::compiler::state::TypeState;
 use vrl::value::{KeyString, ObjectMap, Value};
 
-use super::{Argument, argument, fell_back, settle};
+use super::{fell_back, settle};
 
 /// The error the stdlib gives a value no pattern matches.
 const NO_MATCH: &str = "unable to parse grok: value does not match any rule";
@@ -62,34 +62,14 @@ const TESTED_NAMES: &[&str] = &[
 pub struct ParseGroks(Vec<Grok>);
 
 impl ParseGroks {
-    /// The parsers for a call with these arguments, or `None` to leave every
-    /// line to the stdlib.
-    pub fn build(state: &TypeState, arguments: &ArgumentList) -> Option<Self> {
-        if !matches!(
-            argument(state, arguments, "alias_sources"),
-            Argument::Absent
-        ) {
-            return None;
-        }
-        let Argument::Constant(Value::Array(list)) = argument(state, arguments, "patterns") else {
-            return None;
-        };
-        let patterns = list
-            .iter()
-            .map(|p| String::from_utf8(p.as_bytes()?.to_vec()).ok())
-            .collect::<Option<Vec<String>>>()?;
+    /// The parsers for a call's constant patterns and aliases, or `None` to
+    /// leave every line to the stdlib.
+    pub fn build(patterns: &[String], definitions: &BTreeMap<KeyString, String>) -> Option<Self> {
         let mut aliases = Library::empty();
         let mut alias_names = Vec::new();
-        match argument(state, arguments, "aliases") {
-            Argument::Absent => {}
-            Argument::Constant(Value::Object(map)) => {
-                for (name, definition) in map {
-                    let definition = String::from_utf8(definition.as_bytes()?.to_vec()).ok()?;
-                    alias_names.push(name.to_string());
-                    aliases.add(name.to_string(), definition);
-                }
-            }
-            Argument::Computed | Argument::Constant(_) => return None,
+        for (name, definition) in definitions {
+            alias_names.push(name.to_string());
+            aliases.add(name.to_string(), definition.clone());
         }
         if patterns
             .iter()

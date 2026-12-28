@@ -23,8 +23,8 @@
 //!    listener on the direct transport (pushes are refused `UNAVAILABLE` under
 //!    pressure).
 //! 2. `process` parses each record's JSON into a VRL `Value`, runs the
-//!    compiled VRL program in parallel on the worker pool, and serialises the
-//!    surviving events back to JSON. A record that is not JSON, that the
+//!    compiled VRL program and serialises the result, all on the worker pool.
+//!    Short records run in parallel and a long one by itself. A record that is not JSON, that the
 //!    program fails on or that cannot be serialised is handed to the loop as a
 //!    dead letter, as it arrived, and the loop writes it to the DLQ before
 //!    anything else. One the program `abort`s is removed, and its block
@@ -106,6 +106,7 @@ pub fn next_hop_send_timeout_ms() -> u64 {
 
 // Per-site log spam guards
 static DESER_ERRORS: AtomicU64 = AtomicU64::new(0);
+static LIMIT_ERRORS: AtomicU64 = AtomicU64::new(0);
 static VRL_ERRORS: AtomicU64 = AtomicU64::new(0);
 static SER_ERRORS: AtomicU64 = AtomicU64::new(0);
 static FILTERED_BLOCKS: AtomicU64 = AtomicU64::new(0);
@@ -184,12 +185,13 @@ enum Outcome {
     Sent(Record),
     Aborted { index: usize, reason: String },
     NotJson(Input, String),
+    OverLimit(Input, String),
     Failed(Input, String),
     NotSerialised(Input, String),
 }
 
 use crate::config::{Config, SinkConfig};
-use crate::engine::bounded::{MAX_VALUES, json_units};
+use crate::engine::bounded::{Scale, json_units};
 use crate::engine::runner::run_vrl;
 use crate::kafka;
 use crate::metrics::TransformMetrics;
@@ -227,6 +229,11 @@ pub async fn run(
         "initialising pipeline"
     );
 
+    let transform = Transform {
+        program,
+        scale: config.vrl.scale(),
+    };
+
     // Sink: the bus producer, or a client to the downstream Push listener.
     // Never gated -- gating the outbound drain deadlocks the pipeline.
     let producer = build_sender(config).await?;
@@ -240,7 +247,7 @@ pub async fn run(
             &engine,
             &listener,
             &producer,
-            program,
+            transform,
             &transform_metrics,
             ready_flag,
             shutdown,
@@ -305,7 +312,7 @@ pub async fn run(
         &engine,
         consumer.as_ref(),
         &producer,
-        program,
+        transform,
         &transform_metrics,
         ready_flag,
         shutdown,
@@ -528,7 +535,7 @@ pub async fn run_governed_pipeline<R, S>(
     engine: &BatchEngine,
     receiver: &R,
     sender: &S,
-    program: Arc<Program>,
+    transform: impl Into<Transform>,
     transform_metrics: &Arc<TransformMetrics>,
     ready_flag: Arc<AtomicBool>,
     shutdown: CancellationToken,
@@ -553,7 +560,7 @@ where
     // through untouched via `map_records`, so a fan-in never under-acks the
     // source offsets.
     let process = {
-        let program = Arc::clone(&program);
+        let transform = transform.into();
         let transform_metrics = Arc::clone(transform_metrics);
         let worker_pool = worker_pool.clone();
         let sink_topic = Arc::<str>::from(sink_topic.as_str());
@@ -563,7 +570,8 @@ where
             Ok(batch.map_records(|records| {
                 let (records, dead) = transform_block(
                     records,
-                    &program,
+                    &transform.program,
+                    transform.scale,
                     &sink_topic,
                     &transform_metrics,
                     worker_pool.as_ref(),
@@ -767,6 +775,22 @@ fn settle_send(
     }
 }
 
+/// The program a pipeline runs, and the scale its limits were compiled at.
+#[derive(Clone, Debug)]
+pub struct Transform {
+    pub program: Arc<Program>,
+    pub scale: Scale,
+}
+
+impl From<Arc<Program>> for Transform {
+    fn from(program: Arc<Program>) -> Self {
+        Self {
+            program,
+            scale: Scale::default(),
+        }
+    }
+}
+
 /// Header of the marker record [`transform_block`] appends, carrying how many
 /// records the program aborted.
 const DROPPED_HEADER: &str = "x-dfe-transform-vrl-dropped";
@@ -781,13 +805,20 @@ const DROPPED_HEADER: &str = "x-dfe-transform-vrl-dropped";
 fn transform_block(
     records: Vec<Record>,
     program: &Program,
+    scale: Scale,
     sink_topic: &Arc<str>,
     transform_metrics: &TransformMetrics,
     worker_pool: Option<&Arc<AdaptiveWorkerPool>>,
 ) -> (Vec<Record>, Vec<FilteredDlqEntry>) {
     let received = records.len();
-    let (mut out, dead) =
-        transform_records(records, program, sink_topic, transform_metrics, worker_pool);
+    let (mut out, dead) = transform_records(
+        records,
+        program,
+        scale,
+        sink_topic,
+        transform_metrics,
+        worker_pool,
+    );
     let dropped = received.saturating_sub(out.len() + dead.len());
     if dropped > 0 {
         out.push(Record {
@@ -825,8 +856,8 @@ fn split_dropped(records: &[Record]) -> (Vec<Record>, u64) {
 
 /// Transform a block of [`Record`]s through the VRL program.
 ///
-/// JSON parse -> VRL eval (parallel on the worker pool when available) ->
-/// JSON serialise. Returns the surviving records and the dead letters: a
+/// Each record is parsed, run and serialised in one step on the pool, a long
+/// one by itself. Returns the surviving records and the dead letters: a
 /// record that is not JSON, that a transform error fails or that cannot be
 /// serialised. One a VRL `abort` drops is in neither, and each failure and
 /// abort is metered. Each surviving record's `key` is the sink topic, which the
@@ -838,6 +869,7 @@ fn split_dropped(records: &[Record]) -> (Vec<Record>, u64) {
 fn transform_records(
     records: Vec<Record>,
     program: &Program,
+    scale: Scale,
     sink_topic: &Arc<str>,
     transform_metrics: &TransformMetrics,
     worker_pool: Option<&Arc<AdaptiveWorkerPool>>,
@@ -877,11 +909,14 @@ fn transform_records(
     let one = |input: Input| -> (Outcome, [Duration; 3]) {
         let mut took = [Duration::ZERO; 3];
         let start = Instant::now();
-        let parsed = deserialize_event(&input.payload);
+        let parsed = deserialize_at(&input.payload, scale);
         let read = Instant::now();
         took[0] = read - start;
         let mut value = match parsed {
             Ok(value) => value,
+            Err(e @ crate::Error::OverValueLimit(_)) => {
+                return (Outcome::OverLimit(input, e.to_string()), took);
+            }
             Err(e) => return (Outcome::NotJson(input, e.to_string()), took),
         };
 
@@ -927,7 +962,8 @@ fn transform_records(
         for (total, took) in spent.iter_mut().zip(took) {
             *total += took;
         }
-        parsed += u64::from(!matches!(outcome, Outcome::NotJson(..)));
+        let is_unread = matches!(outcome, Outcome::NotJson(..) | Outcome::OverLimit(..));
+        parsed += u64::from(!is_unread);
         match outcome {
             Outcome::Sent(record) => out_records.push(record),
             // The error text can quote the record, so it is logged at debug only.
@@ -936,6 +972,13 @@ fn transform_records(
                     debug!(error = %e, total = DESER_ERRORS.load(Ordering::Relaxed), "deserialise failure (sampled 1/1000)");
                 }
                 transform_metrics.record_deser_error();
+                dead.push(input.dead_letter(e));
+            }
+            Outcome::OverLimit(input, e) => {
+                if log_sampled(&LIMIT_ERRORS, 1000) {
+                    debug!(error = %e, total = LIMIT_ERRORS.load(Ordering::Relaxed), "record over the value limit (sampled 1/1000)");
+                }
+                transform_metrics.record_over_limit();
                 dead.push(input.dead_letter(e));
             }
             Outcome::Aborted { index, reason } => {
@@ -963,7 +1006,6 @@ fn transform_records(
         }
     }
 
-    // Each phase's time is summed over the block's records.
     let [deser_time, vrl_time, ser_time] = spent;
     transform_metrics
         .deserialise_duration
@@ -983,23 +1025,24 @@ fn transform_records(
 
 /// Parse a JSON payload into a VRL Value.
 ///
-/// Uses `sonic_rs` (SIMD-accelerated, 2-4x faster than `serde_json`). Its serde
-/// path refuses nesting past 254 levels, which a 2 MiB release worker stack
+/// `sonic_rs`'s serde path refuses nesting past 254 levels, which a 2 MiB release worker stack
 /// holds, so this needs no depth pre-check. A payload holding more values than
 /// `parse_json` takes fails before anything is built from it.
 #[doc(hidden)]
 pub fn deserialize_event(payload: &[u8]) -> crate::Result<Value> {
-    if json_units(payload) > MAX_VALUES {
-        let over = format!("payload holds more than {MAX_VALUES} JSON values");
-        return Err(crate::Error::Serialisation(over));
+    deserialize_at(payload, Scale::default())
+}
+
+/// [`deserialize_event`], on a value limit multiplied by `scale`.
+fn deserialize_at(payload: &[u8], scale: Scale) -> crate::Result<Value> {
+    if json_units(payload) > scale.values() {
+        return Err(crate::Error::OverValueLimit(scale.values()));
     }
     sonic_rs::from_slice(payload)
         .map_err(|e| crate::Error::Serialisation(format!("payload is not JSON: {e}")))
 }
 
 /// Serialise a VRL Value to JSON.
-///
-/// Uses `sonic_rs` (SIMD-accelerated, matching the parse path).
 #[doc(hidden)]
 pub fn serialize_event(value: &Value) -> crate::Result<Vec<u8>> {
     sonic_rs::to_vec(value).map_err(|e| crate::Error::Serialisation(format!("JSON serialise: {e}")))
@@ -1108,9 +1151,16 @@ mod tests {
     #[test]
     fn deserialize_event_takes_a_payload_to_its_value_limit_and_no_further() {
         let zeros = |n: usize| format!("[{}]", vec!["0"; n].join(","));
-        assert!(deserialize_event(zeros(MAX_VALUES - 2).as_bytes()).is_ok());
-        let err = deserialize_event(zeros(MAX_VALUES - 1).as_bytes()).unwrap_err();
+        let most = Scale::default().values();
+        assert!(deserialize_event(zeros(most - 2).as_bytes()).is_ok());
+        let err = deserialize_event(zeros(most - 1).as_bytes()).unwrap_err();
         assert!(err.to_string().contains("JSON values"), "got: {err}");
+        assert!(deserialize_at(zeros(most - 1).as_bytes(), Scale::new(2)).is_ok());
+        // Marks inside a string aren't values, an escape ahead of them or not.
+        for escapes in ["", r#"\"\\"#] {
+            let commas = format!(r#"{{"m":"{escapes}{}"}}"#, ",".repeat(most + 1));
+            assert!(deserialize_event(commas.as_bytes()).is_ok(), "{escapes}");
+        }
     }
 
     #[test]
@@ -1208,10 +1258,7 @@ mod tests {
         }
     }
 
-    /// The `WorkBatch` process path: deserialise -> VRL -> serialise across a
-    /// block of records, with commit tokens carried through untouched. Proves
-    /// the headline migration contract -- a fan-in (abort drops records) does
-    /// NOT disturb the source acks.
+    /// Aborted records don't change which source acks are returned.
     #[test]
     fn test_transform_records_preserves_tokens_on_fan_in() {
         use scalo::transport::CommitToken;
@@ -1255,8 +1302,17 @@ mod tests {
         let metrics = TransformMetrics::default();
         let sink_topic: Arc<str> = Arc::from("out");
 
-        let out = batch
-            .map_records(|recs| transform_records(recs, &program, &sink_topic, &metrics, None).0);
+        let out = batch.map_records(|recs| {
+            transform_records(
+                recs,
+                &program,
+                Scale::default(),
+                &sink_topic,
+                &metrics,
+                None,
+            )
+            .0
+        });
 
         // 2 survived the abort fan-in...
         assert_eq!(out.records.len(), 2, "two records dropped by abort");
@@ -1280,29 +1336,37 @@ mod tests {
             payload: Bytes::from_static(b"{}"),
             key: None,
         };
-        let entry = input.dead_letter(format!("a{}", "\u{e9}".repeat(REASON_CAP)));
-        assert_eq!(entry.reason.len(), REASON_CAP - 1);
-        // `shrink_to_fit` may leave some spare.
-        assert!(entry.reason.capacity() < 2 * REASON_CAP);
+        let reason = format!("a{}", "\u{e9}".repeat(REASON_CAP));
+        let held = reason.capacity();
+        let entry = input.dead_letter(reason);
+        let kept = "\u{e9}".repeat(REASON_CAP / 2 - 1);
+        assert_eq!(entry.reason, format!("a{kept}"));
+        assert!(entry.reason.capacity() < held);
     }
 
     #[test]
     fn a_failure_is_cut_before_its_block_holds_it() {
-        for source in ["assert!(false, message: string!(.m))", "abort string!(.m)"] {
+        type Text = fn(crate::Error) -> Option<String>;
+        let cases: [(&str, Text); 2] = [
+            ("assert!(false, message: string!(.m))", |e| match e {
+                crate::Error::VrlRuntime(message) => Some(message),
+                _ => None,
+            }),
+            ("abort string!(.m)", |e| match e {
+                crate::Error::VrlAbort(message) => Some(message),
+                _ => None,
+            }),
+        ];
+        for (source, text) in cases {
             let program = crate::engine::compiler::compile_vrl(source, None)
                 .expect("VRL compile")
                 .program;
             let mut value = Value::from(serde_json::json!({ "m": "x".repeat(4 * REASON_CAP) }));
-            let held = match run_capped(&program, &mut value) {
-                Err(crate::Error::VrlRuntime(message) | crate::Error::VrlAbort(message)) => {
-                    Some(message.capacity())
-                }
-                _ => None,
-            };
-            assert!(
-                held.is_some_and(|held| held < 2 * REASON_CAP),
-                "{source}: {held:?}"
-            );
+            let error = run_capped(&program, &mut value).expect_err(source);
+            let message = text(error).expect(source);
+            assert_eq!(message.len(), REASON_CAP, "{source}");
+            assert!(message.ends_with(&"x".repeat(REASON_CAP / 2)), "{message}");
+            assert!(message.capacity() < 4 * REASON_CAP, "{source}");
         }
     }
 
@@ -1336,10 +1400,22 @@ mod tests {
             })
             .collect();
 
-        let metrics = TransformMetrics::default();
+        let capture = Capture::default();
+        let manager = MetricsManager::new("test_failed_and_aborted");
         let sink_topic: Arc<str> = Arc::from("out");
-        let (out, dead) = transform_block(records, &program, &sink_topic, &metrics, None);
+        let (out, dead) = metrics::with_local_recorder(&capture, || {
+            let metrics = TransformMetrics::new(&manager, "0.1.0", "ffff");
+            let scale = Scale::default();
+            transform_block(records, &program, scale, &sink_topic, &metrics, None)
+        });
         let (out, dropped) = split_dropped(&out);
+
+        let parsed = capture.counter("records_format_total", &[("format", "json")]);
+        assert_eq!(
+            parsed,
+            Some(3),
+            "a record the program fails or drops is JSON"
+        );
 
         assert_eq!(dropped, 1, "the marker counts the abort and no dead letter");
         assert_eq!(out.len(), 1, "only the good record survives");
@@ -1674,7 +1750,15 @@ mod tests {
 
         let out = metrics::with_local_recorder(&capture, || {
             let m = TransformMetrics::new(&manager, "0.1.0", "ffff");
-            transform_records(json_records(3), &program, &sink_topic, &m, None).0
+            transform_records(
+                json_records(3),
+                &program,
+                Scale::default(),
+                &sink_topic,
+                &m,
+                None,
+            )
+            .0
         });
 
         assert_eq!(out.len(), 3);
@@ -1695,7 +1779,15 @@ mod tests {
             .program;
         let metrics = TransformMetrics::default();
 
-        let out = transform_records(json_records(3), &program, &Arc::from(""), &metrics, None).0;
+        let out = transform_records(
+            json_records(3),
+            &program,
+            Scale::default(),
+            &Arc::from(""),
+            &metrics,
+            None,
+        )
+        .0;
 
         assert_eq!(out.len(), 3);
         assert!(out.iter().all(|r| r.key.is_none()));
@@ -1711,32 +1803,122 @@ mod tests {
         }))
     }
 
-    /// `run_block` gives each record's result in order, and no other record
-    /// starts or ends while a long one runs on the pool.
+    /// `run_block` gives each record's result in order. Short records run
+    /// together, and no other record starts or ends while a long one runs.
     #[test]
-    fn a_long_record_runs_by_itself() {
+    fn a_long_record_runs_by_itself_and_short_ones_run_together() {
+        const LONG: usize = 64 << 10;
         let pool = pool_of_four();
-        let records = (0..16)
-            .map(|index| Input {
-                index,
-                payload: Bytes::from(vec![b'a'; if index % 3 == 0 { ALONE_BYTES } else { 1 }]),
-                key: None,
-            })
-            .collect();
-        let started = AtomicU64::new(0);
-        let running = AtomicU64::new(0);
-        let results = run_block(records, Some(&pool), |input| {
-            let others = running.fetch_add(1, Ordering::SeqCst);
-            let before = started.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(2));
-            let joined = started.load(Ordering::SeqCst) - before - 1;
-            running.fetch_sub(1, Ordering::SeqCst);
-            let long = input.payload.len() >= ALONE_BYTES;
-            let alone = others + joined == 0 && pool.active_threads() == 1;
-            (input.index, long && !alone)
+        let lengths: [fn(usize) -> usize; 2] =
+            [|_| LONG - 1, |i| if i % 3 == 0 { LONG } else { LONG - 1 }];
+        for length in lengths {
+            let records = (0..16)
+                .map(|index| Input {
+                    index,
+                    payload: Bytes::from(vec![b'a'; length(index)]),
+                    key: None,
+                })
+                .collect();
+            let started = AtomicU64::new(0);
+            let running = AtomicU64::new(0);
+            // One thread has no second record to wait for.
+            let met = AtomicBool::new(pool.target_threads() == 1);
+            let results = run_block(records, Some(&pool), |input| {
+                let others = running.fetch_add(1, Ordering::SeqCst);
+                let before = started.fetch_add(1, Ordering::SeqCst);
+                let long = input.payload.len() >= LONG;
+                if long {
+                    std::thread::sleep(Duration::from_millis(2));
+                } else {
+                    met.fetch_or(others > 0, Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !met.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                }
+                let joined = started.load(Ordering::SeqCst) - before - 1;
+                running.fetch_sub(1, Ordering::SeqCst);
+                let alone = others + joined == 0 && pool.active_threads() == 1;
+                (input.index, long && !alone)
+            });
+            let want: Vec<_> = (0..16).map(|index| (index, false)).collect();
+            assert_eq!(results, want);
+            assert!(met.into_inner(), "no two short records ran together");
+        }
+    }
+
+    /// Each phase records one time for a block, the sum over its records.
+    #[test]
+    fn a_block_records_what_each_phase_took_over_its_records() {
+        let program = crate::engine::compiler::compile_vrl(
+            "n = 0\n\
+             for_each(array!(.list)) -> |_i, v| {\n\
+             for_each([1, 2, 3, 4, 5, 6, 7, 8]) -> |_j, _w| { n = n + int!(v) }\n\
+             }\n\
+             . = { \"n\": n }",
+            None,
+        )
+        .expect("VRL compile")
+        .program;
+        let mut records = json_records(8);
+        for record in &mut records {
+            record.payload = format!(r#"{{"list":[{}]}}"#, vec!["1"; 5_000].join(",")).into();
+        }
+        let capture = Capture::default();
+        let manager = MetricsManager::new("test_phase_times");
+        let (sent, elapsed) = metrics::with_local_recorder(&capture, || {
+            let metrics = TransformMetrics::new(&manager, "0.1.0", "ffff");
+            let (scale, topic) = (Scale::default(), Arc::from(""));
+            let start = Instant::now();
+            let (out, _) = transform_records(records, &program, scale, &topic, &metrics, None);
+            (out.len(), start.elapsed().as_secs_f64())
         });
-        let want: Vec<_> = (0..16).map(|index| (index, false)).collect();
-        assert_eq!(results, want);
+        assert_eq!(sent, 8);
+        let [read, ran, written] = ["deserialise", "execute", "serialise"].map(|phase| {
+            let took = capture.histogram(&format!("{phase}_duration_seconds"));
+            assert_eq!(took.len(), 1, "{phase}: {took:?}");
+            took[0]
+        });
+        // The program takes longest by far, then the parse of what it reads.
+        assert!(ran > read && read > written, "{read} {ran} {written}");
+        assert!(ran > elapsed / 2.0, "{ran} of {elapsed}");
+        assert!(read + ran + written <= elapsed);
+    }
+
+    /// A block holds one record's values at a time. The test has its process to
+    /// itself under nextest, so its peak is this block's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_block_never_holds_every_records_values() {
+        const RECORDS: usize = 16;
+        const EACH: usize = 250_000;
+        let peak = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+            let kib: usize = line
+                .unwrap()
+                .trim()
+                .trim_end_matches(" kB")
+                .parse()
+                .unwrap();
+            kib << 10
+        };
+        let program = crate::engine::compiler::compile_vrl(".n = 1", None)
+            .expect("VRL compile")
+            .program;
+        let payload = Bytes::from(format!(r#"{{"list":[{}]}}"#, vec!["0"; EACH].join(",")));
+        let mut records = json_records(RECORDS);
+        for record in &mut records {
+            record.payload = payload.clone();
+        }
+        let metrics = TransformMetrics::default();
+        let (scale, topic) = (Scale::default(), Arc::from(""));
+        let before = peak();
+        let (out, _) = transform_records(records, &program, scale, &topic, &metrics, None);
+        let grown = peak() - before;
+        assert_eq!(out.len(), RECORDS);
+        let every = RECORDS * EACH * size_of::<Value>();
+        assert!(grown < every / 2, "grew {grown} of {every} bytes");
     }
 
     #[test]
@@ -1757,8 +1939,14 @@ mod tests {
             })
             .collect();
 
-        let (out, dead) =
-            transform_records(records, &program, &Arc::from(""), &metrics, Some(&pool));
+        let (out, dead) = transform_records(
+            records,
+            &program,
+            Scale::default(),
+            &Arc::from(""),
+            &metrics,
+            Some(&pool),
+        );
 
         assert!(dead.is_empty());
         let ids: Vec<Value> = out
@@ -1799,8 +1987,14 @@ mod tests {
         let metrics = TransformMetrics::default();
         let sink_topic: Arc<str> = Arc::from("out");
         let block = |keep: &[bool]| {
-            let (out, dead) =
-                transform_block(keep_records(keep), &program, &sink_topic, &metrics, None);
+            let (out, dead) = transform_block(
+                keep_records(keep),
+                &program,
+                Scale::default(),
+                &sink_topic,
+                &metrics,
+                None,
+            );
             assert!(dead.is_empty(), "an abort is no dead letter: {dead:?}");
             (out.len(), split_dropped(&out))
         };
@@ -2094,6 +2288,7 @@ mod tests {
     #[test]
     fn rejected_records_log_once_per_reason_and_count_every_one() {
         const REJECTED: usize = 200;
+        const OVER_LIMIT: usize = 2;
         const QUOTED: &str = "quoted-from-the-record";
 
         let program = crate::engine::compiler::compile_vrl(".n = to_int!(.s)", None)
@@ -2114,6 +2309,8 @@ mod tests {
             records.push(record(format!("{QUOTED}-{i}")));
             records.push(record(format!(r#"{{"s":"{QUOTED}-{i}"}}"#)));
         }
+        let zeros = format!("[{}]", vec!["0"; Scale::default().values()].join(","));
+        records.extend(vec![record(zeros); OVER_LIMIT]);
 
         let capture = Capture::default();
         let security = SecurityLines::default();
@@ -2121,25 +2318,37 @@ mod tests {
         let sink_topic: Arc<str> = Arc::from("out");
         let (out, dead) = tracing::subscriber::with_default(security.clone(), || {
             metrics::with_local_recorder(&capture, || {
-                transform_records(records, &program, &sink_topic, &transform_metrics, None)
+                transform_records(
+                    records,
+                    &program,
+                    Scale::default(),
+                    &sink_topic,
+                    &transform_metrics,
+                    None,
+                )
             })
         });
 
         assert!(out.is_empty(), "every record was rejected");
-        assert_eq!(dead.len(), 2 * REJECTED, "and every one is a dead letter");
+        assert_eq!(
+            dead.len(),
+            2 * REJECTED + OVER_LIMIT,
+            "and every one is a dead letter"
+        );
         let lines = security.lines();
-        assert_eq!(lines.len(), 2, "one security line per reason: {lines:#?}");
+        assert_eq!(lines.len(), 3, "one security line per reason: {lines:#?}");
         assert!(
             lines.iter().all(|line| !line.contains(QUOTED)),
             "a security line quoted a record: {lines:#?}"
         );
-        for (stage, reason) in [
-            ("deserialise", "payload_not_json"),
-            ("transform", "vrl_runtime_error"),
+        for (stage, reason, rejected) in [
+            ("deserialise", "payload_not_json", REJECTED),
+            ("value_limit", "payload_over_value_limit", OVER_LIMIT),
+            ("transform", "vrl_runtime_error", REJECTED),
         ] {
             assert_eq!(
                 capture.counter("records_error_total", &[("stage", stage)]),
-                Some(REJECTED as u64),
+                Some(rejected as u64),
                 "records_error_total{{stage={stage}}} must count every rejection"
             );
             assert!(
@@ -2240,6 +2449,7 @@ mod tests {
                 transform_records(
                     records,
                     &program,
+                    Scale::default(),
                     &sink_topic,
                     &TransformMetrics::default(),
                     None,

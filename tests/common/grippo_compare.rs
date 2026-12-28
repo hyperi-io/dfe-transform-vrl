@@ -51,10 +51,33 @@ fn run(program: &Program, v: &Value) -> (Result<Value, String>, Value) {
     (given, record)
 }
 
+/// What `source` gives for `v`, where the stdlib gives the same and leaves the
+/// same record. `Err` is the start of what each gave.
+pub fn as_stdlib(source: &str, v: &Value) -> Result<Result<Value, String>, String> {
+    let (want, got) = (run(&stdlib(source), v), run(&swapped(source), v));
+    if want == got {
+        return Ok(got.0);
+    }
+    let start = |given| format!("{given:?}").chars().take(200).collect::<String>();
+    Err(format!("stdlib {}, ours {}", start(want), start(got)))
+}
+
+/// Whether `value` is an object or an array holding nothing, which is what grok
+/// gives for a filter that failed.
+pub fn is_empty(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        _ => false,
+    }
+}
+
 /// Counts of one program over many records, and the first differences.
 #[derive(Default)]
 pub struct Tally {
     pub values: usize,
+    /// The values that hold something.
+    pub filled: usize,
     pub errors: usize,
     pub differ_on_value: usize,
     pub differ_on_error: usize,
@@ -87,6 +110,7 @@ pub fn compare(source: &str, inputs: impl IntoIterator<Item = Value>) -> Tally {
         let want = run(&reference, &v);
         let got = run(&ours, &v);
         let same = want == got;
+        tally.filled += usize::from(want.0.as_ref().is_ok_and(|given| !is_empty(given)));
         match (is_error(&want.0), same) {
             (false, true) => tally.values += 1,
             (true, true) => tally.errors += 1,

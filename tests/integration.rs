@@ -26,8 +26,7 @@
 
 //! Integration tests -- single binary with submodules.
 //!
-//! Consolidates all integration tests into one compilation unit for ~3x
-//! faster link times vs separate `tests/*.rs` files.
+//! One binary links once.
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/config.rs"]
