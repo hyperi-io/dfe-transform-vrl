@@ -16,7 +16,9 @@ The core tier is every test that is not `#[ignore]`: unit, integration, smoke, a
 cargo nextest run --all-features
 ```
 
-The full tier adds the `#[ignore]` e2e tests. Those in `kafka`, `cli_service` and `container_hygiene` prefer a live broker when `KAFKA_BROKERS` answers, else the run's shared container, and `connectivity` checks a live broker only and skips when none answers. A release runs the full tier (`test.full.required_for_release`), and so does the nightly CI run.
+The full tier adds the `#[ignore]` e2e tests. Those in `kafka` and `cli_service` prefer a live broker when `KAFKA_BROKERS` answers, else the run's shared container. `connectivity` checks a live broker only and skips when none answers. `container_hygiene` skips when a live broker answers.
+
+A release runs the full tier (`test.full.required_for_release`). The nightly CI run does too.
 
 ```bash
 cargo nextest run --all-features --run-ignored all --ignore-default-filter

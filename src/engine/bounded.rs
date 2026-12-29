@@ -1690,7 +1690,7 @@ mod tests {
         (pattern, groks.weights().next().flatten().unwrap())
     }
 
-    /// Patterns compile up to each weight limit `docs/internals.md` gives, and one
+    /// Patterns compile up to each weight limit `docs/reference/limits.md` gives, and one
     /// past it fails the compile at its own call.
     #[test]
     fn patterns_compile_to_each_weight_limit_and_no_further() {

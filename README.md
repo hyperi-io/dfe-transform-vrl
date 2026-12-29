@@ -59,7 +59,9 @@ del(.message)
 
 Health and metrics answer on port 9090: `/livez`, `/readyz` (503 when memory is under pressure or a transport reports itself unhealthy, and 200 once the pipeline runs, an idle one included) and `/metrics`.
 
-Outside the image, set `dlq.file.path` to a writable directory. The image creates the default, `/var/spool/scalo/dlq`. On Kafka the files are the fallback for the `dfe_transform_dlq` topic. If the service can't create the directory at start, it logs a warning and runs with the topic alone until a restart. With both transports `direct` the files are the only place, and the service doesn't start if it can't write them.
+Outside the image, set `dlq.file.path` to a writable directory. The image creates the default, `/var/spool/scalo/dlq`. On Kafka the files are the fallback for the `dfe_transform_dlq` topic.
+
+If the service can't create the directory at start, it logs a warning and runs with the topic alone until a restart. With both transports `direct` and the DLQ on, the files are the only place. The service doesn't start if it can't write them.
 
 ## Configuration
 
@@ -72,6 +74,7 @@ Outside the image, set `dlq.file.path` to a writable directory. The image create
 - [docs/architecture.md](docs/architecture.md): the parts, how data flows, the delivery contract and why it is built this way.
 - [docs/internals.md](docs/internals.md): the process closure, VRL integration and the memory budget.
 - [docs/reference/configuration.md](docs/reference/configuration.md): env overrides, Kafka TLS, reload and the chart.
+- [docs/reference/limits.md](docs/reference/limits.md): the limits on VRL calls and grok patterns.
 - [pipelines/filebeat/README.md](pipelines/filebeat/README.md): wiring and limits of the filebeat bundle.
 - [tests/TESTING.md](tests/TESTING.md): the test tiers.
 

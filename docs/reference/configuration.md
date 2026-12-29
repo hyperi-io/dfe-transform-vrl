@@ -4,7 +4,7 @@ How dfe-transform-vrl reads its config, what each setting needs to change, and t
 
 ## Operating notes
 
-The transform's sections are `pipeline`, `source`, `sink`, `transforms`, `vrl`, `enrichment_tables` and `dlq`, and [config-schema.yaml](../config-schema.yaml) lists every key in them. `--config` or `DFE_TRANSFORM_VRL_CONFIG` names the only file read. It is watched for changes however it was named ([Reload](#reload)). With neither, the wrapper reads scalo's cascade. Its files are `defaults`, `settings` then `settings.<env>` (`.yaml` or `.yml`, later wins) from the working directory, `./config/`, `/config/` and, when `APP_NAME` is set, `~/.config/$APP_NAME/`. `./.env` is loaded into the environment and outranks them all. A `config.yaml` in any of them is not read.
+The transform's sections are `pipeline`, `source`, `sink`, `transforms`, `vrl`, `enrichment_tables` and `dlq`. [config-schema.yaml](../config-schema.yaml) lists every key in them. `--config` or `DFE_TRANSFORM_VRL_CONFIG` names the only file read. It is watched for changes however it was named ([Reload](#reload)). With neither, the wrapper reads scalo's cascade. Its files are `defaults`, `settings` then `settings.<env>` from the working directory, `./config/`, `/config/` and `~/.config/$APP_NAME/` (when `APP_NAME` is set). Each directory gives one file for each name, `.yaml` before `.yml`. Later names and later directories win. `./.env` is loaded into the environment and outranks them all. A `config.yaml` in any of them is not read.
 
 The big dials have flat env var overrides for K8s. These are every flat name `apply_flat_env` in `src/config/loader.rs` reads:
 
@@ -135,7 +135,7 @@ A single underscore (`DFE_TRANSFORM_VRL_METRICS_ADDRESS`) produces a flat key th
 
 The keys of the transform's sections, with the value each has when unset. `-` means no value. [config-schema.yaml](../config-schema.yaml) has each type, and the keys inside `listen_tls` and `endpoint_tls`.
 
-The pipeline identity, the VRL files and their [limits on a record](../internals.md#limits-on-a-record):
+The pipeline identity, the VRL files and their [limits on a record](limits.md):
 
 | Key | Default |
 |---|---|
@@ -187,7 +187,7 @@ The sink, on either transport:
 
 </details>
 
-`source.statistics_interval_ms: 0` turns librdkafka statistics off, which leaves the lag that `/scaling/pressure` reads at zero. A direct source that holds acknowledgements caps the producer's `message.timeout.ms` at 15 s. Setting `message.timeout.ms` or `delivery.timeout.ms`, librdkafka's other name for it, in `sink.librdkafka_options` lifts the cap.
+`source.statistics_interval_ms: 0` turns librdkafka statistics off, which leaves the lag that `/scaling/pressure` reads at zero. A direct source that holds acknowledgements caps the producer's `message.timeout.ms` at 15 s. Setting `message.timeout.ms` or `delivery.timeout.ms` (librdkafka's other name for it) in `sink.librdkafka_options` lifts the cap.
 
 Kafka credentials and TLS take the same keys under `source` and under `sink`:
 
@@ -199,6 +199,7 @@ Kafka credentials and TLS take the same keys under `source` and under `sink`:
 | `tls.enabled` | `false` |
 | `tls.skip_verify` | `false` |
 | `tls.profile` | `cnsa2` |
+| `tls.key_share` | `profile` |
 | `tls.exception` | - |
 | `tls.trust` | `native` |
 | `tls.ca_paths` | `[]` |
@@ -236,7 +237,7 @@ The dead-letter queue, which [Dead letters](../internals.md#dead-letters) explai
 | `dlq.max_queued_bytes` | `67108864` (64 MiB) |
 | `dlq.batch_size` | `256` |
 | `dlq.flush_interval_ms` | `100` |
-| `dlq.max_payload_bytes` | - (only the Kafka copy is cut, to 512 KiB) |
+| `dlq.max_payload_bytes` | - (only the Kafka copy is cut) |
 | `dlq.file.enabled` | `true` |
 | `dlq.file.path` | `/var/spool/scalo/dlq` |
 | `dlq.file.rotation` | `hourly` |
@@ -256,6 +257,8 @@ The dead-letter queue, which [Dead letters](../internals.md#dead-letters) explai
 
 </details>
 
+Unset, `dlq.max_payload_bytes` cuts Kafka's copy to 512 KiB, or less to fit a lower `message.max.bytes`. `null` cuts nothing.
+
 ## Reload
 
 With a config file named by `--config` or `DFE_TRANSFORM_VRL_CONFIG`, `ConfigReloader` (file polling + SIGHUP) re-reads and re-validates the file. A bad edit logs `Config reload failed, keeping current config` and counts in `config_reloads_total{result="error"}` and the service keeps running. A good edit changes nothing the pipeline does. It logs that a restart applies it. The cascade files aren't watched.
@@ -274,7 +277,7 @@ Every setting of the transform's sections is bound to a connection, a compiled p
 | `sink.max_buffer_bytes` | rdkafka `queue.buffering.max.kbytes` |
 | `sink.librdkafka_options` | librdkafka `ClientConfig` |
 | `transforms.*` | VRL programs compiled at startup |
-| `vrl.*` | The limits compiled into the programs |
+| `vrl.*` | The limits compiled into the programs and the record's value limit |
 | `enrichment_tables` | Tables loaded at startup, and the compiled program checks its lookups against them |
 | `dlq.*` | The dead-letter queue spawned at startup |
 

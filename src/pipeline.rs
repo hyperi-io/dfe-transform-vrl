@@ -1983,8 +1983,9 @@ mod tests {
 
     #[test]
     fn the_loop_guard_the_page_gives_dead_letters_the_record_it_refuses() {
-        let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/internals.md");
-        let page = std::fs::read_to_string(page).expect("read docs/internals.md");
+        let page =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/reference/limits.md");
+        let page = std::fs::read_to_string(page).expect("read docs/reference/limits.md");
         let guard = page
             .split_once("Check the number first")
             .and_then(|(_, rest)| rest.split_once("```vrl\n"))
