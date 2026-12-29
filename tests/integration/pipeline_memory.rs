@@ -20,6 +20,11 @@
 //! [`CancellationToken`] (the driver returns cleanly on cancel). Sends pass
 //! owned [`Bytes`]; the sink output is read as `WorkBatch.records`.
 
+#![expect(
+    clippy::significant_drop_tightening,
+    reason = "a test's dead letter queue has to outlive the pipeline it serves"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;

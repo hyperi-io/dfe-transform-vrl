@@ -2088,6 +2088,7 @@ mod tests {
                     sent
                 };
                 let (result, sent) = tokio::join!(run, push);
+                drop(engine);
                 result.expect("pipeline");
                 sent
             })
@@ -2176,6 +2177,7 @@ mod tests {
             shutdown.cancel();
         };
         let (result, ()) = tokio::join!(run, watch);
+        drop(engine);
         result.expect("pipeline");
     }
 

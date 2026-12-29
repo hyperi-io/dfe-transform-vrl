@@ -153,6 +153,10 @@ impl ServiceApp for App {
 }
 
 #[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the batch engine and its dead letter queue have to outlive the pipeline"
+)]
 async fn run_transform_service(
     config: Config,
     config_path: Option<String>,
@@ -360,7 +364,7 @@ async fn run_transform_service(
     // cancelled (the driver returns cleanly on cancel). `run_service` is awaited
     // by `run_app`, so this blocks here for the process lifetime. No separate
     // spawn + signal-wait is needed (the runtime owns signal handling).
-    let result = pipeline::run(
+    let result = Box::pin(pipeline::run(
         &config,
         program,
         Arc::clone(&transform_metrics),
@@ -371,7 +375,7 @@ async fn run_transform_service(
         governor,
         scaling,
         memory_guard,
-    )
+    ))
     .await;
     memory_feed_task.abort();
     if let Err(e) = dlq.shutdown().await {

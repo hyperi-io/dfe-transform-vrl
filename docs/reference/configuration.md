@@ -36,6 +36,7 @@ The big dials have flat env var overrides for K8s. These are every flat name `ap
 | `DFE_TRANSFORM_VRL_DLQ_ENABLED` | `dlq.enabled` |
 | `DFE_TRANSFORM_VRL_DLQ_MODE` | `dlq.mode` |
 | `DFE_TRANSFORM_VRL_DLQ_QUEUE_CAPACITY` | `dlq.queue_capacity` |
+| `DFE_TRANSFORM_VRL_DLQ_MAX_QUEUED_BYTES` | `dlq.max_queued_bytes` |
 | `DFE_TRANSFORM_VRL_DLQ_BATCH_SIZE` | `dlq.batch_size` |
 | `DFE_TRANSFORM_VRL_DLQ_FLUSH_INTERVAL_MS` | `dlq.flush_interval_ms` |
 | `DFE_TRANSFORM_VRL_DLQ_MAX_PAYLOAD_BYTES` | `dlq.max_payload_bytes` |
@@ -45,6 +46,7 @@ The big dials have flat env var overrides for K8s. These are every flat name `ap
 | `DFE_TRANSFORM_VRL_DLQ_FILE_MAX_AGE_DAYS` | `dlq.file.max_age_days` |
 | `DFE_TRANSFORM_VRL_DLQ_FILE_MAX_BYTES` | `dlq.file.max_bytes` |
 | `DFE_TRANSFORM_VRL_DLQ_FILE_MAX_FILES` | `dlq.file.max_files` |
+| `DFE_TRANSFORM_VRL_DLQ_FILE_MAX_TOTAL_BYTES` | `dlq.file.max_total_bytes` |
 | `DFE_TRANSFORM_VRL_DLQ_FILE_NAMING` | `dlq.file.naming` |
 | `DFE_TRANSFORM_VRL_DLQ_FILE_DURABLE` | `dlq.file.durable` |
 | `DFE_TRANSFORM_VRL_DLQ_KAFKA_ENABLED` | `dlq.kafka.enabled` |
@@ -231,6 +233,7 @@ The dead-letter queue, which [Dead letters](../internals.md#dead-letters) explai
 | `dlq.enabled` | `true` |
 | `dlq.mode` | `cascade` (`fan_out`, `file_only`, `kafka_only`) |
 | `dlq.queue_capacity` | `10000` |
+| `dlq.max_queued_bytes` | `67108864` (64 MiB) |
 | `dlq.batch_size` | `256` |
 | `dlq.flush_interval_ms` | `100` |
 | `dlq.max_payload_bytes` | `524288` (512 KiB) |
@@ -239,8 +242,9 @@ The dead-letter queue, which [Dead letters](../internals.md#dead-letters) explai
 | `dlq.file.rotation` | `hourly` |
 | `dlq.file.max_age_days` | - (30 under `stamped` naming) |
 | `dlq.file.compress_rotated.codec` | `gzip` |
-| `dlq.file.max_bytes` | - |
+| `dlq.file.max_bytes` | - (an eighth of `dlq.file.max_total_bytes`) |
 | `dlq.file.max_files` | - |
+| `dlq.file.max_total_bytes` | - (1 GiB) |
 | `dlq.file.naming` | `stamped` |
 | `dlq.file.durable` | `false` |
 | `dlq.file.file_mode`, `dlq.file.dir_mode` | - |
