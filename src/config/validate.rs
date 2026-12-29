@@ -779,6 +779,17 @@ mod tests {
     }
 
     #[test]
+    fn a_transforms_directory_that_cannot_be_listed_is_an_error() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut config = minimal_config();
+        config.transforms.dir = Some(file.path().display().to_string());
+
+        assert_eq!(config.work_state(), scalo::lifecycle::WorkState::Active);
+        let error = crate::engine::compiler::load_vrl_source(&config.transforms).unwrap_err();
+        assert!(error.to_string().contains("is not a directory"), "{error}");
+    }
+
+    #[test]
     fn a_program_written_into_the_directory_turns_the_gate() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = minimal_config();

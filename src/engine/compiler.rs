@@ -41,8 +41,12 @@ pub fn program_count(config: &TransformConfig) -> usize {
     let in_dir = config
         .dir
         .as_ref()
-        .and_then(|dir| listing(Path::new(dir)).ok())
-        .map_or(0, count_programs);
+        .map_or(0, |dir| match listing(Path::new(dir)) {
+            Ok(entries) => count_programs(entries),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            // Counts, so that the load runs and reports it.
+            Err(_) => 1,
+        });
     let named = config.files.as_ref().map_or(0, |files| {
         files.iter().filter(|f| Path::new(f).is_file()).count()
     });
