@@ -154,7 +154,7 @@ Startup stops on each of these:
 
 ### The files
 
-A dead letter in the files lives only under `dlq.file.path` and is lost with the pod unless that path is a persistent volume. The chart limits the pod's volume to 1 GiB. Past that Kubernetes evicts the pod and the files go with it, so set `dlq.file.max_bytes` and `dlq.file.max_files` to stay under it, or mount a persistent volume. Both are unset by default. The first rotates the file before a write that would cross it (one write larger than that still lands whole) and the second is how many rotated files stay.
+A dead letter in the files lives only under `dlq.file.path` and is lost with the pod unless that path is a persistent volume. The chart limits the pod's volume to 1 GiB, and by default the files take no more than that between them. The live file rotates at 128 MiB and each rotation deletes the oldest files. Past the volume's limit Kubernetes evicts the pod and the files go with it, so keep `dlq.file.max_total_bytes` within the volume or mount a persistent one. Setting both `dlq.file.max_bytes` and `dlq.file.max_files` replaces that total, and one write larger than `dlq.file.max_bytes` still lands whole.
 
 By default the files rotate hourly and rotated files are deleted after 30 days. `numbered` naming has no age limit. With `dlq.file.durable: true` a dead letter confirmed by the files survives a power loss.
 
