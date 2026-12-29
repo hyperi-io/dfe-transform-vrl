@@ -7,8 +7,8 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! Drives the full `pipeline::run` path with a real Kafka broker.
-//! Live broker via `.env` (KAFKA_BROKERS) is preferred. Falls back to
-//! the run's shared Kafka container if no live broker is reachable.
+//! The Kafka named by `KAFKA_BROKERS` (`.env` is read) is used, else
+//! the run's shared Kafka container.
 //!
 //! This test is the only thing that exercises `pipeline::run` (which
 //! constructs `KafkaTransport` directly and drives the governed engine), so it

@@ -373,9 +373,7 @@ impl DlqRun {
             .unwrap();
 
         let engine = default_engine();
-        let dlq = pipeline::with_dead_letter_queue(&engine, config)
-            .await
-            .unwrap();
+        let dlq = pipeline::with_dead_letter_queue(&engine, config).unwrap();
         let shutdown = CancellationToken::new();
 
         let mut run = Self {

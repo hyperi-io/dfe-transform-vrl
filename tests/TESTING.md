@@ -16,7 +16,7 @@ The core tier is every test that is not `#[ignore]`: unit, integration, smoke, a
 cargo nextest run --all-features
 ```
 
-The full tier adds the `#[ignore]` e2e tests. Those in `kafka` and `cli_service` prefer a live broker when `KAFKA_BROKERS` answers, else the run's shared container. `connectivity` checks a live broker only and skips when none answers. `container_hygiene` skips when a live broker answers.
+The full tier adds the `#[ignore]` e2e tests. Those in `kafka` and `cli_service` use the live broker `KAFKA_BROKERS` names, else the run's shared container. `connectivity` skips when none is named, and `container_hygiene` skips when one is. A named broker that doesn't answer fails them.
 
 A release runs the full tier (`test.full.required_for_release`). The nightly CI run does too.
 
@@ -37,7 +37,7 @@ Containers are named `dfe-transform-vrl-test-integration-*` (or `HYPERI_TEST_CON
 
 ## A live broker
 
-`TEST_MODE`, read from the environment or this repo's own `.env`, picks where a test looks for a live broker. Unset or `remote`, it reads `KAFKA_BROKERS` (default `localhost:9092`) with `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_MECHANISM`, `KAFKA_SASL_USER` and `KAFKA_SASL_PASSWORD`. `docker` means `localhost:19092`, PLAINTEXT with no SASL, the host port dfe-docker publishes its broker on. A test that finds no live broker there falls back to the run's shared container, except `connectivity`, which skips. A live broker on TLS also needs `OPENSSL_CONF` naming a writable path.
+`TEST_MODE`, read from the environment or this repo's own `.env`, picks where a test looks for a live broker. Unset or `remote`, it reads `KAFKA_BROKERS` with `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_MECHANISM`, `KAFKA_SASL_USER` and `KAFKA_SASL_PASSWORD`. `docker` means `localhost:19092`, PLAINTEXT with no SASL, the host port dfe-docker publishes its broker on. With `KAFKA_BROKERS` unset, tests use the run's shared container. A live broker on TLS also needs `OPENSSL_CONF` naming a writable path.
 
 ```bash
 TEST_MODE=docker cargo nextest run --all-features --run-ignored all --ignore-default-filter
@@ -52,7 +52,7 @@ TEST_MODE=docker cargo nextest run --all-features --run-ignored all --ignore-def
 - `TestMode::detect()` -- reads `TEST_MODE` once this repo's `.env` is loaded
 - `kafka_test_config()` -- the live-broker config for the active mode
 - `test_topic("suffix")` -- a unique topic name with a timestamp, prefixed by `TEST_TOPIC_PREFIX`
-- `KafkaTestEnv::ensure()` -- a live broker when one answers, else the run's shared broker container. `hermetic()` is the shared container alone
+- `KafkaTestEnv::ensure()` -- the Kafka named by `KAFKA_BROKERS` or `TEST_MODE=docker`, which has to answer, else the run's shared broker container. `hermetic()` is the shared container alone
 - `KafkaTestEnv::hermetic_on_low_port()` -- a broker container the test holds alone, published below port 10240. `pause()` and `unpause()` freeze and resume it
 - `ensure_kafka_or_skip!()` -- `ensure()`, skipping when it finds neither and failing under `CI`
 - `ports::free_port()` -- a host port below 10240 for a test listener, outside the range the OS hands out ephemeral ports from

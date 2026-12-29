@@ -776,6 +776,57 @@ mod tests {
         config.transforms.dir = Some(dir.path().join("not-written-yet").display().to_string());
 
         assert!(config.work_state().is_idle());
+
+        let program = dir.path().join("listed.vrl");
+        std::fs::write(&program, ".marked = true\n").unwrap();
+        config.transforms.files = Some(vec![program.display().to_string()]);
+        assert!(config.work_state().is_idle(), "the folder is still missing");
+    }
+
+    /// The load runs and names the folder and the system's reason.
+    fn assert_unlistable(dir: &std::path::Path, reason: std::io::ErrorKind) {
+        let mut config = minimal_config();
+        let dir = dir.display().to_string();
+        config.transforms.dir = Some(dir.clone());
+
+        assert_eq!(config.work_state(), scalo::lifecycle::WorkState::Active);
+        let error = crate::engine::compiler::load_vrl_source(&config.transforms).unwrap_err();
+        let error = error.to_string();
+        let system = std::fs::read_dir(&dir).unwrap_err();
+        assert_eq!(system.kind(), reason);
+        assert!(error.contains(&dir), "{error}");
+        assert!(error.contains(&system.to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_transforms_directory_that_is_a_file_is_an_error() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert_unlistable(file.path(), std::io::ErrorKind::NotADirectory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_transforms_directory_we_may_not_read_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = tempfile::tempdir().unwrap();
+        let inside = parent.path().join("transforms");
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::write(inside.join("100_transform.vrl"), ".marked = true\n").unwrap();
+        let mode = |path: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        mode(&inside, 0o000);
+        // Root reads every folder.
+        if std::fs::read_dir(&inside).is_err() {
+            assert_unlistable(&inside, std::io::ErrorKind::PermissionDenied);
+            mode(&inside, 0o700);
+            mode(parent.path(), 0o000);
+            assert_unlistable(&inside, std::io::ErrorKind::PermissionDenied);
+        }
+        mode(parent.path(), 0o700);
+        mode(&inside, 0o700);
     }
 
     #[test]

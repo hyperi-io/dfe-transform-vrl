@@ -300,6 +300,28 @@ fn run_until(
     (matched, seen)
 }
 
+/// A one-core limit still leaves a worker free beside a blocked one.
+#[test]
+fn the_runtime_has_at_least_two_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_scaling_probe(dir.path());
+
+    let (started, seen) = run_until(
+        dir.path(),
+        &["--config", config.to_str().unwrap()],
+        &[("TOKIO_WORKER_THREADS", "1"), ("LOG_FORMAT", "json")],
+        |line| line.contains("starting dfe-transform-vrl"),
+    );
+
+    assert!(started, "the run never logged its start\nstderr: {seen}");
+    assert!(
+        seen.lines()
+            .any(|line| line.contains("starting dfe-transform-vrl")
+                && line.contains("\"workers\":2")),
+        "stderr: {seen}"
+    );
+}
+
 /// A `memory` section in the `--config` file reaches scalo's guard: it starts
 /// with the file's limit.
 #[test]

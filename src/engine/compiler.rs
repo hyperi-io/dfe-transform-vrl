@@ -10,7 +10,8 @@
 //!
 //! Loads VRL source from transform files, compiles into executable programs.
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tracing::{debug, info};
@@ -37,20 +38,51 @@ use super::bounded::Scale;
 /// (`Config::work_state`).
 #[must_use]
 pub fn program_count(config: &TransformConfig) -> usize {
-    let in_dir = config
-        .dir
-        .as_ref()
-        .and_then(|dir| std::fs::read_dir(Path::new(dir)).ok())
-        .map_or(0, |entries| {
-            entries
-                .filter_map(std::result::Result::ok)
-                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "vrl"))
-                .count()
-        });
+    let in_dir = match config.dir.as_ref().map(|dir| listing(Path::new(dir))) {
+        None => 0,
+        Some(Ok(entries)) => count_programs(entries),
+        // The load needs the folder even where `files` names a program.
+        Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => return 0,
+        // Counts, so that the load runs and reports it.
+        Some(Err(_)) => 1,
+    };
     let named = config.files.as_ref().map_or(0, |files| {
         files.iter().filter(|f| Path::new(f).is_file()).count()
     });
     in_dir + named
+}
+
+fn listing(dir: &Path) -> io::Result<impl Iterator<Item = io::Result<PathBuf>>> {
+    Ok(std::fs::read_dir(dir)?.map(|entry| entry.map(|entry| entry.path())))
+}
+
+/// An unread entry counts, so that the load runs and reports it.
+fn may_be_program(entry: &io::Result<PathBuf>) -> bool {
+    entry
+        .as_ref()
+        .ok()
+        .is_none_or(|path| path.extension().is_some_and(|ext| ext == "vrl"))
+}
+
+fn count_programs(entries: impl Iterator<Item = io::Result<PathBuf>>) -> usize {
+    entries.filter(may_be_program).count()
+}
+
+fn unreadable(dir: &str, error: &io::Error) -> crate::Error {
+    crate::Error::Config(format!("failed to read transforms dir {dir}: {error}"))
+}
+
+/// The `.vrl` paths in a listing of `dir`, sorted by file name.
+fn program_paths(
+    dir: &str,
+    entries: impl Iterator<Item = io::Result<PathBuf>>,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = entries
+        .filter(may_be_program)
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|e| unreadable(dir, &e))?;
+    paths.sort();
+    Ok(paths)
 }
 
 /// Load VRL source code from transform configuration.
@@ -66,23 +98,8 @@ pub fn load_vrl_source(config: &TransformConfig) -> Result<String> {
     let mut sources = Vec::new();
 
     if let Some(ref dir) = config.dir {
-        let dir_path = Path::new(dir);
-        if !dir_path.is_dir() {
-            return Err(crate::Error::Config(format!(
-                "transforms.dir does not exist or is not a directory: {dir}"
-            )));
-        }
-
-        let mut entries: Vec<_> = std::fs::read_dir(dir_path)
-            .map_err(|e| crate::Error::Config(format!("failed to read transforms dir: {e}")))?
-            .filter_map(std::result::Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "vrl"))
-            .collect();
-
-        entries.sort_by_key(std::fs::DirEntry::file_name);
-
-        for entry in entries {
-            let path = entry.path();
+        let entries = listing(Path::new(dir)).map_err(|e| unreadable(dir, &e))?;
+        for path in program_paths(dir, entries)? {
             let content = std::fs::read_to_string(&path).map_err(|e| {
                 crate::Error::Config(format!(
                     "failed to read transform file {}: {e}",
@@ -290,6 +307,19 @@ mod tests {
         assert!(source.contains(".a = 1"));
         assert!(source.contains(".b = 2"));
         assert!(!source.contains("not a vrl file"));
+    }
+
+    #[test]
+    fn a_directory_scan_reports_its_folder_and_error() {
+        let listing = || std::iter::once(Err(io::Error::other("stale handle")));
+        let err = program_paths("/etc/vrl", listing())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("/etc/vrl") && err.contains("stale handle"),
+            "got: {err}"
+        );
+        assert_eq!(count_programs(listing()), 1);
     }
 
     #[test]

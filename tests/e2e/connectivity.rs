@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use scalo::transport::kafka::{KafkaConfig, KafkaProfile, KafkaTransport};
-use scalo::transport::{TransportBase, TransportSender};
+use scalo::transport::{SendResult, TransportBase, TransportSender};
 
 use super::common;
 
@@ -22,12 +22,10 @@ use super::common;
     Run explicitly with `cargo nextest run -- --ignored`. \
     NEVER run by default in CI -- that's the silent-internal-broker-touch bug."]
 async fn test_live_kafka_connectivity_smoke() {
-    let kf = common::kafka_test_config();
-
-    if !kf.is_reachable() {
-        eprintln!("SKIP: live Kafka at {} not reachable (TCP)", kf.brokers);
+    let Some(kf) = common::named_kafka() else {
+        eprintln!("SKIP: no live Kafka is named");
         return;
-    }
+    };
     eprintln!("Live Kafka TCP OK at {}", kf.brokers);
 
     let topic = common::test_topic("conn-smoke");
@@ -57,7 +55,8 @@ async fn test_live_kafka_connectivity_smoke() {
             )
             .await;
             match send_result {
-                Ok(_) => eprintln!("Send OK"),
+                Ok(SendResult::Ok) => eprintln!("Send OK"),
+                Ok(refused) => panic!("Send failed: {refused:?}"),
                 Err(_) => panic!("Send TIMED OUT after 15s"),
             }
             let _ = tokio::time::timeout(Duration::from_secs(5), transport.close()).await;
@@ -70,4 +69,20 @@ async fn test_live_kafka_connectivity_smoke() {
             panic!("KafkaTransport::new TIMED OUT after 20s -- likely SASL/TLS handshake hung");
         }
     }
+}
+
+/// A named cluster is the one broker a test uses.
+#[tokio::test]
+#[should_panic(expected = "does not answer")]
+async fn a_named_broker_is_never_swapped_for_a_container() {
+    temp_env::async_with_vars(
+        [
+            ("TEST_MODE", Some("remote")),
+            ("KAFKA_BROKERS", Some("127.0.0.1:1")),
+        ],
+        async {
+            let _ = common::KafkaTestEnv::ensure("named").await;
+        },
+    )
+    .await;
 }
