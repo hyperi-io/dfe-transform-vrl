@@ -56,7 +56,7 @@ Green lies here in three ways, and all three are on by default.
 
 The core-tier e2e tests run on broker containers scalo's test support starts. Without Docker they skip locally and fail under `CI` alone, so a local run without Docker passes without having reached a broker.
 
-The tests that may reach a broker somebody else owns are `#[ignore]`. nextest runs them under `--run-ignored all` or `only`, and `cargo test` under `-- --ignored`. They take a live broker first when `KAFKA_BROKERS` answers. `TEST_MODE=docker` points the harness at `localhost:19092` with no auth, the port dfe-docker publishes its broker on, and otherwise it reads `KAFKA_BROKERS`, `KAFKA_SECURITY_PROTOCOL` and the `KAFKA_SASL_*` names from the environment or the repo's `.env`.
+The tests that may reach a broker somebody else owns are `#[ignore]`. nextest runs them under `--run-ignored all` or `only`, and `cargo test` under `-- --ignored`. They use the live broker `KAFKA_BROKERS` names and fail if it doesn't answer. `TEST_MODE=docker` points the harness at `localhost:19092` with no auth, the port dfe-docker publishes its broker on, and otherwise it reads `KAFKA_BROKERS`, `KAFKA_SECURITY_PROTOCOL` and the `KAFKA_SASL_*` names from the environment or the repo's `.env`.
 
 One more: the push trigger in `.github/workflows/ci.yml` has `paths-ignore: docs/**, **.md`, so a docs-only push runs no jobs. The `pull_request` trigger has no such filter, so the PR is where a docs change gets checked.
 

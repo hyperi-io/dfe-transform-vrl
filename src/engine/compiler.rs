@@ -38,15 +38,14 @@ use super::bounded::Scale;
 /// (`Config::work_state`).
 #[must_use]
 pub fn program_count(config: &TransformConfig) -> usize {
-    let in_dir = config
-        .dir
-        .as_ref()
-        .map_or(0, |dir| match listing(Path::new(dir)) {
-            Ok(entries) => count_programs(entries),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-            // Counts, so that the load runs and reports it.
-            Err(_) => 1,
-        });
+    let in_dir = match config.dir.as_ref().map(|dir| listing(Path::new(dir))) {
+        None => 0,
+        Some(Ok(entries)) => count_programs(entries),
+        // The load needs the folder even where `files` names a program.
+        Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => return 0,
+        // Counts, so that the load runs and reports it.
+        Some(Err(_)) => 1,
+    };
     let named = config.files.as_ref().map_or(0, |files| {
         files.iter().filter(|f| Path::new(f).is_file()).count()
     });
@@ -99,14 +98,7 @@ pub fn load_vrl_source(config: &TransformConfig) -> Result<String> {
     let mut sources = Vec::new();
 
     if let Some(ref dir) = config.dir {
-        let dir_path = Path::new(dir);
-        if !dir_path.is_dir() {
-            return Err(crate::Error::Config(format!(
-                "transforms.dir does not exist or is not a directory: {dir}"
-            )));
-        }
-
-        let entries = listing(dir_path).map_err(|e| unreadable(dir, &e))?;
+        let entries = listing(Path::new(dir)).map_err(|e| unreadable(dir, &e))?;
         for path in program_paths(dir, entries)? {
             let content = std::fs::read_to_string(&path).map_err(|e| {
                 crate::Error::Config(format!(

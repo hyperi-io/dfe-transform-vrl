@@ -88,17 +88,14 @@ impl KafkaTestConfig {
         self.sasl_mechanism.is_some() && self.sasl_user.is_some()
     }
 
-    /// Check if broker is reachable via TCP.
+    /// Whether any address of any broker takes a connection.
     pub fn is_reachable(&self) -> bool {
-        use std::net::ToSocketAddrs;
-        let first = self.brokers.split(',').next().unwrap_or(&self.brokers);
-        first
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut addrs| addrs.next())
-            .is_some_and(|a| {
-                std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(3)).is_ok()
-            })
+        use std::net::{TcpStream, ToSocketAddrs};
+        self.brokers
+            .split(',')
+            .filter_map(|broker| broker.trim().to_socket_addrs().ok())
+            .flatten()
+            .any(|a| TcpStream::connect_timeout(&a, std::time::Duration::from_secs(3)).is_ok())
     }
 }
 
@@ -107,7 +104,7 @@ impl KafkaTestConfig {
 pub fn named_kafka() -> Option<KafkaTestConfig> {
     load_dotenv();
     let named = TestMode::detect() == TestMode::Docker
-        || env::var("KAFKA_BROKERS").is_ok_and(|brokers| !brokers.is_empty());
+        || env::var("KAFKA_BROKERS").is_ok_and(|brokers| !brokers.trim().is_empty());
     named.then(|| {
         let kf = kafka_test_config();
         assert!(
@@ -255,8 +252,8 @@ enum Broker {
 /// A Kafka broker for one test.
 ///
 /// Resolution order for [`ensure`](Self::ensure):
-/// 1. `$KAFKA_BROKERS` (or `TEST_MODE=docker` localhost:19092), when it answers.
-/// 2. Otherwise the run's shared broker container.
+/// 1. `$KAFKA_BROKERS` (or `TEST_MODE=docker` localhost:19092), which has to answer.
+/// 2. With neither set, the run's shared broker container.
 ///
 /// Usage:
 /// ```ignore

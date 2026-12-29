@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use scalo::transport::kafka::{KafkaConfig, KafkaProfile, KafkaTransport};
-use scalo::transport::{TransportBase, TransportSender};
+use scalo::transport::{SendResult, TransportBase, TransportSender};
 
 use super::common;
 
@@ -55,7 +55,8 @@ async fn test_live_kafka_connectivity_smoke() {
             )
             .await;
             match send_result {
-                Ok(_) => eprintln!("Send OK"),
+                Ok(SendResult::Ok) => eprintln!("Send OK"),
+                Ok(refused) => panic!("Send failed: {refused:?}"),
                 Err(_) => panic!("Send TIMED OUT after 15s"),
             }
             let _ = tokio::time::timeout(Duration::from_secs(5), transport.close()).await;

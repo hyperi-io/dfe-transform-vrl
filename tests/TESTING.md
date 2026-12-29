@@ -16,7 +16,7 @@ The core tier is every test that is not `#[ignore]`: unit, integration, smoke, a
 cargo nextest run --all-features
 ```
 
-The full tier adds the `#[ignore]` e2e tests. Those in `kafka` and `cli_service` prefer a live broker when `KAFKA_BROKERS` answers, else the run's shared container. `connectivity` checks a live broker only and skips when none answers. `container_hygiene` skips when a live broker answers.
+The full tier adds the `#[ignore]` e2e tests. Those in `kafka` and `cli_service` use the live broker `KAFKA_BROKERS` names, else the run's shared container. `connectivity` skips when none is named, and `container_hygiene` skips when one is. A named broker that doesn't answer fails them.
 
 A release runs the full tier (`test.full.required_for_release`). The nightly CI run does too.
 
@@ -37,7 +37,7 @@ Containers are named `dfe-transform-vrl-test-integration-*` (or `HYPERI_TEST_CON
 
 ## A live broker
 
-`TEST_MODE`, read from the environment or this repo's own `.env`, picks where a test looks for a live broker. Unset or `remote`, it reads `KAFKA_BROKERS` (default `localhost:9092`) with `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_MECHANISM`, `KAFKA_SASL_USER` and `KAFKA_SASL_PASSWORD`. `docker` means `localhost:19092`, PLAINTEXT with no SASL, the host port dfe-docker publishes its broker on. A test that finds no live broker there falls back to the run's shared container, except `connectivity`, which skips. A live broker on TLS also needs `OPENSSL_CONF` naming a writable path.
+`TEST_MODE`, read from the environment or this repo's own `.env`, picks where a test looks for a live broker. Unset or `remote`, it reads `KAFKA_BROKERS` with `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_MECHANISM`, `KAFKA_SASL_USER` and `KAFKA_SASL_PASSWORD`. `docker` means `localhost:19092`, PLAINTEXT with no SASL, the host port dfe-docker publishes its broker on. With `KAFKA_BROKERS` unset, tests use the run's shared container. A live broker on TLS also needs `OPENSSL_CONF` naming a writable path.
 
 ```bash
 TEST_MODE=docker cargo nextest run --all-features --run-ignored all --ignore-default-filter
