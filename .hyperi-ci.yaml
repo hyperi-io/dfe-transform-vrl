@@ -10,11 +10,6 @@ language: rust
 
 quality:
   enabled: true
-  # Advisory ignores fed to cargo-audit and osv-scanner.
-  ignore:
-    - tool: osv-scanner
-      id: RUSTSEC-2024-0449
-      reason: "unsafe-libyaml is unmaintained, with no known CVE (RUSTSEC-2023-0075 was fixed in 0.2.10). dfe-transform-vrl uses serde_yaml_ng directly to size a document's aliases, vrl's parse_yaml uses it to parse, and vrl's build script uses it too. Only operator-written VRL reaches either on event data, and ingested data cannot add that call. Config YAML parses through scalo's serde-saphyr. Drop when the lock no longer resolves unsafe-libyaml."
   rust:
     features:
       - "default"

@@ -27,7 +27,7 @@ A single Rust binary that runs VRL transforms over records in the DFE data path 
 | Path | Holds |
 |---|---|
 | `src/pipeline.rs` | The `process` closure and sink handed to scalo's batch engine |
-| `src/engine/` | `compiler.rs` builds one program from the transform files, `runner.rs` runs it per event, `budget.rs` holds the compile memory floor |
+| `src/engine/` | `compiler.rs` builds one program from the transform files, `runner.rs` runs it per event, `budget.rs` holds the compile memory floor, `bounded.rs` and `bounded/` limit what one call can use, `grippo/` holds the stdlib functions rebuilt on grippo |
 | `src/config/` | `Config` and its validation |
 | `src/enrichment/` | Table loading (CSV, JSON, YAML, MMDB, STIX, SQLite), refresh, the custom VRL functions |
 | `src/deployment.rs` | `contract()` -- the single source the Dockerfile and the released chart are generated from |
@@ -37,6 +37,8 @@ A single Rust binary that runs VRL transforms over records in the DFE data path 
 | `docs/architecture.md` | The parts, how data flows and why. Its Components table links each part's page |
 
 ### Commands that prove a change
+
+`git config core.hooksPath .githooks` turns on the commit message check in a fresh clone.
 
 ```bash
 make check                                        # hyperi-ci check -- quality + test, the pre-push gate

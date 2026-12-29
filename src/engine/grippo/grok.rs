@@ -229,9 +229,20 @@ mod tests {
         clippy::literal_string_with_formatting_args,
         reason = "grok's %{NAME:field} is not a Rust format argument"
     )]
-    fn a_plain_pattern_has_a_weight() {
-        let weigh = |pattern| weight(&parser(pattern, &Library::empty()).unwrap()).unwrap();
-        assert!(weigh("%{WORD:a}") > 0);
+    fn each_pattern_grippo_takes_has_a_weight() {
+        let build = |pattern: &str| ParseGroks::build(&[pattern.to_owned()], &BTreeMap::new());
+        let weigh = |pattern: &str| {
+            let taken = build(pattern).unwrap_or_else(|| panic!("{pattern} is not taken"));
+            let weight = taken.weights().next().flatten();
+            weight.unwrap_or_else(|| panic!("{pattern} has no weight"))
+        };
+        for name in TESTED_NAMES {
+            for (head, field, tail) in [("", "", ""), ("", ":a", ""), ("(?i)x\n", ":a.b", "\n")] {
+                assert!(weigh(&format!("{head}%{{{name}{field}}}{tail}")) > 0);
+            }
+        }
         assert!(weigh("%{WORD:a} %{WORD:b}") > weigh("%{WORD:a}"));
+        // The linear engine has no form for a lookahead, so it can't weigh one.
+        assert!(build("(?!a)%{WORD:a}").is_none());
     }
 }

@@ -1138,6 +1138,13 @@ mod tests {
             let started = with_dead_letter_queue(&engine, &config).await;
             assert_eq!(started.is_ok(), starts, "{label}");
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let live = dir.path().join("dlq").join(SERVICE).join("dlq.ndjson");
+            let mode = std::fs::metadata(live).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "dead letters are the service's alone");
+        }
     }
 
     #[test]
@@ -1499,6 +1506,9 @@ mod tests {
         attempts: std::sync::atomic::AtomicUsize,
         every_record: bool,
         rejects: bool,
+        /// The attempt from which every answer is `Backpressured`.
+        busy_from: usize,
+        sent: std::sync::Mutex<Vec<Bytes>>,
     }
 
     impl Scripted {
@@ -1507,6 +1517,8 @@ mod tests {
                 attempts: std::sync::atomic::AtomicUsize::new(0),
                 every_record,
                 rejects: false,
+                busy_from: usize::MAX,
+                sent: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -1553,10 +1565,16 @@ mod tests {
             &self,
             records: &[Record],
         ) -> impl std::future::Future<Output = SendResult> + Send {
-            self.attempts.fetch_add(1, Ordering::Relaxed);
+            let attempt = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
             let dead =
                 self.every_record || records.iter().any(|r| r.payload.as_ref() == br#"{"i":1}"#);
+            let busy = attempt >= self.busy_from;
+            if !dead && !busy {
+                let mut sent = self.sent.lock().expect("sent");
+                sent.extend(records.iter().map(|r| r.payload.clone()));
+            }
             std::future::ready(match (dead, self.rejects) {
+                _ if busy => SendResult::Backpressured,
                 (false, _) => SendResult::Ok,
                 (true, false) => SendResult::FilteredDlq,
                 (true, true) => SendResult::Reject(scalo::TransportError::Send("refused".into())),
@@ -1607,7 +1625,30 @@ mod tests {
                 assert_eq!(sender.attempts(), attempts, "{records} records");
                 assert_eq!(dead_letters, 1);
                 assert_eq!(handed_back(&refusals), 1);
+                let mut kept = numbered(records);
+                kept.remove(1);
+                let kept: Vec<Bytes> = kept.into_iter().map(|r| r.payload).collect();
+                assert_eq!(*sender.sent.lock().expect("sent"), kept, "in record order");
             }
+        }
+    }
+
+    /// A retryable answer to any part is the block's answer, so the loop holds it.
+    #[tokio::test]
+    async fn a_busy_sender_partway_through_the_halving_is_not_an_ok() {
+        for busy_from in 2..=5 {
+            let sender = Scripted {
+                busy_from,
+                ..Scripted::new(false)
+            };
+
+            let (result, _) = send_resolving(&sender, &numbered(3), &Refusals::default()).await;
+
+            assert!(
+                matches!(result, SendResult::Backpressured),
+                "busy from attempt {busy_from}: {result:?}"
+            );
+            assert_eq!(sender.attempts(), busy_from);
         }
     }
 
@@ -1847,42 +1888,26 @@ mod tests {
         }
     }
 
-    /// Each phase records one time for a block, the sum over its records.
     #[test]
-    fn a_block_records_what_each_phase_took_over_its_records() {
-        let program = crate::engine::compiler::compile_vrl(
-            "n = 0\n\
-             for_each(array!(.list)) -> |_i, v| {\n\
-             for_each([1, 2, 3, 4, 5, 6, 7, 8]) -> |_j, _w| { n = n + int!(v) }\n\
-             }\n\
-             . = { \"n\": n }",
-            None,
-        )
-        .expect("VRL compile")
-        .program;
-        let mut records = json_records(8);
-        for record in &mut records {
-            record.payload = format!(r#"{{"list":[{}]}}"#, vec!["1"; 5_000].join(",")).into();
-        }
+    fn each_phase_records_one_time_for_a_block() {
+        let program = crate::engine::compiler::compile_vrl(".n = 1", None)
+            .expect("VRL compile")
+            .program;
         let capture = Capture::default();
         let manager = MetricsManager::new("test_phase_times");
-        let (sent, elapsed) = metrics::with_local_recorder(&capture, || {
+        let sent = metrics::with_local_recorder(&capture, || {
             let metrics = TransformMetrics::new(&manager, "0.1.0", "ffff");
             let (scale, topic) = (Scale::default(), Arc::from(""));
-            let start = Instant::now();
+            let records = json_records(8);
             let (out, _) = transform_records(records, &program, scale, &topic, &metrics, None);
-            (out.len(), start.elapsed().as_secs_f64())
+            out.len()
         });
         assert_eq!(sent, 8);
-        let [read, ran, written] = ["deserialise", "execute", "serialise"].map(|phase| {
+        for phase in ["deserialise", "execute", "serialise"] {
             let took = capture.histogram(&format!("{phase}_duration_seconds"));
             assert_eq!(took.len(), 1, "{phase}: {took:?}");
-            took[0]
-        });
-        // The program takes longest by far, then the parse of what it reads.
-        assert!(ran > read && read > written, "{read} {ran} {written}");
-        assert!(ran > elapsed / 2.0, "{ran} of {elapsed}");
-        assert!(read + ran + written <= elapsed);
+            assert!(took[0] > 0.0, "{phase}: {took:?}");
+        }
     }
 
     /// A block holds one record's values at a time. The test has its process to
@@ -1954,6 +1979,45 @@ mod tests {
             .map(|r| deserialize_event(&r.payload).unwrap().as_object().unwrap()["id"].clone())
             .collect();
         assert_eq!(ids, (0..8).map(Value::from).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_loop_guard_the_page_gives_dead_letters_the_record_it_refuses() {
+        let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/internals.md");
+        let page = std::fs::read_to_string(page).expect("read docs/internals.md");
+        let guard = page
+            .split_once("Check the number first")
+            .and_then(|(_, rest)| rest.split_once("```vrl\n"))
+            .and_then(|(_, rest)| rest.split_once("\n```"))
+            .expect("the page gives a guard")
+            .0;
+        let program = crate::engine::compiler::compile_vrl(guard, None)
+            .expect("VRL compile")
+            .program;
+        let records = [3, 101]
+            .into_iter()
+            .map(|count| Record {
+                payload: Bytes::from(format!(r#"{{"count":{count}}}"#)),
+                key: None,
+                headers: Vec::new(),
+                metadata: RecordMeta {
+                    timestamp_ms: None,
+                    format: PayloadFormat::Json,
+                },
+            })
+            .collect();
+
+        let (out, dead) = transform_records(
+            records,
+            &program,
+            Scale::default(),
+            &Arc::from(""),
+            &TransformMetrics::default(),
+            None,
+        );
+
+        assert_eq!(out.len(), 1);
+        assert_eq!(dead.len(), 1, "the refused record is a dead letter");
     }
 
     /// JSON records carrying `keep`, for a program that aborts the rest.

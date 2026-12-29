@@ -10,7 +10,7 @@ The process closure is the part of [dfe-transform-vrl](architecture.md) that tur
 | Chart | Thin, assembled at release from `src/deployment.rs` |
 | Config reference | [reference/configuration.md](reference/configuration.md) |
 | Example config | [config.example.yaml](../config.example.yaml) |
-| Config sections | `transforms`, `enrichment_tables`, `batch_processing` |
+| Config sections | `transforms`, `vrl`, `enrichment_tables`, `dlq`, `batch_processing` |
 | Endpoints | Push on 6000 (`direct`). Health and metrics on 9090 |
 | Metrics | [Key metrics](#key-metrics), on `:9090/metrics` |
 
@@ -87,10 +87,11 @@ flowchart TB
     compiler -.->|program| PC
     engine -->|block| PC
     pool -.->|threads| PC
-    dlq("<b>Dead-letter queue</b><br/><span>the engine writes it</span>")
+    dlq("<b>Dead letters</b><br/><span>Kafka topic or files</span>")
     PC -->|out-batch| produce
-    PC -->|failed records| dlq
-  class engine,compiler,pool,parse,run,serialise,produce,dlq part
+    PC -.->|failed records| dlq
+  class engine,compiler,pool,parse,run,serialise,produce part
+  class dlq error
     %% merrow:begin
     classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
     classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
@@ -107,7 +108,7 @@ flowchart TB
     %% merrow:end
 ```
 
-*Figure 1. L4 Detail -- Process closure. The arrows from VRL compiler and Worker pool bring what the closure runs with, not records. A record the produce sink rejects for good goes to the dead-letter queue too.* Up: [L3 Components -- dfe-transform-vrl](architecture.md).
+*Figure 1. L4 Detail -- Process closure. The arrows from VRL compiler and Worker pool bring what the closure runs with, not records.* Up: [L3 Components -- dfe-transform-vrl](architecture.md).
 
 ## How it works
 
@@ -124,7 +125,7 @@ The compiler runs once at startup, against VRL's stdlib less the functions [Inte
 
 ## Dead letters
 
-A record that isn't JSON, that holds too many values, that the program fails on or whose result can't be serialised goes to the DLQ as it arrived, with its reason (and its source topic on `bus`). A record the sink would reject for good, such as one over its size limit, goes there as transformed, with the sink topic where one is set. All of these are written before the block is sent. A record the sink rejects during the send is written after it. The sink's answer doesn't name that record, so the block is sent again in halves until the record is refused by itself, and the others can arrive twice. The block is released only once the DLQ holds them all. A payload over `dlq.max_payload_bytes` (512 KiB by default) is cut and marked `truncated`. Set `null` to keep it whole.
+A record that isn't JSON, that holds too many values, that the program fails on or whose result can't be serialised goes to the DLQ as it arrived, with its reason (and its source topic on `bus`). A record the sink would reject for good, such as one over its size limit, goes there as transformed, with the sink topic where one is set. All of these are written before the block is sent. A record the sink rejects during the send is written after it. The sink's answer doesn't name that record, so the block is sent again in halves until the record is refused by itself, and the others can arrive twice. The block is released only once the DLQ holds them all. A dead-letter file holds the whole payload. The topic's copy of one over 512 KiB is cut and marked `truncated`, and in `cascade` and `fan_out` the files take the whole record beside it. Setting `dlq.max_payload_bytes` cuts every copy to that size.
 
 A DLQ that rejects a write is retried with the block held. Blocks run one at a time so on `bus` the pipeline stops until the write lands. A `direct` source stops holding at its deadline and the sender retries. With `dlq.enabled: false` the record is dropped and counted in `pipeline_dead_letters_dropped_total` and the service warns once at start.
 
@@ -133,7 +134,7 @@ A DLQ that rejects a write is retried with the block held. Blocks run one at a t
 With a transport on `bus`, a dead letter goes to the `dfe_transform_dlq` topic on the sink's brokers (the source's where only the source is on the bus). The topic has to exist and the service needs write access to it. A DFE deployment [creates the topic and grants the access](https://github.com/hyperi-io/dfe-infra/blob/main/docs/deployment/kafka/dead-letter-topics.md). With both transports `direct` there is no Kafka client and the files are the only place.
 
 - `dlq.kafka.common_topic` names another topic.
-- `dlq.kafka.routing: per_table` adds `dlq.kafka.topic_suffix` to the record's source topic, or to `sink.topic` for a record the sink rejected. A pushed record uses the key it came with. A record with none of these goes to the common topic. Create the per-table topics yourself. A `^` pattern in `source.topics` stops startup with this routing, because it can read the topics the routing makes.
+- `dlq.kafka.routing: per_table` adds `dlq.kafka.topic_suffix` to the record's source topic, or to `sink.topic` for a record the sink rejected. A pushed record uses the key it came with. A record with none of these goes to the common topic. On a `direct` source the pusher sets the key, so it chooses which `<key>.dlq` topic the service writes to. Create the per-table topics yourself. A `^` pattern in `source.topics` stops startup with this routing, because it can read the topics the routing makes.
 
 ### DLQ modes
 
@@ -144,7 +145,7 @@ With a transport on `bus`, a dead letter goes to the `dfe_transform_dlq` topic o
 - `file_only` writes the files.
 - `kafka_only` writes the topic.
 
-A write no backend takes holds the block in every mode, except one Kafka alone can't take for its size. No retry can place an entry over the producer's `message.max.bytes`. Where Kafka is the only backend running, it's dropped and counted. So is one the broker rejects for its size, where it's over `batch.size` too. A smaller one holds the block. Keep the topic's `max.message.bytes` above `batch.size`.
+A write no backend takes holds the block in every mode, except one Kafka alone can't take for its size. No retry can place an entry over the producer's `message.max.bytes`. Where Kafka is the only backend running, it's dropped and counted. So is one the broker rejects for its size, where it's over `batch.size` too. A smaller one holds the block. Keep the topic's `max.message.bytes` above `batch.size`, and at the broker's 1 MiB default or more: a payload travels as base64, so a copy cut at 512 KiB is about 700 KiB, and `kafka_only` loses an entry refused for its size where no retry can place it.
 
 Startup stops on each of these:
 
@@ -154,7 +155,7 @@ Startup stops on each of these:
 
 ### The files
 
-A dead letter in the files lives only under `dlq.file.path` and is lost with the pod unless that path is a persistent volume. The chart limits the pod's volume to 1 GiB, and by default the files take no more than that between them. The live file rotates at 128 MiB and each rotation deletes the oldest files. Past the volume's limit Kubernetes evicts the pod and the files go with it, so keep `dlq.file.max_total_bytes` within the volume or mount a persistent one. Setting both `dlq.file.max_bytes` and `dlq.file.max_files` replaces that total, and one write larger than `dlq.file.max_bytes` still lands whole.
+A dead letter in the files lives only under `dlq.file.path` and is lost with the pod unless that path is a persistent volume. The chart limits the pod's volume to 1 GiB, and by default the files take no more than that between them, or twice `dlq.file.max_bytes` where that is more. The live file rotates at 128 MiB and each rotation deletes the oldest files. Past the volume's limit Kubernetes evicts the pod and the files go with it, so keep `dlq.file.max_total_bytes` within the volume or mount a persistent one. Setting both `dlq.file.max_bytes` and `dlq.file.max_files` replaces that total, and one write larger than `dlq.file.max_bytes` still lands whole.
 
 By default the files rotate hourly and rotated files are deleted after 30 days. `numbered` naming has no age limit. With `dlq.file.durable: true` a dead letter confirmed by the files survives a power loss.
 
@@ -195,7 +196,7 @@ MMDB tables use their reader. A table with a `refresh` block reloads in the back
 
 ## Limits on a record
 
-A function whose work or result can outgrow its input has a limit, so one record can't take the pod down ([bounded.rs](../src/engine/bounded.rs)). A call past its limit returns an error. A program that handles it (`??` or `, err =`) carries on with no dead letter, and otherwise the record goes to the DLQ. A record over the JSON count as it arrives always goes there. One record near these limits can take most of the chart's 512 MiB.
+A function whose work or result can outgrow its input has a limit, so one record can't take the pod down ([bounded.rs](../src/engine/bounded.rs)). A call past its limit returns an error. A program that handles it (`??` or `, err =`) carries on with no dead letter, and otherwise the record goes to the DLQ. vrl takes a handler only on a call that can fail by its own types. `split(string!(.v), ",")` can't, so check `length()` before a call like it. A record over the JSON count as it arrives always goes there. One record near these limits can take most of the chart's 512 MiB.
 
 <details><summary>The limit on each call's input</summary>
 
@@ -207,21 +208,24 @@ A function whose work or result can outgrow its input has a limit, so one record
 | 128 KiB | `parse_key_value`, `parse_logfmt` and grok's `keyvalue` filter |
 | 64 KiB | `parse_grok` and `parse_regex_all` |
 | 256 characters | a label of `encode_punycode` or `decode_punycode` that isn't plain ASCII or starts `xn--` |
-| 93,750 entries | `to_entries` and `tag_types_externally` |
-| 93,750 key parts after the first | the keys `unflatten` or a grok filter turns into objects |
+| 93,750 top-level entries | `to_entries` |
+| 93,750 values at any depth | `tag_types_externally` |
+| 93,750 objects the keys make | `unflatten` and the grok filters |
 
 </details>
 
+The length for grok's `rubyhash` and `keyvalue` filters is of the text the filter gets, not the whole line. A grok filter counts the arrays its keys make as objects too. `tag_types_externally` leaves nulls, objects and arrays out of its count.
+
 The JSON count starts at 1 and adds 8 for each object, 2 for each array and 1 for each `,` and `:` outside strings. Text up to 46,875 bytes isn't counted. `parse_json` with `max_depth` counts its document twice. Inside grok's `array`, the `json` filter counts the marks in strings too.
 
-These estimate what they build and fail past 32 MiB: `encode_key_value`, `encode_logfmt`, `format_number`, `join`, `replace`, `replace_with`, `sieve` and `unnest`. `flatten` counts the keys it joins, `parse_yaml` a document with an anchor and an alias, `parse_xml` the names it repeats and `parse_influxdb` its line once for each field and tag.
+These fail when what they build would pass 32 MiB: `encode_json`, `encode_key_value`, `encode_logfmt`, `format_number`, `join`, `replace`, `replace_with`, `sieve` and `unnest`. `flatten` counts the keys it joins, `parse_xml` the names it repeats and `parse_influxdb` the measurement and tags once for each field. `parse_yaml` counts a document with an anchor and an alias, up to 32 MiB or 159 times its length, whichever is larger.
 
 - `set`, `unflatten`, `parse_xml`, `parse_ruby_hash` and the grok filters nest at most 128 levels.
 - `set` and the keys a grok filter reads as paths add at most 100,000 elements ahead of the ones they set.
-- A document declares at most 4,096 XML namespaces. Line protocol makes at most 100,000 field and tag pairs a call.
+- A document declares at most 4,096 XML namespaces, and so does each one in grok's `array(xml)`. Line protocol makes at most 100,000 field and tag pairs a call.
 - A hash literal's levels, counted as 8 at least, times its length are at most 16 MiB, whatever `vrl.limit_scale` is.
 
-Some limits are on work, and ordinary records come nowhere near them. `parse_cef` fails a line that is mostly spaces or `|`. `parse_yaml` fails one whose `[` and `{` collections nest too deep for its length, and `parse_xml` a document with thousands of attributes on one element or of prefixes under as many namespaces. `set` and the grok keys fail a negative index too far ahead of an array's first element, which is 10,000 on an empty array and less on a long one.
+Some limits are on work, and ordinary records come nowhere near them. `parse_cef` fails a line that is mostly spaces or `|`. `parse_yaml` fails one whose `[` and `{` collections nest too deep for its length, and `parse_xml` a document with thousands of attributes on one element or of elements or prefixes under as many namespaces. `set` and the grok keys fail a negative index too far ahead of an array's first element, which is 10,000 on an empty array and less on a long one.
 
 `vrl.limit_scale` (1 by default, up to 16) multiplies the limits there for memory, for a pod given more of it:
 
@@ -230,7 +234,7 @@ Some limits are on work, and ordinary records come nowhere near them. `parse_cef
 | The JSON count | Levels of nesting |
 | The 1 MiB limits, and the 256 KiB ones on `parse_cbor` and a hash literal | The lengths for `parse_yaml`, `parse_grok`, `parse_regex_all` and key-value text |
 | The 32 MiB a call builds | Label length, XML namespaces, field and tag pairs |
-| 93,750 objects and entries | The work limits |
+| The 93,750 limits | The work limits |
 | 100,000 elements added to an array | A negative index's distance |
 
 A hash literal stops at 2 MiB whatever the scale, because its depth times its length has its own limit.
@@ -239,7 +243,7 @@ These limits are on function calls. A program that repeats a string by a number 
 
 ```vrl
 count = to_int(.count) ?? 0
-if count < 0 || count > 100 { abort }
+assert!(count >= 0 && count <= 100, message: "count out of range")
 .line = "-" * count
 ```
 

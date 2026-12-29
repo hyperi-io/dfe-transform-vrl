@@ -12,7 +12,7 @@ use clap::Parser;
 use dfe_transform_vrl::cli::App;
 
 // hyperi-ci builds every release with `--features jemalloc`, and a local build keeps the system allocator.
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", target_os = "linux"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 

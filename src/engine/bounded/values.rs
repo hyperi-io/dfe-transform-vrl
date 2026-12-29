@@ -83,7 +83,17 @@ pub(super) fn limit(function: &str, scale: Scale) -> Option<usize> {
 
 /// Fail a `value` longer than `most` bytes, before anything parses it.
 pub(super) fn within(value: &Value, most: usize, function: &str) -> Result<(), ExpressionError> {
-    if value.as_bytes().is_some_and(|text| text.len() > most) {
+    let length = value.as_bytes().map_or(0, bytes::Bytes::len);
+    length_fits(length, most, function)
+}
+
+/// Fail text of `length` bytes where that's more than `most`.
+pub(super) fn length_fits(
+    length: usize,
+    most: usize,
+    function: &str,
+) -> Result<(), ExpressionError> {
+    if length > most {
         return Err(format!("{function}: the value is longer than {most} bytes").into());
     }
     Ok(())
@@ -266,7 +276,14 @@ pub(super) fn source(
 ) -> String {
     let given = keywords.map(|keyword| {
         let constant = match keyword {
-            "count" | "pattern" | "whitespace" | "with" => arguments
+            "accept_standalone_key"
+            | "count"
+            | "delimiter"
+            | "field_delimiter"
+            | "key_value_delimiter"
+            | "pattern"
+            | "whitespace"
+            | "with" => arguments
                 .optional(keyword)
                 .and_then(|expr| expr.resolve_constant(state)),
             _ => None,
@@ -277,6 +294,7 @@ pub(super) fn source(
                 format!("{keyword}: r'{}'", regex.as_str().replace('\'', "\\'"))
             }
             Some(Value::Integer(n)) => format!("{keyword}: {n}"),
+            Some(Value::Boolean(on)) => format!("{keyword}: {on}"),
             constant => constant.as_ref().and_then(Value::to_str_lossy).map_or_else(
                 || format!("{keyword}: .{keyword}"),
                 |text| format!("{keyword}: {}", literal(&text)),

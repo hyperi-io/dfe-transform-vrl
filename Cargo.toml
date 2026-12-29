@@ -33,7 +33,7 @@ path = "src/bin/pgo_driver.rs"
 required-features = ["pgo-driver"]
 
 [dependencies]
-tokio = { version = ">=1.54.2, <2", features = ["full"] }
+tokio = { version = ">=1.55.1, <2", features = ["full"] }
 
 # CancellationToken, scalo's shutdown token type.
 tokio-util = ">=0.7.20, <0.8"
@@ -92,7 +92,7 @@ vrl = { version = ">=0.40.0, <0.41", default-features = false, features = [
 # Reads a regex literal's shortest match, already in the tree through regex and grippo.
 regex-syntax = ">=0.8.12, <0.9"
 # Weighs a grok pattern's compiled form, already in the tree through regex and grippo.
-regex-automata = ">=0.4.19, <0.5"
+regex-automata = { version = ">=0.4.19, <0.5", default-features = false, features = ["nfa-thompson", "syntax"] }
 # For the `TimeZone::Named(Tz::UTC)` constant in the VRL runner. Same range as vrl so cargo unifies to one chrono-tz.
 chrono-tz = ">=0.10.4, <0.11"
 # `Value::Timestamp` is a `chrono::DateTime<Utc>`. Same range as vrl so cargo unifies to one chrono.
@@ -106,7 +106,7 @@ clap = { version = ">=4.6.10, <5", features = ["derive"] }
 # Metrics types (Counter, Gauge, Histogram) returned by scalo MetricsManager
 metrics = ">=0.24.6, <0.25"
 
-serde = { version = ">=1.0.229, <2", features = ["derive"] }
+serde = { version = ">=1.0.230, <2", features = ["derive"] }
 serde_json = ">=1.0.157, <2"
 # The parser behind vrl's `parse_yaml`, for the bounded one. Same version as vrl so cargo unifies.
 serde_yaml_ng = ">=0.10.0, <0.11"
@@ -117,20 +117,21 @@ sonic-rs = ">=0.5.12, <0.6"
 thiserror = ">=2.0.21, <3"
 anyhow = ">=1.0.105, <2"
 
-tracing = ">=0.1.44, <0.2"
+tracing = ">=0.1.45, <0.2"
 
-rustc-hash = ">=2.1.4, <3"
+rustc-hash = ">=2.1.5, <3"
 arc-swap = ">=1.9.5, <2"
 
 maxminddb = { version = ">=0.33.0, <0.34", optional = true }
 rusqlite = { version = ">=0.44.0, <0.45", features = ["bundled"], optional = true }
 
-# Optional allocator. hyperi-ci builds every release with `--features jemalloc`.
-tikv-jemallocator = { version = ">=0.8.0, <0.9", optional = true }
-
 # Direct rdkafka for the pgo-driver bin only. The wrapper uses scalo's Kafka transport.
 # No linking feature: scalo picks the one for the platform, and two must not reach rdkafka-sys.
 rdkafka = { version = ">=0.40.0, <0.41", features = ["tokio"], optional = true }
+
+# Optional allocator. hyperi-ci builds every release with `--features jemalloc`.
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { version = ">=0.8.0, <0.9", optional = true }
 
 [features]
 default = []
@@ -141,7 +142,7 @@ enrichment-sqlite = ["dep:rusqlite"]
 
 [dev-dependencies]
 tempfile = ">=3.27.0, <4"
-tokio = { version = ">=1.54.2, <2", features = ["test-util"] }
+tokio = { version = ">=1.55.1, <2", features = ["test-util"] }
 # A dev-dependency, not a crate feature, so CI's `features: default` still builds
 # the broker-free pipeline tests.
 scalo = { version = ">=2.15.1, <3", features = [
@@ -155,7 +156,7 @@ temp-env = { version = ">=0.3.6, <0.4", features = ["async_closure"] }
 dotenvy = ">=0.15.7, <0.16"
 # The Push tests read the gRPC status code a sender gets, which scalo's client
 # folds into `SendResult`. Same range as scalo so cargo unifies to one tonic.
-tonic = { version = ">=0.14.10, <0.15", default-features = false }
+tonic = { version = ">=0.14.11, <0.15", default-features = false }
 criterion = ">=0.8.2, <0.9"
 
 # Instruction counts for benches/instr only. Its perf mode runs on Linux alone.
@@ -195,6 +196,8 @@ missing_docs = "allow"
 broken_intra_doc_links = "warn"
 private_intra_doc_links = "warn"
 bare_urls = "warn"
+invalid_codeblock_attributes = "warn"
+invalid_rust_codeblocks = "warn"
 
 [lints.clippy]
 all = { level = "warn", priority = -2 }
@@ -218,6 +221,10 @@ codegen-units = 1
 panic = "unwind"
 strip = true
 opt-level = 3
+
+[profile.bench]
+lto = true
+codegen-units = 1
 
 [profile.profiling]
 inherits = "release"

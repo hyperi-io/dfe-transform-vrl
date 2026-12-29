@@ -11,10 +11,12 @@
 //! Configuration cascade (highest to lowest priority):
 //!   1. CLI args (--config, --log-level, etc.)
 //!   2. Environment variables (`DFE_TRANSFORM_VRL_*`)
-//!   3. `./.env` in the working directory, never a parent's, and only when no
-//!      config file is given
-//!   4. Config file named by `--config` or `DFE_TRANSFORM_VRL_CONFIG`
-//!   5. Hard-coded defaults
+//!   3. Config file named by `--config` or `DFE_TRANSFORM_VRL_CONFIG`
+//!   4. Hard-coded defaults
+//!
+//! With no file named, `./.env` (never a parent's) joins layer 2, and layer 3 is
+//! `settings.{env}.yaml`, `settings.yaml` and `defaults.yaml`, highest first,
+//! from scalo's standard locations.
 //!
 //! [`Config`] loads through `scalo::config::load_typed`, which also seeds
 //! scalo's own cascade (`metrics`, `logger`, `memory`, `scaling` and the other

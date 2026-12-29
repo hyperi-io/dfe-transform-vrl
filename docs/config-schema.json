@@ -117,7 +117,6 @@
         "max_queued_bytes": 67108864,
         "batch_size": 256,
         "flush_interval_ms": 100,
-        "max_payload_bytes": 524288,
         "file": {
           "enabled": true,
           "path": "/var/spool/scalo/dlq",
@@ -1160,8 +1159,7 @@
             "null"
           ],
           "format": "uint",
-          "minimum": 0,
-          "default": 524288
+          "minimum": 0
         },
         "file": {
           "description": "File backend configuration.",

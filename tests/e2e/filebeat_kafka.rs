@@ -83,18 +83,6 @@ fn kafka_config(kf: &KafkaTestConfig, topics: &[&str], group: &str) -> KafkaConf
     }
 }
 
-/// A port the OS has just confirmed free. Racy in principle. The window
-/// between the probe and the app's bind is microseconds on a test host.
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
-    let port = listener
-        .local_addr()
-        .expect("read the bound address")
-        .port();
-    drop(listener);
-    port
-}
-
 /// The config file the app runs from: the bundled pipeline, its timezones
 /// table, and the source-bound topics.
 fn write_config(dir: &std::path::Path, brokers: &str) -> std::path::PathBuf {
@@ -158,7 +146,8 @@ async fn http_status(host_port: &str, path: &str) -> Option<u16> {
         .flatten()
 }
 
-/// Read up to `want` JSON events off `topic`, stopping early once they arrive.
+/// The events on `topic`, one for each `_case` or message, until `want` of
+/// them are in or `timeout` passes, since delivery is at least once.
 async fn drain(
     kf: &KafkaTestConfig,
     topic: &str,
@@ -169,16 +158,17 @@ async fn drain(
     let consumer = KafkaTransport::new(&kafka_config(kf, &[topic], group))
         .await
         .unwrap_or_else(|e| panic!("consumer on {topic}: {e}"));
-    let mut out = Vec::with_capacity(want);
+    let mut out = std::collections::BTreeMap::new();
     let deadline = Instant::now() + timeout;
     while out.len() < want && Instant::now() < deadline {
         match consumer.recv(want).await {
             Ok(batch) => {
                 for record in &batch.records {
-                    match serde_json::from_slice(&record.payload) {
-                        Ok(value) => out.push(value),
-                        Err(e) => panic!("payload on {topic} is not JSON: {e}"),
-                    }
+                    let value: serde_json::Value = serde_json::from_slice(&record.payload)
+                        .unwrap_or_else(|e| panic!("payload on {topic} is not JSON: {e}"));
+                    let name = value.get("_case").or_else(|| value.get("message"));
+                    let name = name.map_or_else(|| value.to_string(), ToString::to_string);
+                    out.insert(name, value);
                 }
                 let _ = consumer.commit(&batch.commit_tokens).await;
             }
@@ -186,7 +176,7 @@ async fn drain(
         }
     }
     let _ = consumer.close().await;
-    out
+    out.into_values().collect()
 }
 
 /// Grade every case against the output event that carries its name.
@@ -274,7 +264,7 @@ async fn filebeat_cases_round_trip_through_kafka() {
     let work = tempfile::tempdir().expect("work dir");
     let config_path = write_config(work.path(), &kf.brokers);
     // The probes are served by the metrics server, so readiness is polled there.
-    let metrics = format!("127.0.0.1:{}", free_port());
+    let metrics = format!("127.0.0.1:{}", common::ports::free_port());
 
     // kill_on_drop reaps the app on every exit path, assertion failures
     // included.

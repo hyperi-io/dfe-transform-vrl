@@ -35,7 +35,7 @@ fn report(name: &str, tally: &Tally) -> String {
 }
 
 /// A seeded xorshift64, so a failing record replays.
-struct Rng(u64);
+pub struct Rng(pub u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -45,12 +45,12 @@ impl Rng {
         self.0
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
 
     /// Up to `max` picks from `parts`, joined.
-    fn text(&mut self, parts: &[&str], max: usize) -> String {
+    pub fn text(&mut self, parts: &[&str], max: usize) -> String {
         let len = self.below(max + 1);
         (0..len).map(|_| parts[self.below(parts.len())]).collect()
     }
@@ -738,11 +738,29 @@ fn parse_groks_agrees_with_the_stdlib_on_edge_calls() {
     clippy::literal_string_with_formatting_args,
     reason = "grok's %{NAME:field} is not a Rust format argument"
 )]
-fn parse_groks_takes_a_computed_value_on_grippo() {
-    let call = r#"parse_groks!(del(.v), patterns: ["%{IP:ip}", "%{WORD:w}"])"#;
-    let lines = ["10.0.0.1", "GET", "a b"].map(Value::from);
-    let tally = compare(&format!(".x = {call}"), lines);
-    assert_eq!((tally.settled, tally.differ()), (3, 0), "{:?}", tally.first);
+fn a_computed_value_runs_on_grippo() {
+    for (call, lines) in [
+        (
+            r#"parse_groks!(del(.v), patterns: ["%{IP:ip}", "%{WORD:w}"])"#,
+            ["10.0.0.1", "GET", "a b"],
+        ),
+        (
+            r#"parse_key_value!(del(.v), ":", "&", accept_standalone_key: false)"#,
+            ["a:1&b:2", "a:1", "a:1&a:2"],
+        ),
+        (
+            r#"parse_csv!(del(.v), delimiter: "\t")"#,
+            ["a\tb", "\"a\tb\"\tc", "a,b"],
+        ),
+    ] {
+        let tally = compare(&format!(".x = {call}"), lines.map(Value::from));
+        let counts = (tally.settled, tally.differ());
+        assert_eq!(counts, (3, 0), "{call}: {:?}", tally.first);
+        // `del` gives its value once, so vrl's function has to be handed it.
+        let left = [Value::Bytes(b"GET\xff".to_vec().into()), Value::Integer(42)];
+        let tally = compare(&format!(".x = {call}"), left);
+        assert_eq!(tally.differ(), 0, "{call}: {:?}", tally.first);
+    }
 }
 
 /// Line shapes that make a backtracking grok quadratic: long runs of the

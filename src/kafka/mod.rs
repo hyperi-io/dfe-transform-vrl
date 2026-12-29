@@ -119,7 +119,7 @@ pub fn derive_dfe_source(source: &config::SourceConfig) -> Option<KafkaSource> {
         .topics
         .first()
         .and_then(|topic| KafkaSource::source_from_topic(topic))
-        .map(|n| KafkaSource::new(n).with_group_prefix("dfe-"))
+        .map(KafkaSource::new)
 }
 
 fn apply_sasl_tls(

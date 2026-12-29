@@ -15,37 +15,34 @@
 //!   `cargo nextest run -- --ignored`
 //!   `TEST_MODE=docker cargo nextest run -- --ignored`
 //!
-//! `filebeat_kafka`, `held_acks` and `kafka_tls` are not among them: they use a broker
-//! container scalo's test support starts, the run's shared one or one the
-//! test holds alone, so they run by default like any other test.
+//! `filebeat_kafka`, `held_acks`, `kafka_tls` and the dead-letter tests in `kafka`
+//! are not among them: they use a broker container scalo's test support starts,
+//! the run's shared one or one the test holds alone, so they run by default.
 
 #[path = "common/mod.rs"]
 mod common;
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "common/filebeat.rs"]
 mod filebeat_cases;
 
-#[allow(clippy::expect_used, clippy::panic)]
 #[path = "e2e/filebeat_kafka.rs"]
 mod filebeat_kafka;
 
-#[allow(clippy::expect_used, clippy::panic)]
 #[path = "e2e/held_acks.rs"]
 mod held_acks;
 
-#[allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::unwrap_used)]
+#[allow(clippy::all, clippy::pedantic, clippy::nursery)]
 #[path = "e2e/kafka.rs"]
 mod kafka;
 
 #[path = "e2e/kafka_tls.rs"]
 mod kafka_tls;
 
-#[allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::unwrap_used)]
+#[allow(clippy::all, clippy::pedantic, clippy::nursery)]
 #[path = "e2e/connectivity.rs"]
 mod connectivity;
 
-#[allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::unwrap_used)]
+#[allow(clippy::all, clippy::pedantic, clippy::nursery)]
 #[path = "e2e/cli_service.rs"]
 mod cli_service;
 

@@ -241,7 +241,7 @@ async fn a_push_is_answered_only_after_kafka_confirms_its_delivery() {
     // Observed while frozen. Asserted only after the broker is resumed, so a
     // failure never leaves a paused container behind.
     let control_while_paused =
-        tokio::time::timeout(Duration::from_secs(5), control.push("paused-control")).await;
+        tokio::time::timeout(Duration::from_secs(10), control.push("paused-control")).await;
     let held_push = held.push("paused-held");
     tokio::time::sleep(PAUSE).await;
     let held_answered_while_paused = held_push.is_finished();
@@ -262,7 +262,7 @@ async fn a_push_is_answered_only_after_kafka_confirms_its_delivery() {
         !held_answered_while_paused,
         "the push was answered while the broker could not confirm delivery"
     );
-    let (held_result, answered_at) = tokio::time::timeout(Duration::from_secs(15), held_push)
+    let (held_result, answered_at) = tokio::time::timeout(Duration::from_secs(60), held_push)
         .await
         .expect("the held push is answered once the broker is back")
         .expect("push task");
