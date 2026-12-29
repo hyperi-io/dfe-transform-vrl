@@ -102,6 +102,23 @@ impl KafkaTestConfig {
     }
 }
 
+/// The config of the Kafka the environment names, which has to answer.
+#[allow(dead_code)]
+pub fn named_kafka() -> Option<KafkaTestConfig> {
+    load_dotenv();
+    let named = TestMode::detect() == TestMode::Docker
+        || env::var("KAFKA_BROKERS").is_ok_and(|brokers| !brokers.is_empty());
+    named.then(|| {
+        let kf = kafka_test_config();
+        assert!(
+            kf.is_reachable(),
+            "the named Kafka at {} does not answer",
+            kf.brokers
+        );
+        kf
+    })
+}
+
 // =============================================================================
 // Test topic naming
 // =============================================================================
@@ -254,12 +271,11 @@ pub struct KafkaTestEnv {
 
 #[allow(dead_code)]
 impl KafkaTestEnv {
-    /// A live broker when one answers, else the run's shared broker.
+    /// The Kafka the environment names, else the run's shared broker.
     ///
     /// `None` when there is neither, so the caller can skip.
     pub async fn ensure(test: &str) -> Option<Self> {
-        let live = kafka_test_config();
-        if live.is_reachable() {
+        if let Some(live) = named_kafka() {
             eprintln!("Using live Kafka at {}", live.brokers);
             return Some(Self {
                 config: live,

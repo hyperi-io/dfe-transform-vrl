@@ -19,12 +19,18 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // A build at the x86-64-v3 floor refuses an older CPU with a message instead of SIGILL.
 scalo::require_cpu_floor!();
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let app = App::parse();
 
+    let runtime = match scalo::runtime::multi_thread().build() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("fatal: runtime: {e}");
+            std::process::exit(1);
+        }
+    };
     // Boxed: the service future is large enough that clippy::large_futures flags it on the stack.
-    if let Err(e) = Box::pin(scalo::cli::run_app(app)).await {
+    if let Err(e) = runtime.block_on(Box::pin(scalo::cli::run_app(app))) {
         eprintln!("fatal: {e}");
         std::process::exit(1);
     }

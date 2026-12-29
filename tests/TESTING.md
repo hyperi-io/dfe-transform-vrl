@@ -52,7 +52,7 @@ TEST_MODE=docker cargo nextest run --all-features --run-ignored all --ignore-def
 - `TestMode::detect()` -- reads `TEST_MODE` once this repo's `.env` is loaded
 - `kafka_test_config()` -- the live-broker config for the active mode
 - `test_topic("suffix")` -- a unique topic name with a timestamp, prefixed by `TEST_TOPIC_PREFIX`
-- `KafkaTestEnv::ensure()` -- a live broker when one answers, else the run's shared broker container. `hermetic()` is the shared container alone
+- `KafkaTestEnv::ensure()` -- the Kafka named by `KAFKA_BROKERS` or `TEST_MODE=docker`, which has to answer, else the run's shared broker container. `hermetic()` is the shared container alone
 - `KafkaTestEnv::hermetic_on_low_port()` -- a broker container the test holds alone, published below port 10240. `pause()` and `unpause()` freeze and resume it
 - `ensure_kafka_or_skip!()` -- `ensure()`, skipping when it finds neither and failing under `CI`
 - `ports::free_port()` -- a host port below 10240 for a test listener, outside the range the OS hands out ephemeral ports from

@@ -76,6 +76,8 @@ scalo = { version = ">=2.15.1, <3", features = [
     "version-check",
     "worker-batch",
     "worker-pool",
+    # A runtime that never has fewer than two workers.
+    "runtime",
 ] }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.

@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use scalo::SelfRegulationGovernor;
-use scalo::dlq::{Dlq, DlqConfig, DlqMode};
+use scalo::dlq::{Dlq, DlqConfig};
 use scalo::logger::log_sampled;
 use scalo::memory::MemoryGuard;
 use scalo::scaling::ScalingPressure;
@@ -341,34 +341,19 @@ pub async fn run(
 ///
 /// # Errors
 ///
-/// The DLQ cannot be spawned from `config`, or writes to files alone and can't
+/// `config` leaves the DLQ with no backend, or writes to files alone and can't
 /// open them: the first dead letter would hold the pipeline for ever.
-pub async fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> crate::Result<Dlq> {
+pub fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> crate::Result<Dlq> {
     let (dlq_config, kafka) = dead_letter_backends(config);
+    let refused = |e| crate::Error::Config(format!("dlq: {e}"));
+    dlq_config.validate().map_err(refused)?;
     let dlq = Dlq::spawn(
         &dlq_config,
         SERVICE,
         kafka.as_ref(),
         CancellationToken::new(),
     )
-    .map_err(|e| crate::Error::Config(format!("dlq: {e}")))?;
-    if dlq_config.enabled && files_alone(&dlq_config) {
-        let dir = dlq_config.file.path.join(SERVICE);
-        let refuse = |e: String| {
-            crate::Error::Config(format!("dlq: cannot write under {}: {e}", dir.display()))
-        };
-        // An empty write fails where no backend started. A file that will not
-        // open is a WARN to scalo, which tries again at the first dead letter.
-        dlq.write_confirmed(Vec::new())
-            .await
-            .map_err(|e| refuse(e.to_string()))?;
-        tokio::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(dir.join("dlq.ndjson"))
-            .await
-            .map_err(|e| refuse(e.to_string()))?;
-    }
+    .map_err(refused)?;
     if !dlq_config.enabled {
         warn!(
             "dlq.enabled is false: a record that fails to parse, transform or serialise, \
@@ -381,11 +366,6 @@ pub async fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> cr
 
 /// The directory the file DLQ keeps under `dlq.file.path`.
 pub(crate) const SERVICE: &str = "dfe-transform-vrl";
-
-/// Whether files are the DLQ's one backend, so a start check waits on no broker.
-fn files_alone(dlq: &DlqConfig) -> bool {
-    dlq.mode == DlqMode::FileOnly || !dlq.kafka.enabled
-}
 
 /// The DLQ config, and the producer its Kafka backend is built on: the bus
 /// sink's, else one on the bus source's broker.
@@ -1094,6 +1074,7 @@ mod tests {
     #[tokio::test]
     async fn a_dlq_on_files_alone_starts_only_where_it_can_write() {
         use crate::config::Transport::{Bus, Direct};
+        use scalo::dlq::DlqMode;
         use scalo::worker::WorkerPoolConfig;
         use scalo::worker::engine::BatchProcessingConfig;
         type Edit<'a> = Option<&'a dyn Fn(&mut Config)>;
@@ -1115,7 +1096,8 @@ mod tests {
             config.dlq.mode = DlqMode::FileOnly;
         };
         let off = |config: &mut Config| config.dlq.enabled = false;
-        let edits: [(&str, _, Edit<'_>, bool); 5] = [
+        let no_file = |config: &mut Config| config.dlq.file.enabled = false;
+        let edits: [(&str, _, Edit<'_>, bool); 6] = [
             ("writable", dir.path().join("dlq"), None, true),
             ("a live file that will not open", shut, None, false),
             ("not a directory", taken.clone(), None, false),
@@ -1126,6 +1108,7 @@ mod tests {
                 false,
             ),
             ("disabled", taken, Some(&off), true),
+            ("no backend", dir.path().join("dlq"), Some(&no_file), false),
         ];
         for (label, path, edit, starts) in edits {
             let mut config = Config::default();
@@ -1135,7 +1118,7 @@ mod tests {
                 edit(&mut config);
             }
             config.dlq.file.path = path;
-            let started = with_dead_letter_queue(&engine, &config).await;
+            let started = with_dead_letter_queue(&engine, &config);
             assert_eq!(started.is_ok(), starts, "{label}");
         }
         #[cfg(unix)]
