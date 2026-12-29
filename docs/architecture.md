@@ -107,9 +107,9 @@ flowchart TB
 
 1. The **Batch engine** receives a block of records. On the bus it is a governed Kafka consumer on `{source}_land`. On the direct transport it is a Push listener on port 6000.
 2. The **VRL compiler** built one program at startup from every `.vrl` file, in filename order.
-3. The **Process closure** parses each record's JSON, runs the program on the **Worker pool** in parallel and serialises the survivors. A record that fails goes to the dead-letter queue.
+3. The **Process closure** parses each record's JSON, runs the program on the **Worker pool** in parallel and serialises the survivors. A record that fails is dead-lettered or [dropped](internals.md#dead-letters).
 4. The **Produce sink** sends the whole out-batch to `{source}_load`, or by gRPC to the next stage's listener.
-5. Once the sink has the out-batch and the dead-letter queue has the failed records, the batch engine releases the block. Kafka commits the offsets or the Push listener answers its sender.
+5. Once the sink has the out-batch and each failed record is dead-lettered or [dropped](internals.md#dead-letters), the batch engine releases the block. Kafka commits the offsets or the Push listener answers its sender.
 
 Source and sink transports are chosen apart, so Kafka in and gRPC out is valid, and the reverse.
 
@@ -179,8 +179,6 @@ The Push port opens when `config.source.transport` is `direct` or `grpc`. A prog
 **Compile once.** The program is immutable for the process lifetime. The set of tables and functions is fixed when it compiles, and a roll is the one way to change either. The rows of any table but an MMDB one can [reload](internals.md#interfaces).
 
 **scalo owns the loop.** The batch engine, governor and Kafka transport are scalo's, so this crate has no batch loop of its own.
-
-**JSON as the one format.** A record that isn't JSON is dead-lettered and counted.
 
 ## Diagram map
 
