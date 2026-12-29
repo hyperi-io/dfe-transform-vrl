@@ -24,7 +24,7 @@
     reason = "the library_benchmark macro holds its lock to the end of each bench function"
 )]
 
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", target_os = "linux"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 

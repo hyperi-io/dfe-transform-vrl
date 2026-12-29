@@ -629,9 +629,12 @@ mod mmdb {
     #[test]
     fn a_hit_returns_the_decoded_record() {
         let dir = tempfile::tempdir().unwrap();
+        let registry = asn_registry(dir.path());
+        let table = registry.get_table("asn").expect("the table loaded");
+        assert_eq!(table.row_count(), None, "an MMDB file holds no row count");
         let event = run(
             r#". |= get_enrichment_table_record!("asn", {"ip": "1.128.0.5"})"#,
-            asn_registry(dir.path()),
+            registry,
         )
         .unwrap();
         assert_eq!(

@@ -25,6 +25,7 @@
     reason = "a test's dead letter queue has to outlive the pipeline it serves"
 )]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -140,8 +141,8 @@ async fn file_dlq(eng: &BatchEngine, dir: &std::path::Path) -> scalo::dlq::Dlq {
         .unwrap()
 }
 
-/// The dead letters under `dir` are `want`, in order: each payload as it arrived
-/// up to the queue's cut, with a reason that contains the text beside it.
+/// The dead letters under `dir` are `want`, in order: each payload as it arrived,
+/// with a reason that contains the text beside it.
 fn assert_dead(dir: &std::path::Path, want: &[(&str, &str)]) {
     let mut held: Vec<(String, String)> = dlq_entries(dir)
         .into_iter()
@@ -153,8 +154,7 @@ fn assert_dead(dir: &std::path::Path, want: &[(&str, &str)]) {
     held.sort_unstable();
     assert_eq!(held.len(), want.len());
     for ((payload, reason), (arrived, why)) in held.iter().zip(want) {
-        let kept = arrived.len().min(scalo::dlq::DEFAULT_MAX_PAYLOAD_BYTES);
-        assert!(*payload == arrived[..kept], "{reason}");
+        assert!(payload == arrived, "{reason}");
         assert!(reason.contains(why), "{reason}");
     }
 }
@@ -358,17 +358,74 @@ async fn test_pipeline_skips_malformed_json_but_continues() {
     assert!(all.contains("good-2"));
 }
 
+/// The test has its process to itself under nextest, so its peak is its own.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_very_large_refused_record_is_filed_whole_in_bounded_memory() {
+    let peak = || {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+        let kib: usize = line
+            .unwrap()
+            .trim()
+            .trim_end_matches(" kB")
+            .parse()
+            .unwrap();
+        kib << 10
+    };
+    let h = Harness::new();
+    let huge: String = ('a'..='z').cycle().take(8 << 20).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let eng = engine();
+    let dlq = file_dlq(&eng, dir.path()).await;
+    let before = peak();
+    h.send_json(&huge).await;
+    h.send_json(r#"{"id": "after"}"#).await;
+
+    let prog = compile_program(".");
+    let source = Arc::clone(&h.source);
+    let sink = Arc::clone(&h.sink);
+    let shutdown = h.shutdown.clone();
+    let pipeline = tokio::spawn(async move {
+        let metrics = Arc::new(TransformMetrics::default());
+        let ready = Arc::new(AtomicBool::new(false));
+        run_governed_pipeline(
+            &eng,
+            &*source,
+            &*sink,
+            prog,
+            &metrics,
+            ready,
+            shutdown,
+            None,
+            "out".to_string(),
+        )
+        .await
+    });
+
+    let out = h.collect(1).await;
+    h.shutdown();
+    pipeline.await.unwrap().unwrap();
+    dlq.shutdown().await.unwrap();
+    let grown = peak() - before;
+
+    assert_eq!(out.len(), 1);
+    assert_dead(dir.path(), &[(&huge, "payload is not JSON")]);
+    // The bound the block's parsed values are held to in the pipeline's memory test.
+    let bound = 16 * 250_000 * size_of::<vrl::value::Value>() / 2;
+    assert!(grown < bound, "grew {grown} of {bound} bytes");
+}
+
 #[tokio::test]
 async fn test_pipeline_vrl_runtime_error_skips_event() {
     let h = Harness::new();
     // Second event triggers string! on an integer -> runtime error
     h.send_json(r#"{"id": "s1", "name": "alice"}"#).await;
     h.send_json(r#"{"id": "s2", "name": 42}"#).await;
-    h.send_json(r#"{"id": "s3", "name": "bob"}"#).await;
-
     // One byte past what `split` takes
     let too_long = format!(r#"{{"id": "s4", "name": "{}"}}"#, "a".repeat((1 << 20) + 1));
     h.send_json(&too_long).await;
+    h.send_json(r#"{"id": "s3", "name": "bob"}"#).await;
 
     // Infallible coercion -- fails for numeric input
     let prog = compile_program(".name = upcase!(string!(.name))\n.words = split!(.name, \" \")");
@@ -470,17 +527,19 @@ async fn test_pipeline_large_batch_of_mixed_events() {
     pipeline.await.unwrap().unwrap();
     dlq.shutdown().await.unwrap();
 
-    assert_eq!(
-        out.len(),
-        50,
-        "an abort or a runtime error reached the sink"
-    );
-    let dead: Vec<String> = dlq_entries(dir.path())
+    // By id, so a repeated record can't stand in for a lost one.
+    let id = |payload: &[u8]| {
+        let record: serde_json::Value = serde_json::from_slice(payload).unwrap();
+        record["id"].as_str().unwrap().to_string()
+    };
+    let every_fourth = |from: usize| (from..100).step_by(4).map(|i| format!("e{i}"));
+    let delivered: BTreeSet<String> = out.iter().map(|p| id(p)).collect();
+    assert_eq!(delivered, every_fourth(0).chain(every_fourth(3)).collect());
+    let dead: BTreeSet<String> = dlq_entries(dir.path())
         .iter()
-        .map(|entry| String::from_utf8_lossy(&entry.payload).into_owned())
+        .map(|entry| id(&entry.payload))
         .collect();
-    assert_eq!(dead.len(), 25, "one dead letter a runtime error: {dead:?}");
-    assert!(dead.iter().all(|p| p.contains(r#""name":42"#)), "{dead:?}");
+    assert_eq!(dead, every_fourth(2).collect());
 }
 
 /// `{"id": "mp-1"}` as a MessagePack map: fixmap(1), fixstr(2) "id",
@@ -803,7 +862,11 @@ async fn test_pipeline_with_worker_pool_parallel_processing() {
 
     let out = h.collect(50).await;
     h.shutdown();
-    let _ = tokio::time::timeout(Duration::from_secs(2), pipeline).await;
+    tokio::time::timeout(Duration::from_secs(30), pipeline)
+        .await
+        .expect("the pipeline stops")
+        .unwrap()
+        .unwrap();
 
     assert_eq!(
         out.len(),
@@ -928,7 +991,11 @@ async fn test_pipeline_with_real_metrics_recorder() {
 
     let out = h.collect(5).await;
     h.shutdown();
-    let _ = tokio::time::timeout(Duration::from_secs(2), pipeline).await;
+    tokio::time::timeout(Duration::from_secs(30), pipeline)
+        .await
+        .expect("the pipeline stops")
+        .unwrap()
+        .unwrap();
 
     assert_eq!(
         out.len(),

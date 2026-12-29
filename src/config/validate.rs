@@ -90,7 +90,7 @@ impl Config {
         }
 
         for table in &self.enrichment_tables {
-            validate_refresh(table)?;
+            validate_table_kind(table)?;
         }
 
         // No transforms.dir or transforms.files is no program yet, which idles
@@ -171,6 +171,16 @@ fn refuse_a_dlq_topic_we_read(config: &Config) -> Result<()> {
                 .collect()
         }
     };
+    // A pattern this can't read might read the DLQ topic.
+    if let Some(pattern) = sources
+        .iter()
+        .find(|source| source.starts_with('^') && StrMatcher::new(source.as_str()).is_err())
+    {
+        return Err(crate::Error::Validation(format!(
+            "source.topics has the pattern {pattern}, which cannot be checked against the \
+             DLQ topic: rewrite it, or list the topics"
+        )));
+    }
     let read = |topic: &str| sources.iter().any(|source| subscribes(source, topic));
     if let Some(topic) = topics.iter().find(|topic| read(topic)) {
         return Err(crate::Error::Validation(format!(
@@ -189,10 +199,18 @@ fn subscribes(source: &str, topic: &str) -> bool {
             && StrMatcher::new(source).is_ok_and(|regex| regex.is_match_str(topic)))
 }
 
-/// Refuse a `refresh` block the reload task could not honour: an interval under
-/// [`MIN_REFRESH_INTERVAL_SECS`], or any interval on an MMDB table, whose reader
-/// is not swapped on reload.
-fn validate_refresh(table: &EnrichmentTableConfig) -> Result<()> {
+/// Refuse a setting the table cannot honour: a refresh interval under
+/// [`MIN_REFRESH_INTERVAL_SECS`], or `refresh` or `max_bytes` on an MMDB table,
+/// whose reader is neither swapped nor sized.
+fn validate_table_kind(table: &EnrichmentTableConfig) -> Result<()> {
+    if table.max_bytes.is_some()
+        && matches!(table.source, Some(EnrichmentSourceConfig::Mmdb { .. }))
+    {
+        return Err(crate::Error::Validation(format!(
+            "enrichment_tables '{}': an mmdb table has no size limit, so remove its max_bytes",
+            table.name
+        )));
+    }
     let Some(refresh) = &table.refresh else {
         return Ok(());
     };
@@ -570,18 +588,25 @@ mod tests {
             path: "geo.mmdb".to_string(),
         };
         let cases = [
-            (csv(), 60, None),
-            (csv(), 3600, None),
-            (csv(), 59, Some("must be at least 60")),
-            (csv(), 0, Some("must be at least 60")),
-            (mmdb(), 3600, Some("an mmdb table cannot refresh")),
+            (csv(), Some(60), None, None),
+            (csv(), Some(3600), Some(1), None),
+            (csv(), Some(59), None, Some("must be at least 60")),
+            (csv(), Some(0), None, Some("must be at least 60")),
+            (
+                mmdb(),
+                Some(3600),
+                None,
+                Some("an mmdb table cannot refresh"),
+            ),
+            (mmdb(), None, Some(1), Some("remove its max_bytes")),
         ];
-        for (source, interval_secs, want_error) in cases {
+        for (source, interval_secs, max_bytes, want_error) in cases {
             let mut config = minimal_config();
             config.enrichment_tables = vec![EnrichmentTableConfig {
                 name: "t".to_string(),
                 source: Some(source.clone()),
-                refresh: Some(RefreshConfig { interval_secs }),
+                refresh: interval_secs.map(|interval_secs| RefreshConfig { interval_secs }),
+                max_bytes,
                 ..Default::default()
             }];
             let got = config.validate();
@@ -609,6 +634,8 @@ mod tests {
 
     #[test]
     fn an_enabled_dlq_needs_a_backend_its_mode_can_use() {
+        use crate::config::Transport::{Bus, Direct};
+
         // Mode, a transport on the bus, Kafka enabled, files enabled, accepted.
         let cases = [
             (DlqMode::Cascade, true, true, true, true),
@@ -624,15 +651,20 @@ mod tests {
             (DlqMode::KafkaOnly, true, false, true, false),
             (DlqMode::KafkaOnly, false, true, true, false),
         ];
-        for case in cases {
-            let (mode, bus, kafka, file, accepted) = case;
+        let both = cases.map(|(mode, bus, kafka, file, accepted)| {
+            let transport = if bus { Bus } else { Direct };
+            (mode, (transport, transport), kafka, file, accepted)
+        });
+        // One transport on the bus is enough for the Kafka backend.
+        let one_sided = [(Direct, Bus), (Bus, Direct)]
+            .map(|sides| (DlqMode::KafkaOnly, sides, true, false, true));
+        for case in both.into_iter().chain(one_sided) {
+            let (mode, (source, sink), kafka, file, accepted) = case;
             let mut config = minimal_config();
-            if !bus {
-                config.source.transport = crate::config::Transport::Direct;
-                config.source.listen = "0.0.0.0:6000".to_string();
-                config.sink.transport = crate::config::Transport::Direct;
-                config.sink.endpoint = "http://dfe-loader:6000".to_string();
-            }
+            config.source.transport = source;
+            config.source.listen = "0.0.0.0:6000".to_string();
+            config.sink.transport = sink;
+            config.sink.endpoint = "http://dfe-loader:6000".to_string();
             config.dlq.mode = mode;
             config.dlq.kafka.enabled = kafka;
             config.dlq.file.enabled = file;
@@ -691,6 +723,35 @@ mod tests {
             config.dlq.mode = DlqMode::FileOnly;
             assert!(config.validate().is_ok(), "files name no topic");
         }
+    }
+
+    #[test]
+    fn only_a_topic_read_into_a_kafka_dlq_is_a_loop() {
+        use crate::config::Transport::{Bus, Direct};
+
+        for (transport, kafka, accepted) in
+            [(Bus, true, false), (Direct, true, true), (Bus, false, true)]
+        {
+            let mut config = minimal_config();
+            config.source.transport = transport;
+            config.source.listen = "0.0.0.0:6000".to_string();
+            // The DLQ topic is not the first one read.
+            config.source.topics = vec!["in".to_string(), "dfe_transform_dlq".to_string()];
+            config.dlq.kafka.enabled = kafka;
+            assert_eq!(
+                config.validate().is_ok(),
+                accepted,
+                "{transport:?}, kafka {kafka}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_pattern_the_loop_guard_cannot_read_is_refused_by_name() {
+        let mut config = minimal_config();
+        config.source.topics = vec!["^events_(".to_string()];
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("^events_("), "{err}");
     }
 
     #[test]

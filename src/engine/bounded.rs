@@ -23,7 +23,7 @@ pub(crate) use values::json_units;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -117,7 +117,8 @@ const MAX_PATTERNS_WEIGHT: usize = 128 << 20;
 type Run = fn(&Call, &mut Context) -> Resolved;
 
 /// Functions whose run resolves the call's arguments itself.
-const BOUNDED: [(&str, Run); 13] = [
+const BOUNDED: [(&str, Run); 14] = [
+    ("encode_json", json_text),
     ("encode_key_value", key_value),
     ("encode_logfmt", logfmt),
     ("flatten", flatten),
@@ -462,16 +463,14 @@ fn nest(
             if depth >= levels {
                 return Err(too_deep("unflatten"));
             }
-            node = match node.under.entry(part.into()) {
-                Entry::Occupied(made_already) => made_already.into_mut(),
-                Entry::Vacant(entry) => {
-                    made.objects += 1;
-                    if made.objects > made.scale.objects() {
-                        return Err(too_many_objects("unflatten", made.scale));
-                    }
-                    entry.insert(Node::default())
+            // The first key under a node makes it an object.
+            if node.under.is_empty() {
+                made.objects += 1;
+                if made.objects > made.scale.objects() {
+                    return Err(too_many_objects("unflatten", made.scale));
                 }
-            };
+            }
+            node = node.under.entry(part.into()).or_default();
         }
         node.value = Some(value);
     }
@@ -643,7 +642,8 @@ fn element_starts(text: &str) -> usize {
 const FEW_NAMES: usize = 32 << 10;
 
 /// The names compared to read `text` as XML. Each attribute is compared with the
-/// ones ahead of it on its element, and each prefix with the namespaces in scope.
+/// ones ahead of it on its element, and each element and prefix with the
+/// namespaces in scope.
 fn name_work(text: &str) -> usize {
     let mut work = 0_usize;
     // The namespaces in scope in each open element.
@@ -685,7 +685,7 @@ fn name_work(text: &str) -> usize {
         }
         work = work
             .saturating_add(attributes.saturating_mul(attributes))
-            .saturating_add(prefixes.saturating_mul(scope));
+            .saturating_add((prefixes + 1).saturating_mul(scope));
     }
     work
 }
@@ -693,6 +693,13 @@ fn name_work(text: &str) -> usize {
 fn names_fit(work: usize, function: &str) -> Result<(), ExpressionError> {
     if work > MAX_NAME_WORK {
         return Err(format!("{function}: too many attributes on an element, or prefixes").into());
+    }
+    Ok(())
+}
+
+fn namespaces_fit(text: &str, function: &str) -> Result<(), ExpressionError> {
+    if text.matches("xmlns").count() > MAX_NAMESPACES {
+        return Err(format!("{function}: more than {MAX_NAMESPACES} namespaces declared").into());
     }
     Ok(())
 }
@@ -705,9 +712,7 @@ fn read_xml(
     config: &ParseXmlConfig<'_>,
     function: &str,
 ) -> Result<Result<Value, String>, ExpressionError> {
-    if text.matches("xmlns").count() > MAX_NAMESPACES {
-        return Err(format!("{function}: more than {MAX_NAMESPACES} namespaces declared").into());
-    }
+    namespaces_fit(text, function)?;
     // vrl's own trim.
     let read = if trim {
         XML_RE.replace_all(text, "><")
@@ -1135,6 +1140,44 @@ fn logfmt(call: &Call, ctx: &mut Context) -> Resolved {
     encode(value, with, call)
 }
 
+/// Text of up to `most` bytes, where writing more fails.
+struct Capped {
+    text: Vec<u8>,
+    most: usize,
+}
+
+impl io::Write for Capped {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.text.len().saturating_add(bytes.len()) > self.most {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.text.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `encode_json`, stopped where its text passes the limit.
+fn json_text(call: &Call, ctx: &mut Context) -> Resolved {
+    let value = call.get(ctx, "value")?;
+    let pretty = call.optional(ctx, "pretty")?;
+    let mut out = Capped {
+        text: Vec::new(),
+        most: call.scale.bytes(),
+    };
+    let written = if pretty.map_or(Ok(false), Value::try_boolean)? {
+        serde_json::to_writer_pretty(&mut out, &value)
+    } else {
+        serde_json::to_writer(&mut out, &value)
+    };
+    // A `Value` always has a JSON form, so only the limit fails the write.
+    written.map_err(|_| too_large("encode_json", call.scale))?;
+    Ok(Value::Bytes(out.text.into()))
+}
+
 /// What a YAML mapping holds beyond its keys and values, once it has one.
 const MAPPING_BYTES: usize = 512;
 /// The most one byte of YAML comes to where no alias repeats it. The shortest
@@ -1252,25 +1295,132 @@ impl Visitor<'_> for Key<'_> {
     }
 }
 
-/// The levels YAML's scanner reads for `text`'s flow collections, where a mark can
-/// cost one for each collection open around it. A bracket in a scalar counts too.
-fn flow_work(text: &[u8]) -> usize {
-    let (mut open, mut work) = (0_usize, 0_usize);
-    for b in text {
+/// The flow collections open in a YAML document, never fewer than its scanner
+/// has, and the levels it reads for them.
+#[derive(Default)]
+struct Flow {
+    open: usize,
+    work: usize,
+}
+
+impl Flow {
+    /// Charge `b` where it's a mark, which can cost one for each collection open
+    /// around it. A closer ends one only where it `lowers`.
+    const fn mark(&mut self, b: u8, lowers: bool) {
         match b {
             b'[' | b'{' => {
-                open += 1;
-                work = work.saturating_add(open);
+                self.open += 1;
+                self.work = self.work.saturating_add(self.open);
             }
             b']' | b'}' => {
-                work = work.saturating_add(open);
-                open = open.saturating_sub(1);
+                self.work = self.work.saturating_add(self.open);
+                if lowers {
+                    self.open = self.open.saturating_sub(1);
+                }
             }
-            b',' | b':' => work = work.saturating_add(open),
+            b',' | b':' => self.work = self.work.saturating_add(self.open),
             _ => {}
         }
     }
-    work
+}
+
+/// Whether libyaml ends a line at `c`.
+const fn is_break(c: char) -> bool {
+    matches!(c, '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+const fn is_gap(c: char) -> bool {
+    matches!(c, ' ' | '\t') || is_break(c)
+}
+
+/// `text` past the end of the scalar that `quote` opened. A `''` reads as one
+/// scalar's end and the next one's start.
+fn past_quoted(text: &str, quote: char) -> &str {
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == quote {
+            break;
+        }
+        if c == '\\' && quote == '"' {
+            chars.next();
+        }
+    }
+    chars.as_str()
+}
+
+/// `text` past the plain scalar it starts with, inside a flow collection.
+fn past_plain(text: &str) -> &str {
+    let (mut chars, mut last) = (text.chars(), '\0');
+    loop {
+        let rest = chars.as_str();
+        let Some(c) = chars.next() else {
+            return rest;
+        };
+        let is_end = match c {
+            ',' | '[' | ']' | '{' | '}' => true,
+            ':' => chars.clone().next().is_none_or(is_gap),
+            '#' => is_gap(last),
+            _ => false,
+        };
+        if is_end {
+            return rest;
+        }
+        last = c;
+    }
+}
+
+/// Read `text` token by token as libyaml does, and give what's left from the
+/// first token that isn't in a flow collection.
+fn past_flow<'a>(text: &'a str, flow: &mut Flow) -> &'a str {
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        let past = |end: Option<usize>| end.map_or("", |end| &after[end..]);
+        rest = match c {
+            _ if is_gap(c) => after,
+            '#' => past(after.find(is_break)),
+            '[' | '{' | ']' | '}' => {
+                flow.mark(rest.as_bytes()[0], true);
+                after
+            }
+            // libyaml skips a byte order mark only where it starts a line.
+            '\u{feff}' => return rest,
+            _ if flow.open == 0 => return rest,
+            ',' | ':' => {
+                flow.mark(rest.as_bytes()[0], true);
+                after
+            }
+            '?' => after,
+            '"' | '\'' => past_quoted(after, c),
+            '!' if after.starts_with('<') => past(after.find('>').map(|end| end + 1)),
+            '!' => past(after.find(|c: char| is_gap(c) || ",[]{}".contains(c))),
+            '&' | '*' => after
+                .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')),
+            _ => past_plain(rest),
+        };
+    }
+    rest
+}
+
+/// The levels YAML's scanner reads for `text`'s flow collections, or more. A
+/// closer that may be in a scalar, a comment or a tag ends no collection.
+fn flow_work(text: &[u8]) -> usize {
+    let count = |marks: &[u8]| text.iter().filter(|b| marks.contains(b)).count();
+    let most = count(b"[{").saturating_mul(count(b"[]{},:"));
+    if most <= MAX_FLOW_WORK {
+        return most;
+    }
+    let mut flow = Flow::default();
+    let (rest, mut lowers) = std::str::from_utf8(text).map_or((text, false), |text| {
+        let rest = past_flow(text, &mut flow);
+        (rest.as_bytes(), flow.open == 0)
+    });
+    for &b in rest {
+        // Any of these could start a token that holds a closer.
+        lowers &= !matches!(b, b'"' | b'\'' | b'#' | b'!');
+        flow.mark(b, lowers);
+    }
+    flow.work
 }
 
 fn yaml(call: &Call, ctx: &mut Context) -> Resolved {
@@ -1532,17 +1682,16 @@ mod tests {
         assert!(missing.is_empty(), "not in vrl: {missing:?}");
     }
 
-    /// A `parse_groks` call whose pattern has `fields` fields, and its weight.
-    fn groks_of(fields: usize) -> (String, usize) {
+    /// A pattern of `fields` fields, and its weight.
+    fn pattern_of(fields: usize) -> (String, usize) {
         let fields: Vec<String> = (0..fields).map(|i| format!("%{{WORD:f{i}}}")).collect();
         let pattern = fields.join(" ");
-        let call = format!(r#".x = parse_groks!(.v, ["{pattern}"])"#);
-        let groks = ParseGroks::build(&[pattern], &BTreeMap::new()).unwrap();
-        (call, groks.weights().next().flatten().unwrap())
+        let groks = ParseGroks::build(std::slice::from_ref(&pattern), &BTreeMap::new()).unwrap();
+        (pattern, groks.weights().next().flatten().unwrap())
     }
 
-    /// Patterns compile up to each weight limit, and one past it fails the
-    /// compile at its own call.
+    /// Patterns compile up to each weight limit `docs/internals.md` gives, and one
+    /// past it fails the compile at its own call.
     #[test]
     fn patterns_compile_to_each_weight_limit_and_no_further() {
         let compiled = |calls: &[&str]| {
@@ -1550,22 +1699,30 @@ mod tests {
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         };
+        let call = |pattern: &str| format!(r#".x = parse_groks!(.v, ["{pattern}"])"#);
         // The most fields one pattern takes.
-        let (mut most, mut past) = (1, 1 << 9);
+        let (mut most, mut past) = (1, 1 << 8);
+        assert!(pattern_of(past).1 > 32 << 20);
         while past - most > 1 {
             let middle = usize::midpoint(most, past);
-            if groks_of(middle).1 > 32 << 20 {
+            if pattern_of(middle).1 > 32 << 20 {
                 past = middle;
             } else {
                 most = middle;
             }
         }
-        assert_eq!(compiled(&[&groks_of(most).0]), Ok(()));
-        let error = compiled(&[".y = 1", &groks_of(past).0]).unwrap_err();
-        assert!(error.contains("pattern 0 compiles to more than"), "{error}");
-        assert!(error.contains(":2:"), "{error}");
+        assert_eq!(compiled(&[&call(&pattern_of(most).0)]), Ok(()));
+        let heavy = pattern_of(past).0;
+        let second = format!(r#"%{{WORD:a}}", "{heavy}"#);
+        for (pattern, at) in [(&heavy, 0), (&second, 1)] {
+            let error = compiled(&[".y = 1", &call(pattern)]).unwrap_err();
+            let want = format!("pattern {at} compiles to more than");
+            assert!(error.contains(&want), "{error}");
+            assert!(error.contains(":2:"), "{error}");
+        }
 
-        let (call, weight) = groks_of(most / 4);
+        let (pattern, weight) = pattern_of(most / 4);
+        let call = call(&pattern);
         let fit = (128 << 20) / weight;
         assert_eq!(compiled(&vec![&*call; fit]), Ok(()));
         let error = compiled(&vec![&*call; fit + 1]).unwrap_err();

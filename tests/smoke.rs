@@ -21,6 +21,7 @@
 #[path = "common/offline.rs"]
 mod offline;
 
+use dfe_transform_vrl::config::{Config, ENV_PREFIX};
 use offline::binary;
 
 #[test]
@@ -360,76 +361,79 @@ fn binary_helper_switches_telemetry_off() {
     );
 }
 
+/// The chart library renders only the contract version its own scalo release writes.
 #[test]
-fn example_config_yaml_parses_as_yaml() {
-    // The example config users will copy MUST at minimum be valid YAML.
-    // Most of it is intentionally commented out (users uncomment + fill in),
-    // so we can't run config-check against it -- but a YAML syntax check
-    // catches the most likely regression: someone breaks the example while
-    // editing it.
-    let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.yaml");
+fn the_chart_library_is_the_locked_scalo_version() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ci = scalo::yaml::from_path::<serde_json::Value>(
+        &root.join(".hyperi-ci.yaml"),
+        scalo::yaml::Profile::Config,
+    )
+    .unwrap();
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    let locked = lock
+        .split_once("name = \"scalo\"\nversion = \"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .expect("Cargo.lock holds scalo")
+        .0;
 
-    scalo::yaml::from_path::<serde_json::Value>(&example, scalo::yaml::Profile::Config)
-        .unwrap_or_else(|e| panic!("config.example.yaml is not valid YAML: {e}"));
+    assert_eq!(ci["release"]["helm"]["library"].as_str(), Some(locked));
 }
 
-/// GH issue #11 regression: the wrapper used to construct a SECOND
-/// `MetricsManager` that tried to bind the same `:9090` as scalo's
-/// auto-started one, causing every startup to fail with EADDRINUSE.
-/// Spawn the actual binary, give it time to clear the metrics-server
-/// bind path, and assert it doesn't die with that error before we
-/// terminate it. Uses minimal.yaml whose `transforms.dir` doesn't
-/// exist on disk. The wrapper crashes downstream on Kafka connect or
-/// transforms-load -- but the metrics server step happens *before*
-/// either, so EADDRINUSE would surface here.
+/// `text` with the first commented-out block headed `key:` turned on.
+fn uncomment(text: &str, key: &str) -> String {
+    let start = text
+        .find(&format!("\n# {key}:\n"))
+        .unwrap_or_else(|| panic!("no commented-out `{key}` block"));
+    let (before, rest) = text.split_at(start + 1);
+    let (block, after) = rest.split_at(rest.find("\n\n").unwrap_or(rest.len()));
+    let block: Vec<&str> = block
+        .lines()
+        .map(|line| line.strip_prefix("# ").unwrap_or(line))
+        .collect();
+    format!("{before}{}{after}", block.join("\n"))
+}
+
+/// The example with its blocks uncommented and the README's smallest config hold
+/// no unknown key, and `config-check` accepts both.
 #[test]
-fn service_startup_does_not_crash_with_eaddrinuse() {
-    use std::io::Read;
-    use std::time::{Duration, Instant};
+fn the_documented_configs_pass_config_check() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
 
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/configs/minimal.yaml");
-    assert!(fixture.exists(), "fixture missing");
-
-    // A free port, so the health and metrics server can't clash on the host.
-    let mut child = binary()
-        .arg("--config")
-        .arg(&fixture)
-        .arg("run")
-        .env("METRICS_ADDR", "127.0.0.1:0")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("failed to spawn binary");
-
-    // Give the wrapper ~2s to run all startup steps (health bind, metrics
-    // bind, VRL compile, kafka init begin). EADDRINUSE shows up well
-    // before then.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if let Ok(Some(_)) = child.try_wait() {
-            // Process exited before 2s -- collect stderr and assert it
-            // wasn't EADDRINUSE.
-            let mut stderr = String::new();
-            if let Some(mut s) = child.stderr.take() {
-                let _ = s.read_to_string(&mut stderr);
-            }
-            assert!(
-                !stderr.contains("Address already in use"),
-                "GH#11 regressed: wrapper crashed with EADDRINUSE on startup.\nstderr:\n{stderr}"
-            );
-            // Any other early exit is fine for this test's scope -- minimal.yaml
-            // fails on transforms-load (`/etc/dfe-transform-vrl/transforms`
-            // doesn't exist) which we accept.
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    let mut example = read("config.example.yaml");
+    for key in ["source", "sink", "transforms", "dlq", "vrl"] {
+        example = uncomment(&example, key);
     }
+    let readme = read("README.md");
+    let smallest = readme
+        .split_once("The smallest config")
+        .and_then(|(_, rest)| rest.split_once("```yaml\n"))
+        .and_then(|(_, rest)| rest.split_once("\n```"))
+        .expect("the README's quick start has a yaml block")
+        .0;
 
-    // Still running after 2s -- startup succeeded past the metrics bind.
-    // Terminate cleanly.
-    let _ = child.kill();
-    let _ = child.wait();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    let path = path.to_str().unwrap();
+    for (name, text) in [
+        ("config.example.yaml", example.as_str()),
+        ("README.md", smallest),
+    ] {
+        std::fs::write(path, text).unwrap();
+        scalo::config::load_typed_strict::<Config>(path, ENV_PREFIX)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+
+        let output = binary()
+            .args(["--config", path, "config-check"])
+            .output()
+            .expect("failed to execute binary");
+        assert!(
+            output.status.success(),
+            "{name}: config-check should exit 0\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 /// The committed Dockerfile is `emit-dockerfile` output, byte for byte, so a

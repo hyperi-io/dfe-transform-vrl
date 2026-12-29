@@ -41,7 +41,7 @@ pub fn record(v: Value) -> Value {
 
 /// What a program gives for a record, its error text included.
 pub fn outcome(program: &Program, v: &Value) -> Result<Value, String> {
-    run_vrl(program, &mut record(v.clone())).map_err(|e| e.to_string())
+    run(program, v).0
 }
 
 /// What a program gives for a record, and the record it leaves.
@@ -110,7 +110,8 @@ pub fn compare(source: &str, inputs: impl IntoIterator<Item = Value>) -> Tally {
         let want = run(&reference, &v);
         let got = run(&ours, &v);
         let same = want == got;
-        tally.filled += usize::from(want.0.as_ref().is_ok_and(|given| !is_empty(given)));
+        let holds = want.0.as_ref().is_ok_and(|given| !is_empty(given));
+        tally.filled += usize::from(holds && !is_error(&want.0));
         match (is_error(&want.0), same) {
             (false, true) => tally.values += 1,
             (true, true) => tally.errors += 1,

@@ -10,13 +10,13 @@ cargo nextest run --lib
 
 The integration tests in `tests/` run without a broker: VRL compilation, transforms, config, enrichment, the filebeat cases, the direct transport on local ports, and the pipeline over scalo's in-memory transport.
 
-The core tier is every test that is not `#[ignore]`: unit, integration, smoke, and the e2e tests that use a broker container scalo starts (`filebeat_kafka`, `held_acks`, `kafka_tls`). PR and push runs use it, and so does `hyperi-ci check`.
+The core tier is every test that is not `#[ignore]`: unit, integration, smoke, and the e2e tests that use a broker container scalo starts (`filebeat_kafka`, `held_acks`, `kafka_tls` and the dead-letter tests in `kafka`). PR and push runs use it, and so does `hyperi-ci check`.
 
 ```bash
 cargo nextest run --all-features
 ```
 
-The full tier adds the `#[ignore]` e2e tests. `kafka`, `cli_service` and `container_hygiene` prefer a live broker when `KAFKA_BROKERS` answers, else the run's shared container, and `connectivity` checks a live broker only and skips when none answers. A release runs the full tier (`test.full.required_for_release`), and so does the nightly CI run.
+The full tier adds the `#[ignore]` e2e tests. Those in `kafka`, `cli_service` and `container_hygiene` prefer a live broker when `KAFKA_BROKERS` answers, else the run's shared container, and `connectivity` checks a live broker only and skips when none answers. A release runs the full tier (`test.full.required_for_release`), and so does the nightly CI run.
 
 ```bash
 cargo nextest run --all-features --run-ignored all --ignore-default-filter

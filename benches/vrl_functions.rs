@@ -104,6 +104,8 @@ fn record(v: &str) -> Value {
 
 fn bench(c: &mut Criterion, name: &str, program: &Program, v: &str) {
     let mut event = record(v);
+    // A program that fails would otherwise be timed as if it ran.
+    run_vrl(program, &mut event).unwrap_or_else(|e| panic!("{name}: {e}"));
     c.bench_function(name, |b| {
         b.iter(|| run_vrl(black_box(program), black_box(&mut event)));
     });

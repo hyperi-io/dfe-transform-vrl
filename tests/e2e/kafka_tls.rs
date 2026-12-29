@@ -32,6 +32,9 @@ const ROUND_TRIP_WITHIN: Duration = Duration::from_secs(90);
 /// Retries of a `Backpressured` send, each bounded by the sink's message timeout.
 const SEND_WITHIN: Duration = Duration::from_secs(60);
 
+/// How long a consumer that trusts the wrong CA is watched for a record.
+const REFUSED_WITHIN: Duration = Duration::from_secs(20);
+
 /// The endpoints as a deployment's config writes them, with no CA file named.
 fn endpoints(broker: &TlsBroker, topic: &str) -> (SourceConfig, SinkConfig) {
     let sasl = SaslConfig {
@@ -112,12 +115,65 @@ async fn round_trip(broker: &TlsBroker, topic: &str) -> Result<(), String> {
     ))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_kafka_clients_trust_the_ca_ssl_cert_file_names() {
+/// Under a CA that did not sign the broker, neither the producer nor the
+/// consumer this service builds can use `topic`, which holds a record.
+async fn refused(broker: &TlsBroker, topic: &str) -> Result<(), String> {
+    let (source, sink) = endpoints(broker, topic);
+    if let Ok(producer) = KafkaTransport::sender(&build_producer_config(&sink, "tls")).await {
+        let sent = producer.send(topic, Bytes::from_static(b"{}")).await;
+        let _ = producer.close().await;
+        if matches!(sent, SendResult::Ok) {
+            return Err("the producer delivered".to_string());
+        }
+    }
+    let Ok(consumer) = KafkaTransport::receiver(&build_consumer_config(&source)).await else {
+        return Ok(());
+    };
+    let deadline = Instant::now() + REFUSED_WITHIN;
+    while Instant::now() < deadline {
+        match consumer.recv(10).await {
+            Ok(batch) if !batch.records.is_empty() => {
+                return Err("the consumer read a record".to_string());
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = consumer.close().await;
+    Ok(())
+}
+
+/// Run `test` with the bundle at `path` as the trust store, on a runtime built
+/// after the variables are set and gone before they are restored.
+fn under_bundle<T>(path: &str, floor: &str, test: impl Future<Output = T>) -> T {
+    temp_env::with_vars(
+        [
+            ("SSL_CERT_FILE", Some(path)),
+            ("SSL_CERT_DIR", None),
+            ("OPENSSL_CONF", Some(floor)),
+        ],
+        || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(test)
+        },
+    )
+}
+
+#[test]
+fn the_kafka_clients_trust_the_ca_ssl_cert_file_names() {
     if !require_docker() {
         return;
     }
-    let broker = match TlsBroker::start(&SUITE, "kafka-tls-ssl-cert-file").await {
+    // One thread, so no other reads the environment while it changes.
+    let starter = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let broker = match starter.block_on(TlsBroker::start(&SUITE, "kafka-tls-ssl-cert-file")) {
         Ok(broker) => broker,
         Err(e) => {
             skip_or_fail(&format!("the TLS broker would not start ({e})"));
@@ -132,26 +188,17 @@ async fn the_kafka_clients_trust_the_ca_ssl_cert_file_names() {
         .join("openssl.cnf")
         .to_string_lossy()
         .into_owned();
-    let mut failures = Vec::new();
-    for (bundle, trusted) in [("ca.crt", true), ("rogue-ca.crt", false)] {
-        let path = broker.pki.file(bundle);
-        let topic = format!("vrl-tls-{}", bundle.replace('.', "-"));
-        let outcome = temp_env::async_with_vars(
-            [
-                ("SSL_CERT_FILE", Some(path.as_str())),
-                ("SSL_CERT_DIR", None),
-                ("OPENSSL_CONF", Some(floor.as_str())),
-            ],
-            Box::pin(round_trip(&broker, &topic)),
-        )
-        .await;
-        match (trusted, outcome) {
-            (true, Ok(())) | (false, Err(_)) => {}
-            (true, Err(why)) => failures.push(format!("SSL_CERT_FILE={bundle}: {why}")),
-            (false, Ok(())) => failures.push(format!(
-                "SSL_CERT_FILE={bundle}: a bundle holding another CA was trusted"
-            )),
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let topic = "vrl-tls";
+    under_bundle(
+        &broker.pki.file("ca.crt"),
+        &floor,
+        round_trip(&broker, topic),
+    )
+    .expect("the CA that signed the broker is trusted");
+    under_bundle(
+        &broker.pki.file("rogue-ca.crt"),
+        &floor,
+        refused(&broker, topic),
+    )
+    .expect("a bundle holding another CA is refused");
 }

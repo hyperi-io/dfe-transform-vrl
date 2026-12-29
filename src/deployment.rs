@@ -357,13 +357,17 @@ mod tests {
     /// senders decide how much lands there, so the path has a size limit.
     #[test]
     fn the_file_dlq_has_somewhere_to_write() {
+        use scalo::deployment::test_support::memory_quantity_bytes;
+
         let c = contract();
         let dir = crate::config::Config::default().dlq.file.path;
         assert!(c.security.read_only_root_filesystem);
         assert!(
-            c.writable_paths
-                .iter()
-                .any(|w| w.when.is_none() && dir.starts_with(&w.path) && !w.size_limit.is_empty()),
+            c.writable_paths.iter().any(|w| {
+                w.when.is_none()
+                    && dir.starts_with(&w.path)
+                    && memory_quantity_bytes(&w.size_limit).is_some()
+            }),
             "no bounded writable path covers {}: {:?}",
             dir.display(),
             c.writable_paths

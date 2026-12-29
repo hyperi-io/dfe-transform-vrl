@@ -236,7 +236,7 @@ The dead-letter queue, which [Dead letters](../internals.md#dead-letters) explai
 | `dlq.max_queued_bytes` | `67108864` (64 MiB) |
 | `dlq.batch_size` | `256` |
 | `dlq.flush_interval_ms` | `100` |
-| `dlq.max_payload_bytes` | `524288` (512 KiB) |
+| `dlq.max_payload_bytes` | - (only the Kafka copy is cut, to 512 KiB) |
 | `dlq.file.enabled` | `true` |
 | `dlq.file.path` | `/var/spool/scalo/dlq` |
 | `dlq.file.rotation` | `hourly` |
@@ -244,7 +244,7 @@ The dead-letter queue, which [Dead letters](../internals.md#dead-letters) explai
 | `dlq.file.compress_rotated.codec` | `gzip` |
 | `dlq.file.max_bytes` | - (an eighth of `dlq.file.max_total_bytes`) |
 | `dlq.file.max_files` | - |
-| `dlq.file.max_total_bytes` | - (1 GiB) |
+| `dlq.file.max_total_bytes` | - (1 GiB, or twice `dlq.file.max_bytes` if larger) |
 | `dlq.file.naming` | `stamped` |
 | `dlq.file.durable` | `false` |
 | `dlq.file.file_mode`, `dlq.file.dir_mode` | - |

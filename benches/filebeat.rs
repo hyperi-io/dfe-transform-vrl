@@ -77,6 +77,10 @@ fn pipeline() -> Program {
 }
 
 fn run_all(c: &mut Criterion, name: &str, program: &Program, events: &[Value]) {
+    // A program that fails would otherwise be timed as if it ran.
+    for event in events {
+        run_vrl(program, &mut event.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
     c.bench_function(name, |b| {
         b.iter(|| {
             for event in events {

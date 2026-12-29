@@ -15,6 +15,7 @@
 //!
 //! Run explicitly: `TEST_MODE=docker cargo nextest run -- --ignored`
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -117,6 +118,40 @@ async fn read_topic(
     }
     let _ = verifier.close().await;
     payloads
+}
+
+/// Read `topic` from the start until `done` holds of what arrived or
+/// [`ROUND_TRIP_TIMEOUT`] passes, then once more so a record past it shows.
+async fn read_until(
+    kf: &KafkaTestConfig,
+    topic: &str,
+    done: impl Fn(&[Bytes]) -> bool,
+) -> Vec<Bytes> {
+    let verify_config =
+        consumer_kafka_config(kf, &[topic.to_string()], &common::test_topic("verify-cg"));
+    let verifier = KafkaTransport::new(&verify_config).await.unwrap();
+    let mut payloads = Vec::new();
+    let deadline = Instant::now() + ROUND_TRIP_TIMEOUT;
+    let mut last = false;
+    while !last && Instant::now() < deadline {
+        last = done(&payloads);
+        if let Ok(Ok(batch)) =
+            tokio::time::timeout(Duration::from_secs(5), verifier.recv(1_000)).await
+        {
+            payloads.extend(batch.records.into_iter().map(|r| r.payload));
+        }
+    }
+    let _ = verifier.close().await;
+    payloads
+}
+
+/// The dead letters among `records` for `source`.
+fn dead_from(records: &[Bytes], source: &str) -> Vec<scalo::dlq::DlqEntry> {
+    records
+        .iter()
+        .map(|record| serde_json::from_slice::<scalo::dlq::DlqEntry>(record).unwrap())
+        .filter(|entry| entry.destination.as_deref() == Some(source))
+        .collect()
 }
 
 /// Seed `inputs` onto a fresh source topic, run the pipeline over it with the
@@ -305,8 +340,15 @@ struct DlqRun {
 }
 
 impl DlqRun {
-    /// Seed `inputs`, then start the transform over them.
-    async fn start(kf: &KafkaTestConfig, name: &str, inputs: &[&str], config: &Config) -> Self {
+    /// Seed `inputs`, then start the transform over them. `sink_limit` is the
+    /// broker's container and the largest batch the sink topic takes.
+    async fn start(
+        kf: &KafkaTestConfig,
+        name: &str,
+        inputs: &[&str],
+        config: &Config,
+        sink_limit: Option<(&str, usize)>,
+    ) -> Self {
         let source = common::test_topic(&format!("{name}-src"));
         let sink = common::test_topic(&format!("{name}-sink"));
         let group = common::test_topic(&format!("{name}-cg"));
@@ -317,6 +359,9 @@ impl DlqRun {
             .create_topics(&[(&source, 1, 1), (&sink, 1, 1)])
             .await
             .unwrap();
+        if let Some((container, bytes)) = sink_limit {
+            limit_batches(container, &sink, bytes);
+        }
         let producer = KafkaTransport::new(&producer_kafka_config(kf, &source))
             .await
             .unwrap();
@@ -419,6 +464,8 @@ async fn a_record_that_fails_its_transform_is_dead_lettered_and_its_offset_commi
     let vrl_error = r#"{"n":"x"}"#;
     let not_json = "{oops";
     let abort = r#"{"drop":true}"#;
+    // Past what Kafka is given of a dead letter.
+    let long = "{".repeat(600 * 1024);
     // Created up front, as a deployment does, so the first write is not refused.
     KafkaAdmin::new(&consumer_kafka_config(
         kf,
@@ -433,54 +480,71 @@ async fn a_record_that_fails_its_transform_is_dead_lettered_and_its_offset_commi
     let run = DlqRun::start(
         kf,
         "dlq-reasons",
-        &[good, vrl_error, not_json, abort],
+        &[good, vrl_error, not_json, abort, &long],
         &config,
+        None,
     )
     .await;
 
-    run.wait_committed(4).await;
+    run.wait_committed(5).await;
     // Other tests share the broker and the topic, so only this source's entries count.
-    let entries: Vec<scalo::dlq::DlqEntry> =
-        read_topic(kf, DLQ_TOPIC, 100, Duration::from_secs(10))
-            .await
-            .iter()
-            .map(|record| serde_json::from_slice(record).unwrap())
-            .filter(|entry: &scalo::dlq::DlqEntry| {
-                entry.destination.as_deref() == Some(run.source.as_str())
-            })
-            .collect();
-    let mut held: Vec<(String, &str)> = entries
-        .iter()
-        .map(|e| {
-            let payload = String::from_utf8_lossy(&e.payload).into_owned();
-            (payload, e.reason.as_str())
-        })
-        .collect();
-    held.sort_unstable();
-    held.dedup();
-    let mut want = [
+    let want = [
         (vrl_error, "VRL runtime error"),
         (not_json, "payload is not JSON"),
     ];
-    want.sort_unstable();
-    assert_eq!(
-        held.len(),
-        want.len(),
+    let records = read_until(kf, DLQ_TOPIC, |records| {
+        let held = dead_from(records, &run.source);
+        want.iter()
+            .all(|(input, _)| held.iter().any(|e| e.payload == input.as_bytes()))
+            && held.iter().any(|e| e.truncated)
+    })
+    .await;
+    let (cut, whole): (Vec<_>, Vec<_>) = dead_from(&records, &run.source)
+        .into_iter()
+        .partition(|entry| entry.truncated);
+    // Delivery is at least once, so an entry can be there twice.
+    let held: BTreeSet<(&[u8], &str)> = whole
+        .iter()
+        .map(|e| (e.payload.as_slice(), e.reason.as_str()))
+        .collect();
+    for (input, why) in want {
+        assert!(
+            held.iter()
+                .any(|(payload, reason)| *payload == input.as_bytes() && reason.contains(why)),
+            "{input} is not dead-lettered with {why}: {held:?}"
+        );
+    }
+    assert!(
+        held.iter()
+            .all(|(payload, _)| want.iter().any(|(input, _)| *payload == input.as_bytes())),
         "the abort is no dead letter: {held:?}"
     );
-    for ((payload, reason), (input, why)) in held.iter().zip(want) {
-        assert_eq!(
-            payload, input,
-            "the dead letter is the record as it arrived"
-        );
-        assert!(reason.contains(why), "{input}: {reason}");
+    assert!(
+        !cut.is_empty(),
+        "the topic holds no copy of the long record"
+    );
+    for entry in &cut {
+        assert_eq!(entry.original_bytes, Some(long.len()));
+        assert!(entry.payload.len() < long.len());
+        assert!(long.as_bytes().starts_with(&entry.payload));
     }
 
-    let delivered = read_topic(kf, &run.sink, 2, Duration::from_secs(10)).await;
-    assert_eq!(delivered, [Bytes::from_static(br#"{"n":1}"#)]);
+    let delivered: BTreeSet<Bytes> = read_until(kf, &run.sink, |records| !records.is_empty())
+        .await
+        .into_iter()
+        .collect();
+    assert_eq!(
+        delivered,
+        BTreeSet::from([Bytes::from_static(br#"{"n":1}"#)])
+    );
+    let filed = dlq_entries(dlq_dir.path());
     assert!(
-        dlq_entries(dlq_dir.path()).is_empty(),
-        "the topic took them, so the files stay empty"
+        !filed.is_empty()
+            && filed
+                .iter()
+                .all(|e| e.payload == long.as_bytes() && !e.truncated),
+        "the files hold the long record whole and nothing the topic took: {}",
+        filed.len()
     );
     run.stop().await;
 }
@@ -531,7 +595,7 @@ async fn a_dead_letter_the_topic_refuses_lands_in_the_files_before_its_offset_is
     let dlq_dir = root.path().join("dlq");
     let mut config = dlq_deployment(kf, &dlq_dir);
     config.dlq.kafka.common_topic = Some(topic);
-    let mut run = DlqRun::start(kf, "dlq-refusing", &["{first"], &config).await;
+    let mut run = DlqRun::start(kf, "dlq-refusing", &["{first"], &config, None).await;
     run.wait_committed(1).await;
     let entries = dlq_entries(&dlq_dir);
     assert!(
@@ -590,36 +654,54 @@ async fn a_record_the_sink_topic_refuses_is_dead_lettered_and_its_neighbours_del
     let mut config = dlq_deployment(kf, dlq_dir.path());
     config.dlq.kafka.common_topic = Some(dead.clone());
 
-    let mut run = DlqRun::start(kf, "sink-refusing", &[], &config).await;
-    limit_batches(env.container_name().unwrap(), &run.sink, 64 * 1024);
     // Hex of hashes, so compression can't bring it back under the limit.
     let pad: String = (0..12_500u64)
         .map(|i| format!("{:016x}", hash_of(i)))
         .collect();
-    for n in 0..20 {
-        let record = if n == 7 {
-            format!(r#"{{"n":"{n}","pad":"{pad}"}}"#)
-        } else {
-            format!(r#"{{"n":"{n}"}}"#)
-        };
-        run.seed(&record).await;
-    }
+    let records: Vec<String> = (0..20)
+        .map(|n| {
+            if n == 7 {
+                format!(r#"{{"n":"{n}","pad":"{pad}"}}"#)
+            } else {
+                format!(r#"{{"n":"{n}"}}"#)
+            }
+        })
+        .collect();
+    // Seeded before the transform reads, so the refused record shares a block.
+    let inputs: Vec<&str> = records.iter().map(String::as_str).collect();
+    let run = DlqRun::start(
+        kf,
+        "sink-refusing",
+        &inputs,
+        &config,
+        Some((env.container_name().unwrap(), 64 * 1024)),
+    )
+    .await;
 
     run.wait_committed(20).await;
-    let entries = read_topic(kf, &dead, 2, Duration::from_secs(10)).await;
-    assert_eq!(entries.len(), 1, "only the refused record is a dead letter");
-    let entry: scalo::dlq::DlqEntry = serde_json::from_slice(&entries[0]).unwrap();
-    assert!(entry.payload.starts_with(br#"{"n":7,"#), "{entry:?}");
-    // A record sent beside the refused one can arrive twice.
-    let delivered: std::collections::BTreeSet<Bytes> =
-        read_topic(kf, &run.sink, 100, Duration::from_secs(10))
-            .await
-            .into_iter()
-            .collect();
-    let want = (0..20)
+    let entries = read_until(kf, &dead, |records| !records.is_empty()).await;
+    assert!(!entries.is_empty(), "the refused record is no dead letter");
+    for entry in &entries {
+        let entry: scalo::dlq::DlqEntry = serde_json::from_slice(entry).unwrap();
+        assert!(
+            entry.payload.starts_with(br#"{"n":7,"#),
+            "{}: {}",
+            entry.reason,
+            entry.payload[..entry.payload.len().min(80)].escape_ascii()
+        );
+        assert_eq!(entry.reason, "the sink transport dead-lettered the record");
+    }
+    let want: BTreeSet<Bytes> = (0..20)
         .filter(|n| *n != 7)
         .map(|n| Bytes::from(format!(r#"{{"n":{n}}}"#)))
         .collect();
+    // A record sent beside the refused one can arrive twice.
+    let delivered: BTreeSet<Bytes> = read_until(kf, &run.sink, |records| {
+        want.iter().all(|w| records.contains(w))
+    })
+    .await
+    .into_iter()
+    .collect();
     assert_eq!(delivered, want);
     run.stop().await;
 }

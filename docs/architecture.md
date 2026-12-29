@@ -79,8 +79,9 @@ flowchart TB
     upstream -->|records| APP
     dlq("<b>Dead letters</b><br/><span>Kafka topic or files</span>")
     APP -->|out-batch| downstream
-    APP -->|failed records| dlq
-  class upstream,downstream,dlq bus
+    APP -.->|failed records| dlq
+  class upstream,downstream bus
+  class dlq error
   class engine,compiler,pool,process,produce part
     %% merrow:begin
     classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A

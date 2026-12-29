@@ -439,6 +439,23 @@ impl Drop for Running {
 /// `transforms:` section and the downstream at `sink`, and wait until its
 /// pipeline is ready.
 async fn start_binary(dir: &std::path::Path, transforms: &str, sink: &str) -> (Running, String) {
+    // Another process can take the port between the probe and the bind.
+    for _ in 0..2 {
+        if let Some(started) = try_start_binary(dir, transforms, sink).await {
+            return started;
+        }
+    }
+    try_start_binary(dir, transforms, sink)
+        .await
+        .expect("three ports in a row were taken")
+}
+
+/// [`start_binary`] on one port, or `None` when that port was taken.
+async fn try_start_binary(
+    dir: &std::path::Path,
+    transforms: &str,
+    sink: &str,
+) -> Option<(Running, String)> {
     let port = ports::free_port();
     let config = dir.join("config.yaml");
     std::fs::write(
@@ -483,9 +500,17 @@ async fn start_binary(dir: &std::path::Path, transforms: &str, sink: &str) -> (R
     let deadline = Instant::now() + fb::PIPELINE_READY_TIMEOUT;
     while Instant::now() < deadline {
         if running.stderr.lock().unwrap().contains("pipeline ready") {
-            return (running, format!("http://127.0.0.1:{port}"));
+            return Some((running, format!("http://127.0.0.1:{port}")));
         }
         if let Ok(Some(status)) = running.child.try_wait() {
+            if running
+                .stderr
+                .lock()
+                .unwrap()
+                .contains("Address already in use")
+            {
+                return None;
+            }
             panic!(
                 "the binary exited before its pipeline was ready: {status}\n{}",
                 running.stderr.lock().unwrap()
@@ -494,7 +519,8 @@ async fn start_binary(dir: &std::path::Path, transforms: &str, sink: &str) -> (R
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!(
-        "the pipeline was not ready within 300s\n{}",
+        "the pipeline was not ready within {:?}\n{}",
+        fb::PIPELINE_READY_TIMEOUT,
         running.stderr.lock().unwrap()
     );
 }
@@ -605,6 +631,51 @@ async fn a_record_that_panics_vrl_leaves_the_binary_running() {
         assert_eq!(
             record["id"], "next",
             "{case}: the first record out must be the one after the panic: {record}"
+        );
+
+        // With nowhere to put a dead letter, its sender is not told it is safe.
+        let dlq = dir.path().join("dlq");
+        std::fs::remove_dir_all(&dlq).unwrap();
+        std::fs::write(&dlq, b"a file, so no dead letter can be written").unwrap();
+        let pusher = GrpcTransport::new(&GrpcConfig::client(&endpoint))
+            .await
+            .expect("push client");
+        let refused = pusher.send("in", Bytes::from_static(b"{lost")).await;
+        drop(pusher);
+        assert!(!matches!(refused, SendResult::Ok), "{case}: {refused:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_limit_scale_reaches_a_record_pushed_at_the_binary() {
+    // Past the 750,000 values a record may hold at a scale of 1.
+    let record = format!(r#"{{"v":[{}0]}}"#, "0,".repeat(750_000));
+    for (scale, delivered) in [(1, 0), (2, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("vrl")).unwrap();
+        // `chunks` takes 1 MiB at a scale of 1, and this text is longer.
+        let program = ".seen = length(chunks(encode_json(.v), chunk_size: 1048576))\n";
+        std::fs::write(dir.path().join("vrl/100_mark.vrl"), program).unwrap();
+        let (loader_endpoint, loader) = start_listener(false).await;
+        let transforms = format!("transforms:\n  dir: \"./vrl\"\nvrl:\n  limit_scale: {scale}\n");
+        let (_running, endpoint) = start_binary(dir.path(), &transforms, &loader_endpoint).await;
+        let pusher = GrpcTransport::new(&GrpcConfig::client(&endpoint))
+            .await
+            .expect("push client");
+
+        let answer = pusher.send("in", Bytes::from(record.clone())).await;
+        drop(pusher);
+        assert!(
+            matches!(answer, SendResult::Ok),
+            "scale {scale}: {answer:?}"
+        );
+        let (received, _) = take_from(&loader, delivered, Duration::from_secs(30)).await;
+
+        assert_eq!(received.len(), delivered, "scale {scale}");
+        assert_eq!(
+            dlq_entries(&dir.path().join("dlq")).len(),
+            1 - delivered,
+            "scale {scale}"
         );
     }
 }

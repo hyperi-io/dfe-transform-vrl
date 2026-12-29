@@ -19,7 +19,6 @@ cargo-fuzz = true
 dfe-transform-vrl = { path = ".." }
 libfuzzer-sys = ">=0.4.13, <0.5"
 # The bodies call these through the crate's own signatures, same ranges as the crate.
-bytes = ">=1.12.2, <2"
 tempfile = ">=3.27.0, <4"
 # The stdlib functions the grippo bodies compare against, with the crate's own feature set.
 vrl = { version = ">=0.40.0, <0.41", default-features = false, features = [

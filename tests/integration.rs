@@ -28,57 +28,45 @@
 //!
 //! One binary links once.
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/config.rs"]
 mod config;
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/enrichment.rs"]
 mod enrichment;
 
 // Shared with the e2e binary, which grades the same cases through a real
 // broker. Declared here rather than under `common/mod.rs` so the integration
 // binary does not pull in the container helpers it never uses.
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "common/filebeat.rs"]
 mod filebeat_cases;
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/enrichment_contract.rs"]
 mod enrichment_contract;
 
 // Only the MMDB contract tests use it, and those are feature-gated.
 #[cfg(feature = "enrichment-mmdb")]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/mmdb_fixture.rs"]
 mod mmdb_fixture;
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/filebeat_pipeline.rs"]
 mod filebeat_pipeline;
 
 // Also brings in tests/common/grippo_compare.rs, so neither is loaded twice.
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "../fuzz/fuzz_targets/bodies.rs"]
 mod fuzz_bodies;
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/grippo_equivalence.rs"]
 mod grippo_equivalence;
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/bounded_functions.rs"]
 mod bounded_functions;
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/vrl_edge_cases.rs"]
 mod vrl_edge_cases;
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/vrl_realworld.rs"]
 mod vrl_realworld;
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/vrl_transforms.rs"]
 mod vrl_transforms;
 
@@ -86,15 +74,12 @@ mod vrl_transforms;
 // default set is compiled away by hyperi-ci's `features: default`, which
 // deletes these pipeline tests from every CI run rather than failing.
 // MemoryTransport arrives as a dev-dependency so the module always builds.
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/pipeline_memory.rs"]
 mod pipeline_memory;
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/fuzz_seeds.rs"]
 mod fuzz_seeds;
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/vrl_deep.rs"]
 mod vrl_deep;
 
@@ -103,7 +88,6 @@ mod vrl_deep;
 mod batch;
 
 // The file DLQ's entries, shared with the e2e binary.
-#[allow(clippy::unwrap_used)]
 #[path = "common/dlq.rs"]
 mod dlq;
 
@@ -113,11 +97,9 @@ mod dlq;
 mod offline;
 
 // Host ports below 10240 for the listeners the direct-transport tests start.
-#[allow(clippy::expect_used)]
 #[path = "common/ports.rs"]
 mod ports;
 
 // The direct transport: a Push listener in, a gRPC sink out, no broker.
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "integration/direct_transport.rs"]
 mod direct_transport;

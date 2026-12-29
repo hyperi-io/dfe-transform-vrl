@@ -31,8 +31,8 @@ use vrl::path::{OwnedSegment, parse_value_path};
 use vrl::value::{KeyString, ObjectMap, Secrets, Value};
 
 use super::{
-    Call, FEW_NAMES, MAX_DEPTH, MAX_MOVED, MAX_NAMESPACES, Scale, bracket_depth, element_starts,
-    hash_fits, moved, name_work, names_fit, read_xml, too_deep, too_far_back, too_large,
+    Call, FEW_NAMES, MAX_DEPTH, MAX_MOVED, Scale, bracket_depth, element_starts, hash_fits, moved,
+    name_work, names_fit, namespaces_fit, read_xml, too_deep, too_far_back, too_large,
     too_many_objects, too_padded, values,
 };
 
@@ -161,19 +161,6 @@ fn shown_char(text: &str) -> Option<(char, &str)> {
         .find_map(|c| Some((c, text.strip_prefix(&format!("{c:?}"))?)))
 }
 
-/// What a program's filters need.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Checks {
-    /// Only the length of the line.
-    Nothing,
-    /// The text each filter receives.
-    Each,
-    /// The same, on a line short enough for `rubyhash`.
-    Hashes,
-    /// The same, on a line short enough for `keyvalue`.
-    Pairs,
-}
-
 impl Step {
     fn of<F: Display + Debug>(filter: &F) -> Self {
         let name = filter.to_string();
@@ -207,12 +194,12 @@ impl Step {
         }
     }
 
-    const fn checks(&self) -> Checks {
+    /// The longest text the filter takes, where that's shorter than the line.
+    const fn limit(&self, scale: Scale) -> Option<usize> {
         match self {
-            Self::Other => Checks::Nothing,
-            Self::KeyValue(_) | Self::SplitPairs => Checks::Pairs,
-            Self::RubyHash | Self::SplitHashes(_) => Checks::Hashes,
-            _ => Checks::Each,
+            Self::KeyValue(_) | Self::SplitPairs => Some(values::MAX_PAIR_TEXT.at(scale)),
+            Self::RubyHash | Self::SplitHashes(_) => Some(values::MAX_TREE_TEXT.at(scale)),
+            _ => None,
         }
     }
 }
@@ -223,7 +210,8 @@ pub(super) struct Rules {
     compiled: Vec<GrokRule>,
     /// One map a rule, by field name.
     steps: Vec<BTreeMap<String, Vec<Step>>>,
-    needed: Checks,
+    /// Whether any filter's text needs checking.
+    checked: bool,
 }
 
 impl From<Vec<GrokRule>> for Rules {
@@ -239,39 +227,33 @@ impl From<Vec<GrokRule>> for Rules {
                     .collect()
             })
             .collect();
-        let needed = steps
+        let checked = steps
             .iter()
             .flat_map(BTreeMap::values)
             .flatten()
-            .map(Step::checks)
-            .max()
-            .unwrap_or(Checks::Nothing);
+            .any(|step| !matches!(step, Step::Other));
         Self {
             compiled: rules,
             steps,
-            needed,
+            checked,
         }
     }
 }
 
 pub(super) fn groks(call: &Call, ctx: &mut Context) -> Resolved {
     let value = call.get(ctx, "value")?;
-    let Some(checked) = &call.rules else {
+    let Some(rules) = &call.rules else {
         return Err("parse_groks: the patterns can't be checked".into());
     };
-    let most = match checked.needed {
-        Checks::Pairs => values::MAX_PAIR_TEXT.at(call.scale),
-        Checks::Hashes => values::MAX_TREE_TEXT.at(call.scale),
-        _ => call.limit,
-    };
-    values::within(&value, most, call.name)?;
+    values::within(&value, call.limit, call.name)?;
     if let Some(parsed) = call.groks.as_ref().and_then(|groks| groks.parse(&value)) {
         return parsed;
     }
     let text = value.try_bytes_utf8_lossy()?;
-    let rules = match checked.needed {
-        Checks::Nothing => &checked.compiled[..],
-        _ => captures_fit(checked, &text, call.scale)?,
+    let rules = if rules.checked {
+        captures_fit(rules, &text, call.scale)?
+    } else {
+        &rules.compiled[..]
     };
     parse_grok(&text, rules)
         .map(|object| object.parsed)
@@ -311,7 +293,8 @@ fn captures_fit<'a>(
     Ok(&[])
 }
 
-/// Fail `captured` where the filter given it would nest or pad past a bound.
+/// Fail `captured` where it's too long for the filter given it, or the filter
+/// would nest or pad past a bound.
 /// Text its parser can't read fails the filter too.
 fn filter_fits(
     step: &Step,
@@ -319,6 +302,9 @@ fn filter_fits(
     added: &mut Added,
     scale: Scale,
 ) -> Result<(), ExpressionError> {
+    if let Some(most) = step.limit(scale) {
+        values::length_fits(captured.len(), most, "parse_groks")?;
+    }
     let parsed = match step {
         Step::Json => {
             values::fits(
@@ -359,7 +345,7 @@ fn filter_fits(
             }
         }
         Step::SplitHashes(split) => return hashes_fit(captured, split.as_ref()),
-        Step::SplitDocuments(split) => return documents_fit(captured, split.as_ref(), scale),
+        Step::SplitDocuments(split) => return documents_fit(captured, split.as_ref()),
         Step::SplitJson => {
             return values::fits(values::mark_units(captured), "parse_groks", scale);
         }
@@ -401,16 +387,15 @@ fn hashes_fit(text: &str, split: Option<&Split>) -> Result<(), ExpressionError> 
 }
 
 /// Fail where a part of `text` is a document past a bound, or all the parts
-/// together hold too many names or namespaces.
-fn documents_fit(text: &str, split: Option<&Split>, scale: Scale) -> Result<(), ExpressionError> {
-    if text.matches("xmlns").count() > MAX_NAMESPACES {
-        return Err(too_large("parse_groks", scale));
-    }
+/// together hold too many names. Text of up to [`FEW_NAMES`] bytes is too short
+/// to declare too many namespaces.
+fn documents_fit(text: &str, split: Option<&Split>) -> Result<(), ExpressionError> {
     let may_be_deep = element_starts(text) > MAX_DEPTH;
     if !may_be_deep && text.len() <= FEW_NAMES {
         return Ok(());
     }
     let Some(split) = split else {
+        namespaces_fit(text, "parse_groks")?;
         names_fit(name_work(text), "parse_groks")?;
         return if may_be_deep {
             Err(too_deep("parse_groks"))
@@ -720,42 +705,12 @@ fn marks(text: &str) -> usize {
     text.bytes().filter(|&b| b == b'=').count()
 }
 
-/// The most field and tag pairs `line` makes, where every tag and every field
-/// holds one `=`. The first space ends the tags unless it's escaped, so a line
-/// with a `\` counts the space that gives the most.
-fn most_pairs(line: &str) -> usize {
-    let (marks, is_plain) = (marks(line), !line.contains('\\'));
-    let (mut tags, mut most) = (0_usize, 0_usize);
-    for byte in line.bytes() {
-        match byte {
-            b'=' => tags += 1,
-            b' ' => {
-                most = most.max(tags.saturating_mul(marks - tags));
-                if is_plain {
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    most
-}
-
-/// The most bytes `line`'s metrics hold, each with a copy of the measurement and
-/// tags. Those end no later than the first space without a `\` ahead of it, and
-/// the fields start no earlier than the first space.
-fn metric_bytes(line: &str) -> usize {
-    let Some(first) = line.find(' ') else {
-        return 0;
-    };
-    let head = line
-        .match_indices(' ')
-        .map(|(at, _)| at)
-        .find(|&at| !line[..at].ends_with('\\'))
-        .unwrap_or(line.len());
-    marks(&line[first..])
-        .saturating_mul(head.saturating_add(METRIC_BYTES))
-        .saturating_add(line.len())
+/// `line`'s measurement and tags, and its fields. The parser rejects a tag that
+/// ends in a `\`, so the first space without one ahead of it ends the tags.
+fn split_fields(line: &str) -> Option<(&str, &str)> {
+    let mut spaces = line.match_indices(' ').map(|(at, _)| at);
+    let end = spaces.find(|&at| !line[..at].ends_with('\\'))?;
+    Some(line.split_at(end))
 }
 
 /// Fail line protocol that makes too many pairs, or metrics too large together.
@@ -765,8 +720,15 @@ fn lines_fit(value: &Value, scale: Scale) -> Result<(), ExpressionError> {
     };
     let (mut pairs, mut bytes) = (0_usize, 0_usize);
     for line in split_lines(&text).map(past_comments) {
-        pairs = pairs.saturating_add(most_pairs(line));
-        bytes = bytes.saturating_add(metric_bytes(line));
+        let Some((head, fields)) = split_fields(line) else {
+            continue;
+        };
+        // Each field has an `=`, and makes a metric with a copy of `head`.
+        let metrics = marks(fields);
+        pairs = pairs.saturating_add(marks(head).saturating_mul(metrics));
+        bytes = bytes
+            .saturating_add(metrics.saturating_mul(head.len().saturating_add(METRIC_BYTES)))
+            .saturating_add(line.len());
     }
     if pairs > MAX_PAIRS {
         return Err(format!("parse_influxdb: more than {MAX_PAIRS} field and tag pairs").into());

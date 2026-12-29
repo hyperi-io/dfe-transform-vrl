@@ -209,13 +209,9 @@ impl Default for Config {
 const DLQ_TOPIC: &str = "dfe_transform_dlq";
 
 /// scalo's DLQ defaults with one fixed topic, because its per-destination routing
-/// would name a `.dlq` topic after each source topic that nothing creates, and
-/// the payload cut to one size on every backend.
+/// would name a `.dlq` topic after each source topic that nothing creates.
 fn dlq_defaults() -> DlqConfig {
-    let mut dlq = DlqConfig {
-        max_payload_bytes: Some(scalo::dlq::DEFAULT_MAX_PAYLOAD_BYTES),
-        ..DlqConfig::default()
-    };
+    let mut dlq = DlqConfig::default();
     dlq.kafka.routing = DlqRouting::Common;
     dlq.kafka.common_topic = Some(DLQ_TOPIC.to_string());
     dlq
@@ -259,9 +255,29 @@ where
     D: Deserializer<'de>,
 {
     use serde::de::Error as _;
-    let mut merged = serde_json::to_value(dlq_defaults()).map_err(D::Error::custom)?;
+    let mut merged = dlq_slots().map_err(D::Error::custom)?;
     Overlay(&mut merged).deserialize(deserializer)?;
+    if merged["max_payload_bytes"] == UNSET
+        && let Some(fields) = merged.as_object_mut()
+    {
+        fields.remove("max_payload_bytes");
+    }
     serde_json::from_value(merged).map_err(D::Error::custom)
+}
+
+/// Holds the slot of a limit nobody set, which `null` would turn into one.
+const UNSET: &str = "unset";
+
+/// [`dlq_defaults`] with a slot for every key, including the one serde leaves
+/// out while unset.
+fn dlq_slots() -> serde_json::Result<Value> {
+    let mut slots = serde_json::to_value(dlq_defaults())?;
+    if let Some(fields) = slots.as_object_mut() {
+        fields
+            .entry("max_payload_bytes")
+            .or_insert_with(|| UNSET.into());
+    }
+    Ok(slots)
 }
 
 /// Writes the document being read over the value it holds, key by key.
@@ -787,10 +803,8 @@ impl Normalize for Config {
 }
 
 impl Config {
-    /// Register all config sections in the global config registry.
-    ///
-    /// Enables redacted config dump via `registry::dump_effective()` and
-    /// change notifications via `registry::on_change()`. Called after each load.
+    /// Register the `pipeline`, `source`, `sink`, `transforms` and `vrl` sections
+    /// for scalo's redacted config dump.
     pub fn register_sections(&self) {
         use scalo::config::registry;
         registry::register("pipeline", &self.pipeline);
@@ -879,6 +893,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_dead_letter_payload_limit_is_unset_unless_a_block_sets_it() {
+        for (yaml, want) in [
+            ("dlq:\n  enabled: true\n", None),
+            ("dlq:\n  max_payload_bytes: null\n", Some(usize::MAX)),
+            ("dlq:\n  max_payload_bytes: 100\n", Some(100)),
+        ] {
+            let config: Config =
+                scalo::yaml::from_str(yaml, "config.yaml", scalo::yaml::Profile::Config).unwrap();
+            assert_eq!(config.dlq.max_payload_bytes, want, "{yaml}");
+        }
+        assert_eq!(Config::default().dlq.max_payload_bytes, None);
+    }
+
     /// `compress_rotated` is read whole, so a level nobody set by default
     /// still lands.
     #[test]
@@ -897,7 +925,7 @@ mod tests {
     #[test]
     fn every_dlq_field_has_a_slot_in_the_defaults() {
         let schema = serde_json::to_value(schemars::schema_for!(DlqConfig)).unwrap();
-        let defaults = serde_json::to_value(dlq_defaults()).unwrap();
+        let defaults = dlq_slots().unwrap();
         for (section, held) in [
             (&schema, &defaults),
             (&schema["$defs"]["FileDlqConfig"], &defaults["file"]),
@@ -1705,7 +1733,7 @@ source:
         ] {
             for (name, value) in values.as_object().unwrap() {
                 let property = &schema["$defs"][definition]["properties"][name];
-                assert_eq!(&property["default"], value, "{definition}.{name}");
+                assert_eq!(property.get("default"), Some(value), "{definition}.{name}");
             }
         }
     }
