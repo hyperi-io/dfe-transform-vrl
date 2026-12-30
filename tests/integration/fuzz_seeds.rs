@@ -23,6 +23,19 @@ const TARGETS: &[(&str, Body)] = &[
     ("enrichment_load", bodies::enrichment_load),
 ];
 
+/// An input past a function's limit is one the two compared functions answer
+/// differently by design.
+#[test]
+fn a_comparing_target_skips_an_input_past_the_limit() {
+    let over: [(Body, usize); 2] = [
+        (bodies::grippo_csv, (1 << 20) + 1),
+        (bodies::grippo_kv, (128 << 10) + 1),
+    ];
+    for (body, len) in over {
+        body(&vec![b'a'; len]);
+    }
+}
+
 #[test]
 fn every_target_survives_its_seeds() {
     let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus");

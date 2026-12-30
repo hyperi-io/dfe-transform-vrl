@@ -19,7 +19,9 @@ use influxdb_line_protocol::split_lines;
 use vrl::compiler::function::{ArgumentList, Compiled, Example, FunctionCompileContext, Parameter};
 use vrl::compiler::state::{RuntimeState, TypeState};
 use vrl::compiler::value::VrlValueConvert;
-use vrl::compiler::{Context, Expression, ExpressionError, Function, Resolved, TargetValue};
+use vrl::compiler::{
+    Context, Expression, ExpressionError, Function, Resolved, TargetValue, TimeZone,
+};
 use vrl::datadog_grok::filters::array;
 use vrl::datadog_grok::filters::keyvalue::KeyValueFilter;
 use vrl::datadog_grok::parse_grok::parse_grok;
@@ -765,6 +767,15 @@ pub(super) fn rerun(
     values: impl IntoIterator<Item = (&'static str, Value)>,
     ctx: &mut Context,
 ) -> Resolved {
+    rerun_in(compiled, values, *ctx.timezone())
+}
+
+/// [`rerun`], in a time zone.
+pub(super) fn rerun_in(
+    compiled: &dyn Expression,
+    values: impl IntoIterator<Item = (&'static str, Value)>,
+    timezone: TimeZone,
+) -> Resolved {
     let values = values.into_iter().map(|(name, value)| (name.into(), value));
     let mut target = TargetValue {
         value: Value::Object(values.collect()),
@@ -772,7 +783,7 @@ pub(super) fn rerun(
         secrets: Secrets::default(),
     };
     let mut state = RuntimeState::default();
-    compiled.resolve(&mut Context::new(&mut target, &mut state, ctx.timezone()))
+    compiled.resolve(&mut Context::new(&mut target, &mut state, &timezone))
 }
 
 /// The expression `function` compiles for the arguments `source` gives it.

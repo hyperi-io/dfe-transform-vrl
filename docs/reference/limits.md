@@ -28,7 +28,7 @@ The JSON count starts at 1 and adds 8 for each object, 2 for each array and 1 fo
 
 ## Built values, nesting and work
 
-These fail when what they build would pass 32 MiB: `encode_json`, `encode_key_value`, `encode_logfmt`, `format_number`, `join`, `replace`, `replace_with`, `sieve` and `unnest`. `flatten` counts the keys it joins and `parse_influxdb` the measurement and tags once for each field. `parse_xml` counts the longer of `attr_prefix` and `text_key` once for each `<` and `=`. `parse_yaml` counts a document with an anchor and an alias, up to 32 MiB or 159 times its length, whichever is larger.
+These fail when what they build would pass 32 MiB: `encode_json`, `encode_key_value`, `encode_logfmt`, `format_number`, `join`, `redact`, `replace`, `replace_with`, `sieve` and `unnest`. `redact` counts every string it gives back, and what each pattern writes before the next runs. `flatten` counts the keys it joins and `parse_influxdb` the measurement and tags once for each field. `parse_xml` counts the longer of `attr_prefix` and `text_key` once for each `<` and `=`. `parse_yaml` counts a document with an anchor and an alias, up to 32 MiB or 159 times its length, whichever is larger.
 
 - `set`, `unflatten`, `parse_xml`, `parse_ruby_hash` and the grok filters nest at most 128 levels.
 - `set` and the keys a grok filter reads as paths add at most 100,000 elements ahead of the ones they set.

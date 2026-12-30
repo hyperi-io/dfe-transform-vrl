@@ -77,8 +77,17 @@ pub fn event_roundtrip(data: &[u8]) {
     }
 }
 
+/// The longest value the transform's `parse_csv` takes, past which it answers
+/// an error where the stdlib parses.
+const CSV_LIMIT: usize = 1 << 20;
+/// The same for `parse_key_value`.
+const KV_LIMIT: usize = 128 << 10;
+
 /// The grippo CSV swap against the stdlib `parse_csv`, on the bytes as given.
 pub fn grippo_csv(data: &[u8]) {
+    if data.len() > CSV_LIMIT {
+        return;
+    }
     for source in [r"parse_csv(.v)", r#"parse_csv(.v, delimiter: ";")"#] {
         assert_agrees(source, data);
     }
@@ -86,6 +95,9 @@ pub fn grippo_csv(data: &[u8]) {
 
 /// The grippo key-value swap against the stdlib `parse_key_value`.
 pub fn grippo_kv(data: &[u8]) {
+    if data.len() > KV_LIMIT {
+        return;
+    }
     for source in [
         r"parse_key_value(.v)",
         r#"parse_key_value(.v, key_value_delimiter: "=", field_delimiter: " ", accept_standalone_key: true, whitespace: "strict")"#,

@@ -103,7 +103,7 @@ pub fn contract() -> DeploymentContract {
                 "dlq",
                 scalo::dlq::FileDlqConfig::default().path.to_string_lossy(),
             )
-            .size_limit("1Gi"),
+            .size_limit("2Gi"),
         ],
         termination_grace_seconds: 45,
         resources: ResourcesContract {
@@ -354,19 +354,23 @@ mod tests {
 
     /// The file DLQ writes under a read-only root filesystem, so its directory
     /// needs an ungated writable path, or a pod with no broker won't start. The
-    /// senders decide how much lands there, so the path has a size limit.
+    /// senders decide how much lands there, so the path has a size limit, above
+    /// the files' own total for what a rotation holds for a moment.
     #[test]
     fn the_file_dlq_has_somewhere_to_write() {
         use scalo::deployment::test_support::memory_quantity_bytes;
 
         let c = contract();
-        let dir = crate::config::Config::default().dlq.file.path;
+        let file = crate::config::Config::default().dlq.file;
+        let total = file.to_writer_config().write.max_total_bytes;
+        let total = total.expect("the files have a total limit");
+        let dir = file.path;
         assert!(c.security.read_only_root_filesystem);
         assert!(
             c.writable_paths.iter().any(|w| {
                 w.when.is_none()
                     && dir.starts_with(&w.path)
-                    && memory_quantity_bytes(&w.size_limit).is_some()
+                    && memory_quantity_bytes(&w.size_limit).is_some_and(|limit| limit > total)
             }),
             "no bounded writable path covers {}: {:?}",
             dir.display(),
