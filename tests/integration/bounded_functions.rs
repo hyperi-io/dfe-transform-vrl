@@ -18,6 +18,7 @@ use vrl::compiler::state::RuntimeState;
 use vrl::compiler::{Context, TargetValue, TimeZone};
 use vrl::value::{ObjectMap, Secrets, Value};
 
+use crate::filebeat_cases as fb;
 use crate::fuzz_bodies::grippo_compare::{as_stdlib, compare, is_empty, record, stdlib, swapped};
 use crate::grippo_equivalence::Rng;
 
@@ -1187,7 +1188,54 @@ fn nested_array() -> Value {
 #[test]
 fn a_result_is_built_to_the_byte_bound_and_no_further() {
     let sized: Make = |n| text("b".repeat(n));
-    let cases: [(&str, usize, Make); 11] = [
+    // 1,000 matches in a value `n` bytes longer than them.
+    let few: Make = |n| text("b".repeat(1000) + &"a".repeat(n));
+    let cases: [(&str, usize, Make); 19] = [
+        (
+            r#".x = redact(string!(.v), filters: [r'b'], redactor: {"type": "text", "replacement": "cc"})"#,
+            BYTES - 2000,
+            few,
+        ),
+        // The second filter doubles what the first wrote.
+        (
+            r#".x = redact(string!(.v), filters: [r'b', r'c'], redactor: {"type": "text", "replacement": "cc"})"#,
+            BYTES - 4000,
+            few,
+        ),
+        (
+            r#".x = redact(string!(.v), filters: [{"type": "pattern", "patterns": ["b"]}], redactor: {"type": "text", "replacement": "cc"})"#,
+            BYTES - 2000,
+            few,
+        ),
+        // Every string in the value counts.
+        (
+            r#".x = redact!(.v, filters: [r'b'], redactor: {"type": "text", "replacement": "cc"})"#,
+            (BYTES - 4000) / 2,
+            |n| {
+                let one = text("b".repeat(1000) + &"a".repeat(n));
+                object([("a", one.clone()), ("b", Value::Array(vec![one]))])
+            },
+        ),
+        (
+            r#".x = redact(string!(.v), filters: [r'b'], redactor: {"type": "sha2", "variant": "SHA-512", "encoding": "base16"})"#,
+            BYTES - 128_000,
+            few,
+        ),
+        (
+            r#".x = redact(string!(.v), filters: [r'b'], redactor: "sha3")"#,
+            BYTES - 88_000,
+            few,
+        ),
+        // Each number and its space become 45 bytes.
+        (
+            r#".x = redact(string!(.v), filters: ["us_social_security_number"], redactor: "sha2")"#,
+            BYTES - 45_000,
+            |n| text("123-12-1234 ".repeat(1000) + &"a".repeat(n)),
+        ),
+        // Each broken byte becomes three.
+        (".x = redact!(.v, filters: [])", BYTES / 3, |n| {
+            Value::Bytes(vec![0xff; n].into())
+        }),
         (".x = join!([.v, .v])", BYTES / 2, sized),
         // The quotes take two bytes.
         (".x = encode_json(.v)", BYTES - 2, sized),
@@ -1676,6 +1724,61 @@ fn syslog(r: &mut Rng) -> Value {
 
 const RECORDS: usize = 4_000;
 
+/// Each form of filter and redactor `redact` takes.
+const REDACTIONS: [&str; 7] = [
+    r".x = redact!(.v, filters: [r'a|b', r'[0-9]+'])",
+    r#".x = redact!(.v, filters: [{"type": "pattern", "patterns": ["a", "", r'b*', "\"", "{", "\\"]}], redactor: {"type": "text", "replacement": "{\\}\"\n$0é"})"#,
+    r#".x = redact!(.v, filters: ["us_social_security_number", r'\'|\\'], redactor: "sha2")"#,
+    r#".x = redact!(.v, filters: [{"type": "us_social_security_number"}, r'\.'], redactor: {"type": "sha3", "variant": "SHA3-224", "encoding": "hex"})"#,
+    r#".x = redact!(.v, filters: [r'[aé]'], redactor: {"type": "sha2"})"#,
+    r".x = redact!(.v, filters: [])",
+    r#".x, .e = redact(del(.v), filters: [r'\s'], redactor: "full")
+[.x, .e]"#,
+];
+
+/// Text, broken UTF-8 and containers with things to redact in them.
+fn redactable(r: &mut Rng) -> Value {
+    const PARTS: [&str; 15] = [
+        "a",
+        "b",
+        "1",
+        "-",
+        " ",
+        "é",
+        "\"",
+        "'",
+        "\\",
+        "{",
+        "}",
+        "\n",
+        ".",
+        "$",
+        "123-12-1234",
+    ];
+    match r.below(5) {
+        0 => r.value(3),
+        1 => {
+            let broken = vec![0xff; r.below(3)];
+            Value::Bytes([broken, r.text(&PARTS, 8).into_bytes()].concat().into())
+        }
+        2 => {
+            let listed = Value::Array(vec![text(r.text(&PARTS, 6)), r.scalar()]);
+            object([("m", text(r.text(&PARTS, 12))), ("n", listed)])
+        }
+        _ => text(r.text(&PARTS, 12)),
+    }
+}
+
+#[test]
+fn redact_gives_the_stdlib_result_over_the_filebeat_lines() {
+    let lines = fb::cases().iter().map(|case| text(case.line.clone()));
+    for source in REDACTIONS {
+        let tally = compare(source, lines.clone());
+        assert!(tally.filled > 0, "{source} never gave a value");
+        assert_eq!(tally.differ(), 0, "{source}: {}", tally.first.join("\n"));
+    }
+}
+
 #[test]
 #[expect(
     clippy::literal_string_with_formatting_args,
@@ -1701,6 +1804,10 @@ fn below_the_bounds_each_function_gives_the_stdlib_result() {
             ));
         }
     };
+
+    for source in REDACTIONS {
+        inputs(source, Box::new(redactable), &mut rng);
+    }
 
     // At least one array: the empty case has its own test.
     for source in [

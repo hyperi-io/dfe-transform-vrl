@@ -17,6 +17,7 @@
 //! stands in for a parser may only count too many.
 
 mod guards;
+mod redact;
 mod values;
 
 pub(crate) use values::json_units;
@@ -117,7 +118,7 @@ const MAX_PATTERNS_WEIGHT: usize = 128 << 20;
 type Run = fn(&Call, &mut Context) -> Resolved;
 
 /// Functions whose run resolves the call's arguments itself.
-const BOUNDED: [(&str, Run); 14] = [
+const BOUNDED: [(&str, Run); 15] = [
     ("encode_json", json_text),
     ("encode_key_value", key_value),
     ("encode_logfmt", logfmt),
@@ -127,6 +128,7 @@ const BOUNDED: [(&str, Run); 14] = [
     ("parse_groks", guards::groks),
     ("parse_ruby_hash", ruby_hash),
     ("parse_xml", xml),
+    ("redact", redact::redact),
     ("replace_with", replace_with),
     ("set", set),
     ("sieve", sieve),
@@ -282,6 +284,10 @@ impl Function for Bounded {
         let groks = patterns
             .as_ref()
             .and_then(|read| ParseGroks::build(&read.patterns, &read.aliases));
+        let written = match self.upstream.identifier() {
+            "redact" => redact::Written::read(state, &arguments),
+            _ => None,
+        };
         let mut values: Vec<_> = self
             .upstream
             .parameters()
@@ -304,18 +310,25 @@ impl Function for Bounded {
             self.weigh(groks)
                 .map_err(|e| Box::new(e) as Box<dyn DiagnosticMessage>)?;
         }
+        let failed = || {
+            let name = self.upstream.identifier();
+            let reason = format!("{name}: the function can't be run");
+            Box::new(ExpressionError::from(reason)) as Box<dyn DiagnosticMessage>
+        };
         let once = match program {
             None => None,
             Some(program) => {
                 let capture = |source: &str| guards::capture(Arc::clone(&self.upstream), source);
                 // A function that can't fail takes no `!`.
                 let compiled = capture(&program).or_else(|| capture(&program.replacen('!', "", 1)));
-                let failed = || {
-                    let name = self.upstream.identifier();
-                    let reason = format!("{name}: the function can't be run");
-                    Box::new(ExpressionError::from(reason)) as Box<dyn DiagnosticMessage>
-                };
                 Some(compiled.ok_or_else(failed)?)
+            }
+        };
+        let redaction = match written {
+            None => None,
+            Some(written) => {
+                let built = redact::Stages::build(&self.upstream, &written);
+                Some(Arc::new(built.ok_or_else(failed)?))
             }
         };
         let rules = patterns.and_then(|patterns| patterns.rules());
@@ -330,6 +343,7 @@ impl Function for Bounded {
             once,
             rules: rules.map(|rules| Arc::new(rules.into())),
             groks: groks.map(Arc::new),
+            redaction,
             upstream,
         }
         .as_expr())
@@ -356,6 +370,8 @@ struct Call {
     rules: Option<Arc<guards::Rules>>,
     /// `parse_groks`'s patterns on grippo, where it takes them.
     groks: Option<Arc<ParseGroks>>,
+    /// `redact`'s patterns, one vrl call each.
+    redaction: Option<Arc<redact::Stages>>,
     upstream: Box<dyn Expression>,
 }
 

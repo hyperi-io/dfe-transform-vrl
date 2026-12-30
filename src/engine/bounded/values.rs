@@ -252,7 +252,7 @@ fn tagged(value: &Value) -> usize {
 }
 
 /// `text` as a vrl string literal.
-fn literal(text: &str) -> String {
+pub(super) fn literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for c in text.chars() {
@@ -264,6 +264,11 @@ fn literal(text: &str) -> String {
     }
     out.push('"');
     out
+}
+
+pub(super) fn regex_literal(pattern: &str) -> String {
+    // The parser unescapes `\'` in a regex literal.
+    format!("r'{}'", pattern.replace('\'', "\\'"))
 }
 
 /// The program that reads each argument of a call from the target, for a call
@@ -289,9 +294,8 @@ pub(super) fn source(
             _ => None,
         };
         match constant {
-            // The parser unescapes `\'` in a regex literal.
             Some(Value::Regex(regex)) => {
-                format!("{keyword}: r'{}'", regex.as_str().replace('\'', "\\'"))
+                format!("{keyword}: {}", regex_literal(regex.as_str()))
             }
             Some(Value::Integer(n)) => format!("{keyword}: {n}"),
             Some(Value::Boolean(on)) => format!("{keyword}: {on}"),
