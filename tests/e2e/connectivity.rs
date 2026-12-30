@@ -20,7 +20,7 @@ use super::common;
 #[tokio::test]
 #[ignore = "requires live Kafka broker (KAFKA_BROKERS env). \
     Run explicitly with `cargo nextest run -- --ignored`. \
-    NEVER run by default in CI -- that's the silent-internal-broker-touch bug."]
+    The broker it reaches can be one somebody else owns."]
 async fn test_live_kafka_connectivity_smoke() {
     let Some(kf) = common::named_kafka() else {
         eprintln!("SKIP: no live Kafka is named");
@@ -57,7 +57,7 @@ async fn test_live_kafka_connectivity_smoke() {
             match send_result {
                 Ok(SendResult::Ok) => eprintln!("Send OK"),
                 Ok(refused) => panic!("Send failed: {refused:?}"),
-                Err(_) => panic!("Send TIMED OUT after 15s"),
+                Err(e) => panic!("Send TIMED OUT after 15s: {e}"),
             }
             let _ = tokio::time::timeout(Duration::from_secs(5), transport.close()).await;
             eprintln!("Close OK");
@@ -65,8 +65,10 @@ async fn test_live_kafka_connectivity_smoke() {
         Ok(Err(e)) => {
             panic!("KafkaTransport::new failed (probably bad creds): {e}");
         }
-        Err(_) => {
-            panic!("KafkaTransport::new TIMED OUT after 20s -- likely SASL/TLS handshake hung");
+        Err(e) => {
+            panic!(
+                "KafkaTransport::new TIMED OUT after 20s -- likely SASL/TLS handshake hung: {e}"
+            );
         }
     }
 }

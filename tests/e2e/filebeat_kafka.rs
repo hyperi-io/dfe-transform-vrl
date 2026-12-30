@@ -46,7 +46,7 @@ const LOAD_TOPIC: &str = "filebeat_load";
 
 /// A line no filebeat module claims, carried through to prove the
 /// shape-unmatched catch-all still passes an event on rather than dropping it.
-const UNMATCHED_PROBE: &str = "ws21 probe: a line no filebeat module claims";
+const UNMATCHED_PROBE: &str = "unmatched probe: a line no filebeat module claims";
 
 /// How long the cases get to arrive on the sink topic once the app is ready.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(180);
@@ -75,7 +75,7 @@ fn kafka_config(kf: &KafkaTestConfig, topics: &[&str], group: &str) -> KafkaConf
         profile: KafkaProfile::DevTest,
         brokers: kf.brokers.split(',').map(String::from).collect(),
         group: group.to_string(),
-        client_id: format!("dfe-transform-vrl-ws21-{group}"),
+        client_id: format!("dfe-transform-vrl-filebeat-{group}"),
         topics: topics.iter().map(|t| (*t).to_string()).collect(),
         auto_offset_reset: "earliest".to_string(),
         security_protocol: kf.security_protocol.clone(),
@@ -219,13 +219,13 @@ async fn filebeat_cases_round_trip_through_kafka() {
     );
 
     let admin =
-        KafkaAdmin::new(&kafka_config(kf, &[LAND_TOPIC], "ws21-admin")).expect("admin client");
+        KafkaAdmin::new(&kafka_config(kf, &[LAND_TOPIC], "filebeat-admin")).expect("admin client");
     admin
         .create_topics(&[(LAND_TOPIC, 1, 1), (LOAD_TOPIC, 1, 1)])
         .await
         .expect("create the source-bound topics");
 
-    let producer = KafkaTransport::new(&kafka_config(kf, &[LAND_TOPIC], "ws21-seed"))
+    let producer = KafkaTransport::new(&kafka_config(kf, &[LAND_TOPIC], "filebeat-seed"))
         .await
         .expect("seed producer");
     // `send`'s first argument is the DESTINATION, which for Kafka is the topic
@@ -248,7 +248,7 @@ async fn filebeat_cases_round_trip_through_kafka() {
     let seeded = drain(
         kf,
         LAND_TOPIC,
-        "ws21-seed-check",
+        "filebeat-seed-check",
         inputs.len(),
         Duration::from_secs(60),
     )
@@ -298,7 +298,14 @@ async fn filebeat_cases_round_trip_through_kafka() {
         fb::PIPELINE_READY_TIMEOUT
     );
 
-    let outputs = drain(kf, LOAD_TOPIC, "ws21-verify", inputs.len(), DRAIN_TIMEOUT).await;
+    let outputs = drain(
+        kf,
+        LOAD_TOPIC,
+        "filebeat-verify",
+        inputs.len(),
+        DRAIN_TIMEOUT,
+    )
+    .await;
     let _ = app.start_kill();
 
     // Assertion 1 -- everything that went in came out. A transform that

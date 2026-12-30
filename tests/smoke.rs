@@ -20,6 +20,8 @@
 // has its telemetry switched off by the one definition.
 #[path = "common/offline.rs"]
 mod offline;
+#[path = "common/ports.rs"]
+mod ports;
 
 use dfe_transform_vrl::config::{Config, ENV_PREFIX};
 use offline::binary;
@@ -320,6 +322,23 @@ fn the_runtime_has_at_least_two_workers() {
                 && line.contains("\"workers\":2")),
         "stderr: {seen}"
     );
+}
+
+/// A second bind of the metrics address would fail on a port that isn't 0.
+#[test]
+fn the_metrics_address_is_bound_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_scaling_probe(dir.path());
+    let metrics = format!("127.0.0.1:{}", ports::free_port());
+
+    let (started, seen) = run_until(
+        dir.path(),
+        &["--config", config.to_str().unwrap()],
+        &[("METRICS_ADDR", &metrics)],
+        |line| line.contains("readiness check wired"),
+    );
+
+    assert!(started && !seen.contains("in use"), "stderr: {seen}");
 }
 
 /// A `memory` section in the `--config` file reaches scalo's guard: it starts

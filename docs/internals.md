@@ -164,6 +164,7 @@ Startup stops on each of these:
 - A mode with no backend it can use, such as `kafka_only` with both transports `direct`.
 - A DLQ topic that `source.topics` also reads, by name or by a `^` pattern. A topic of the same name on another cluster counts too.
 - A `dlq.file.path` the service can't write, where the files are the only place.
+- No backend of the mode starting, such as `kafka_only` with a librdkafka option its producer refuses. Where only the source is on `bus`, that producer takes `source.librdkafka_options`.
 
 ## Dead-letter files
 
@@ -216,7 +217,7 @@ A STIX indicator in CIDR notation (`10.0.0.0/8`) is also found by an address ins
 
 MMDB tables use their reader. A table with a `refresh` block reloads in the background. A `refresh.interval_secs` under 60, or a `refresh` on an MMDB table, stops startup. A table can't appear after startup, because the program checks its lookups against the tables when it compiles.
 
-`pipelines/filebeat/` is a legacy, opt-in bundle that keeps DFE 2.0 and 2.1 filebeat feeds (Cisco Meraki, IOS, Umbrella) working. The image doesn't ship it. Any other feed uses dfe-transform-elastic. The wiring is in [the bundle's README](../pipelines/filebeat/README.md).
+`pipelines/filebeat/` is a legacy, opt-in bundle that keeps DFE 2.0 and 2.1 filebeat feeds (Cisco Meraki, IOS, Umbrella) working. It is one VRL file and `timezones.csv`. The engine has no code for it and the image doesn't ship it. Any other feed uses dfe-transform-elastic. The wiring is in [the bundle's README](../pipelines/filebeat/README.md).
 
 ## Scaling and failure
 

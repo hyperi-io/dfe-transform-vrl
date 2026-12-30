@@ -7,7 +7,8 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! Enrichment table registry -- loads tables from multiple source types into
-//! `FxHashMap`-backed `EnrichmentTable` instances for O(1) lookups.
+//! `EnrichmentTable` instances. An MMDB table is read by its own reader and the
+//! others from hash maps on their keys.
 
 use std::sync::Arc;
 
@@ -87,12 +88,10 @@ impl EnrichmentRegistry {
         names
     }
 
-    /// Number of tables.
     pub fn len(&self) -> usize {
         self.tables.len()
     }
 
-    /// Whether the registry is empty.
     pub fn is_empty(&self) -> bool {
         self.tables.is_empty()
     }

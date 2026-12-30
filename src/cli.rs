@@ -331,8 +331,9 @@ async fn run_transform_service(
         .batch_engine
         .take()
         .ok_or_else(|| anyhow::anyhow!("batch engine unavailable (worker pool not configured)"))?;
-    let dlq =
-        pipeline::with_dead_letter_queue(&engine, &config).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let dlq = pipeline::with_dead_letter_queue(&engine, &config)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     // Self-regulation governor (default-ON, opt-out). Cloned into the pipeline
     // so the Kafka pause-partitions inbound gate can be attached to the consumer.
@@ -526,11 +527,7 @@ mod tests {
 
     #[test]
     fn load_config_missing_path_returns_file_not_found() {
-        // GH issue #9: explicit `--config <path>` MUST fail-fast with a
-        // clear "no such file" error when the file doesn't exist. The
-        // previous behaviour (silent fallback to defaults) hid mount-path
-        // typos and surfaced as misleading
-        // "sink.topic must not be empty" several stages later.
+        // A mistyped mount path is named here, not reported later as an unset key.
         let app = parse(&["run"]);
         let result = app.load_config(Some("/nonexistent/path/config.yaml"));
         let err = result.expect_err("missing --config path must error");

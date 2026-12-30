@@ -115,8 +115,7 @@ properties:
     description: |-
       Where a record goes that no retry can deliver: one that is not JSON,
       that the program fails on or that cannot be serialised, and one over the
-      sink's size ceiling. scalo's type
-      verbatim. With a broker in the deployment the default writes to the
+      sink's size ceiling. With a broker in the deployment the default writes to the
       `dfe_transform_dlq` topic and falls back to NDJSON files under
       `/var/spool/scalo/dlq`, which the deployment contract declares writable.
       With both transports `direct` it writes the files alone. A field a `dlq:`
@@ -834,7 +833,7 @@ $defs:
           type: string
         default: null
   VrlConfig:
-    description: How the VRL programs run.
+    description: Limits on the VRL programs.
     type: object
     properties:
       limit_scale:
@@ -851,8 +850,8 @@ $defs:
       Enrichment table configuration.
 
       Supports two config formats:
-      - **New (tagged):** `source` field with type-tagged enum (`file`, `mmdb`, `stix`, `sqlite`)
-      - **Legacy (flat):** `path` + `key_columns` only (treated as `File` with auto format detection)
+      - **Tagged:** `source` field with type-tagged enum (`file`, `mmdb`, `stix`, `sqlite`)
+      - **Flat:** `path` + `key_columns` only (treated as `File` with auto format detection)
     type: object
     properties:
       name:
@@ -860,7 +859,7 @@ $defs:
         type: string
         default: ""
       path:
-        description: Path to enrichment data file (legacy flat format -- kept for backwards compat).
+        description: Path to enrichment data file (flat format).
         type: string
         default: ""
       key_columns:

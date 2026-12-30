@@ -22,7 +22,7 @@ The limit on each call's input:
 | 93,750 values at any depth | `tag_types_externally` |
 | 93,750 objects the keys make | `unflatten` and the grok filters |
 
-The length for grok's `rubyhash` and `keyvalue` filters is of the text the filter gets, not the whole line. A grok filter counts the arrays its keys make as objects too. `tag_types_externally` leaves nulls, objects and arrays out of its count.
+The length for grok's `rubyhash` and `keyvalue` filters is of the text the filter gets, not the whole line. A grok filter counts the arrays its keys make as objects too, and each part `array(keyvalue)` or `array(querystring)` splits. The filters of one line share the count. `tag_types_externally` leaves nulls, objects and arrays out of its count.
 
 The JSON count starts at 1 and adds 8 for each object, 2 for each array and 1 for each `,` and `:` outside strings. Text up to 46,875 bytes isn't counted. `parse_json` with `max_depth` counts its document twice. Inside grok's `array`, the `json` filter counts the marks in strings too.
 

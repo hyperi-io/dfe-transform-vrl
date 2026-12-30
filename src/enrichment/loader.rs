@@ -231,7 +231,6 @@ pub fn load_from_source(
     }
 }
 
-/// Detect file format from extension.
 pub fn detect_format(path: &str) -> FileFormat {
     Path::new(path)
         .extension()

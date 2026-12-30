@@ -14,7 +14,7 @@ The `instr` bench counts the instructions an operation of the pipeline's record 
 
 - CPU: x86_64, a 12th-generation Intel Core mobile CPU with performance and efficiency cores, the run pinned to one logical CPU on each of two performance cores, their SMT siblings idle. DFE's default nodes are arm64 and there is no arm64 bench host, so there are no arm64 counts.
 - Host for the current rows: none. No quiet-host `table` run has counted these arms yet, so the tables carry no counts.
-- Build: the `bench` profile, which is the release profile's opt-level 3 and one codegen unit with thin LTO and unwinding panics. The shipped release build adds fat LTO, PGO and BOLT, so a count here is not the shipped binary's.
+- Build: the `bench` profile, which is the release profile's opt-level 3 and one codegen unit with fat LTO and unwinding panics. The shipped release build adds PGO and BOLT, so a count here is not the shipped binary's.
 - Allocator: jemalloc, through the `jemalloc` feature, as shipped.
 - Runner: Gungraun and `gungraun-runner` at the version `Cargo.lock` resolves, recorded with each row.
 - Backend and event: Gungraun's perf backend in direct mode, counting `instructions:u`. That is every userspace instruction any thread of the process runs between the start and the end of an arm's iterations.

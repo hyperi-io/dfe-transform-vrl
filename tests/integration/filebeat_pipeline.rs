@@ -212,20 +212,20 @@ fn a_root_field_survives_every_branch_but_a_tag_does_not() {
     let program = compile_filebeat();
     for (branch, line) in branch_lines() {
         let mut input = fb::input_event(line, Some(&serde_json::json!({ "tz_offset": "UTC" })));
-        input["_e2e"] = serde_json::json!({ "run": "ws21" });
-        input["tags"] = serde_json::json!(["ws21"]);
+        input["_e2e"] = serde_json::json!({ "run": "filebeat" });
+        input["tags"] = serde_json::json!(["filebeat"]);
         let mut value = Value::from(input);
         run_vrl(program, &mut value).expect("the line must transform");
 
         assert_eq!(
             str_field(&value, "_e2e.run").as_deref(),
-            Some("ws21"),
+            Some("filebeat"),
             "the {branch} branch dropped the root marker: {value:?}"
         );
         if branch != "unmatched" {
             let kept_the_tag = field(&value, "tags")
                 .and_then(Value::as_array)
-                .is_some_and(|tags| tags.contains(&Value::from("ws21")));
+                .is_some_and(|tags| tags.contains(&Value::from("filebeat")));
             assert!(
                 !kept_the_tag,
                 "the {branch} branch kept an input tag, so this test proves nothing: {value:?}"

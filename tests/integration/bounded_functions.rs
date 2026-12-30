@@ -551,6 +551,13 @@ fn deep_keys(objects: usize) -> Vec<String> {
         .collect()
 }
 
+/// `count` pairs whose keys make 125 objects each.
+fn deep_pairs(count: usize) -> String {
+    let deep = ".a".repeat(125);
+    let pairs: Vec<String> = (0..count).map(|i| format!("k{i}{deep}=0")).collect();
+    pairs.join(" ")
+}
+
 #[test]
 fn keys_make_objects_to_the_limit_and_no_further() {
     assert_limits([
@@ -591,7 +598,27 @@ fn entries_are_made_to_the_limit_and_no_further() {
     };
     let under: Make = |n| object([("a", Value::Array(vec![Value::from(0); n]))]);
     let parts: Make = |n| text(format!("[{}]", vec!["a=1"; n].join(",")));
-    let cases: [(&str, Make); 8] = [
+    let cases: [(&str, Make); 12] = [
+        (
+            r#".x = parse_groks!(.v, ["%{data:out:array(keyvalue)}"])"#,
+            |n| text(format!("[{}]", ",".repeat(n - 1))),
+        ),
+        (
+            r#".x = parse_groks!(.v, [s'%{data:out:array("[]", ";", keyvalue(":"))}'])"#,
+            |n| text(format!("[{}]", ";".repeat(n - 1))),
+        ),
+        (
+            r#".x = parse_groks!(.v, [s'%{data:a:array(querystring)} %{data:b:array(keyvalue)}'])"#,
+            |n| text(format!("[{}] [{}]", ",".repeat(n - 11), ",".repeat(9))),
+        ),
+        (
+            r#".x = parse_groks!(.v, [s'%{data:a:keyvalue}#%{data:b:keyvalue}'])"#,
+            |n| {
+                // Two texts, because one is too short to reach the limit.
+                let one = deep_pairs(OBJECTS / 250);
+                text(format!("{one}#{one}{}", " z.a=0".repeat(n - OBJECTS)))
+            },
+        ),
         (
             r#".x = parse_groks!(.v, ["%{data:out:array(querystring)}"])"#,
             parts,
@@ -920,6 +947,15 @@ fn each_call_takes_a_record_its_count_alone_would_fail() {
         (
             r#".x = parse_groks!(.v, ["%{data::json}"])"#,
             text(format!("{{{}}}", siblings.join(","))),
+        ),
+        // A mark in a value makes no object, in its own text or the next one.
+        (
+            r#".x = parse_groks!(.v, [s'%{data:a:keyvalue}#%{data:b:keyvalue}'])"#,
+            text(format!(
+                "{}#{}",
+                vec![format!("k=a{}", ".a".repeat(100)); 600].join(" "),
+                deep_pairs(320)
+            )),
         ),
         // A filter's length limit is on the text it's given.
         (
