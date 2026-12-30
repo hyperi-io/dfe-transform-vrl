@@ -15,6 +15,11 @@
 //!
 //! Run explicitly: `TEST_MODE=docker cargo nextest run -- --ignored`
 
+#![expect(
+    clippy::significant_drop_tightening,
+    reason = "stop() takes each run at the end, which the lint does not see"
+)]
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -172,7 +177,7 @@ async fn round_trip(
     // missing topic fails its first poll.
     KafkaAdmin::new(&consumer_kafka_config(
         kf,
-        &[source_topic.clone()],
+        std::slice::from_ref(&source_topic),
         &format!("{name}-admin"),
     ))
     .unwrap()
@@ -243,7 +248,7 @@ async fn round_trip(
 #[tokio::test]
 #[ignore = "requires a live Kafka broker or Docker. \
     Run explicitly with `cargo nextest run -- --ignored`. \
-    NEVER run by default in CI -- that's the silent-internal-broker-touch bug."]
+    The broker it reaches can be one somebody else owns."]
 async fn test_produce_consume_json_transform() {
     let env = ensure_kafka_or_skip!("produce-consume-json-transform");
     let kf = env.config();
@@ -278,7 +283,7 @@ async fn test_produce_consume_json_transform() {
 #[tokio::test]
 #[ignore = "requires a live Kafka broker or Docker. \
     Run explicitly with `cargo nextest run -- --ignored`. \
-    NEVER run by default in CI -- that's the silent-internal-broker-touch bug."]
+    The broker it reaches can be one somebody else owns."]
 async fn test_vrl_abort_drops_events() {
     let env = ensure_kafka_or_skip!("vrl-abort-drops-events");
     let kf = env.config();
@@ -311,10 +316,10 @@ async fn test_vrl_abort_drops_events() {
 // ---- dead letters ----
 
 /// Aborts on `drop`, and fails on an `n` that is not a number.
-const FAILING_PROGRAM: &str = r#"
+const FAILING_PROGRAM: &str = r"
 if .drop == true { abort }
 .n = to_int!(.n)
-"#;
+";
 
 /// The deployment the DLQ is built from: both stages on `kf`'s broker, and the
 /// file fallback under `dir`.
@@ -373,7 +378,9 @@ impl DlqRun {
             .unwrap();
 
         let engine = default_engine();
-        let dlq = pipeline::with_dead_letter_queue(&engine, config).unwrap();
+        let dlq = pipeline::with_dead_letter_queue(&engine, config)
+            .await
+            .unwrap();
         let shutdown = CancellationToken::new();
 
         let mut run = Self {
@@ -653,9 +660,10 @@ async fn a_record_the_sink_topic_refuses_is_dead_lettered_and_its_neighbours_del
     config.dlq.kafka.common_topic = Some(dead.clone());
 
     // Hex of hashes, so compression can't bring it back under the limit.
-    let pad: String = (0..12_500u64)
+    let hashes: Vec<String> = (0..12_500u64)
         .map(|i| format!("{:016x}", hash_of(i)))
         .collect();
+    let pad = hashes.concat();
     let records: Vec<String> = (0..20)
         .map(|n| {
             if n == 7 {

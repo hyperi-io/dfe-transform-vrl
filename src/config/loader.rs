@@ -179,8 +179,7 @@ pub struct Config {
     pub enrichment_tables: Vec<EnrichmentTableConfig>,
     /// Where a record goes that no retry can deliver: one that is not JSON,
     /// that the program fails on or that cannot be serialised, and one over the
-    /// sink's size ceiling. scalo's type
-    /// verbatim. With a broker in the deployment the default writes to the
+    /// sink's size ceiling. With a broker in the deployment the default writes to the
     /// `dfe_transform_dlq` topic and falls back to NDJSON files under
     /// `/var/spool/scalo/dlq`, which the deployment contract declares writable.
     /// With both transports `direct` it writes the files alone. A field a `dlq:`
@@ -265,8 +264,9 @@ where
     serde_json::from_value(merged).map_err(D::Error::custom)
 }
 
-/// Holds the slot of a limit nobody set, which `null` would turn into one.
-const UNSET: &str = "unset";
+/// Holds the slot of a limit nobody set, which `null` would turn into one. The
+/// NUL keeps it apart from any word in a config file.
+const UNSET: &str = "\0unset";
 
 /// [`dlq_defaults`] with a slot for every key, including the one serde leaves
 /// out while unset.
@@ -333,14 +333,14 @@ impl<'de> Visitor<'de> for Overlay<'_> {
 /// Enrichment table configuration.
 ///
 /// Supports two config formats:
-/// - **New (tagged):** `source` field with type-tagged enum (`file`, `mmdb`, `stix`, `sqlite`)
-/// - **Legacy (flat):** `path` + `key_columns` only (treated as `File` with auto format detection)
+/// - **Tagged:** `source` field with type-tagged enum (`file`, `mmdb`, `stix`, `sqlite`)
+/// - **Flat:** `path` + `key_columns` only (treated as `File` with auto format detection)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema)]
 #[serde(default)]
 pub struct EnrichmentTableConfig {
     /// Table name used in VRL: `get_enrichment_table_record("name", ...)`.
     pub name: String,
-    /// Path to enrichment data file (legacy flat format -- kept for backwards compat).
+    /// Path to enrichment data file (flat format).
     #[serde(default)]
     pub path: String,
     /// Lookup key column(s). Multiple columns are concatenated with `\x00`.
@@ -636,7 +636,7 @@ pub struct TransformConfig {
 /// The most `vrl.limit_scale` multiplies a limit by.
 pub const MAX_LIMIT_SCALE: u8 = 16;
 
-/// How the VRL programs run.
+/// Limits on the VRL programs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct VrlConfig {
@@ -905,6 +905,10 @@ mod tests {
             assert_eq!(config.dlq.max_payload_bytes, want, "{yaml}");
         }
         assert_eq!(Config::default().dlq.max_payload_bytes, None);
+        let word = "dlq:\n  max_payload_bytes: unset\n";
+        let read: Result<Config, _> =
+            scalo::yaml::from_str(word, "config.yaml", scalo::yaml::Profile::Config);
+        assert!(read.is_err(), "a word is no limit");
     }
 
     /// `compress_rotated` is read whole, so a level nobody set by default

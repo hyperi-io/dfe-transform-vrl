@@ -90,13 +90,13 @@ enum Step {
     SplitHashes(Option<Split>),
     /// The same, to `xml`.
     SplitDocuments(Option<Split>),
-    /// Splits the text, and hands each part to `keyvalue`.
-    SplitPairs,
     /// Splits the text, and hands each part to `json`.
     SplitJson,
     /// Splits the text, and hands each part to `querystring`. `None` where the
     /// delimiter can't be read.
     SplitQueries(Option<Box<str>>),
+    /// The same, to `keyvalue`.
+    SplitPairs(Option<Box<str>>),
     /// Neither recurses on the text nor reads it as keys.
     Other,
 }
@@ -154,7 +154,8 @@ fn key_value_filter(debug: &str) -> Option<KeyValueFilter> {
     })
 }
 
-/// The ASCII character whose debug form starts `text`, and what follows it.
+/// The character whose debug form starts `text`, and what follows it. ASCII
+/// covers every quote, because vrl takes only a pair of two bytes.
 fn shown_char(text: &str) -> Option<(char, &str)> {
     (0..=0x7f_u8)
         .map(char::from)
@@ -185,7 +186,7 @@ impl Step {
                 } else if inner.ends_with("Querystring") {
                     Self::SplitQueries(delimiter(&array, "Querystring").map(Into::into))
                 } else if inner.contains("KeyValueFilter") {
-                    Self::SplitPairs
+                    Self::SplitPairs(pairs_delimiter(&array).map(Into::into))
                 } else {
                     Self::Other
                 }
@@ -197,7 +198,7 @@ impl Step {
     /// The longest text the filter takes, where that's shorter than the line.
     const fn limit(&self, scale: Scale) -> Option<usize> {
         match self {
-            Self::KeyValue(_) | Self::SplitPairs => Some(values::MAX_PAIR_TEXT.at(scale)),
+            Self::KeyValue(_) | Self::SplitPairs(_) => Some(values::MAX_PAIR_TEXT.at(scale)),
             Self::RubyHash | Self::SplitHashes(_) => Some(values::MAX_TREE_TEXT.at(scale)),
             _ => None,
         }
@@ -276,21 +277,34 @@ fn captures_fit<'a>(
         let Some(captures) = found else {
             continue;
         };
-        let mut added = Added::default();
-        // A field has at most a number filter ahead of its named one, so each
-        // filter is given the captured text.
-        for (name, captured) in captures.iter() {
-            if !captured.is_empty()
-                && let Some(steps) = steps.get(name)
-            {
-                for step in steps {
-                    filter_fits(step, captured, &mut added, scale)?;
+        let fit = |count: Count| {
+            let mut added = Added::default();
+            // A field has at most a number filter ahead of its named one, so each
+            // filter is given the captured text.
+            for (name, captured) in captures.iter() {
+                if !captured.is_empty()
+                    && let Some(steps) = steps.get(name)
+                {
+                    for step in steps {
+                        filter_fits(step, captured, &mut added, scale, count)?;
+                    }
                 }
             }
-        }
+            Ok::<(), ExpressionError>(())
+        };
+        fit(Count::Marks).or_else(|_| fit(Count::Keys))?;
         return Ok(&rules[i..]);
     }
     Ok(&[])
+}
+
+/// How the keys of a `keyvalue` filter are counted.
+#[derive(Clone, Copy)]
+enum Count {
+    /// From the marks in its text, which are never too few and can be in values.
+    Marks,
+    /// From the keys it reads, which runs the filter.
+    Keys,
 }
 
 /// Fail `captured` where it's too long for the filter given it, or the filter
@@ -301,6 +315,7 @@ fn filter_fits(
     captured: &str,
     added: &mut Added,
     scale: Scale,
+    count: Count,
 ) -> Result<(), ExpressionError> {
     if let Some(most) = step.limit(scale) {
         values::length_fits(captured.len(), most, "parse_groks")?;
@@ -333,11 +348,8 @@ fn filter_fits(
             Err(_) => return Ok(()),
         },
         Step::KeyValue(filter) => {
-            let Err(over) = tokens_fit(captured, added, scale) else {
-                return Ok(());
-            };
-            let Some(filter) = filter else {
-                return Err(over);
+            let (Count::Keys, Some(filter)) = (count, filter) else {
+                return tokens_fit(captured, added, scale);
             };
             match filter.apply_filter(&captured.into()) {
                 Ok(object) => object,
@@ -349,10 +361,10 @@ fn filter_fits(
         Step::SplitJson => {
             return values::fits(values::mark_units(captured), "parse_groks", scale);
         }
-        Step::SplitQueries(delimiter) => {
-            return queries_fit(captured, delimiter.as_deref(), scale);
+        Step::SplitQueries(delimiter) | Step::SplitPairs(delimiter) => {
+            return parts_fit(captured, delimiter.as_deref(), added, scale);
         }
-        Step::SplitPairs | Step::Other => return Ok(()),
+        Step::Other => return Ok(()),
     };
     keys_fit(&parsed, added, scale)
 }
@@ -448,6 +460,12 @@ fn delimiter(array: &str, filter: &str) -> Option<String> {
     unescaped(quoted).filter(|text| !text.is_empty())
 }
 
+/// What an `array` around a `keyvalue` filter splits on.
+fn pairs_delimiter(array: &str) -> Option<String> {
+    let filter = &array[array.find("KeyValue(KeyValueFilter")?..];
+    delimiter(array, filter.strip_suffix("))")?)
+}
+
 /// How often `text`'s most common byte is in it.
 fn most_common(text: &str) -> usize {
     let mut counts = [0_usize; 256];
@@ -457,17 +475,18 @@ fn most_common(text: &str) -> usize {
     counts.into_iter().max().unwrap_or(0)
 }
 
-/// Each part of a split makes an object. Whatever byte ends a part, `text` holds
-/// no more of it than of its most common one.
-fn queries_fit(text: &str, delimiter: Option<&str>, scale: Scale) -> Result<(), ExpressionError> {
-    let most = scale.objects();
-    if text.len() < most {
-        return Ok(());
-    }
+/// Add the object each part of a split makes, and fail where that passes the
+/// bound. Whatever byte ends a part, `text` holds no more of it than of its most
+/// common one.
+fn parts_fit(
+    text: &str,
+    delimiter: Option<&str>,
+    added: &mut Added,
+    scale: Scale,
+) -> Result<(), ExpressionError> {
     let ends = delimiter.map_or_else(|| most_common(text), |own| text.matches(own).count());
-    if ends >= most {
-        return Err(too_many_objects("parse_groks", scale));
-    }
+    added.objects = added.objects.saturating_add(ends).saturating_add(1);
+    *added = added.fits(scale)?;
     Ok(())
 }
 
@@ -663,6 +682,7 @@ fn tokens_fit(text: &str, added: &mut Added, scale: Scale) -> Result<(), Express
             if marks >= MAX_DEPTH {
                 return Err(too_deep("parse_groks"));
             }
+            most.objects = most.objects.saturating_add(marks);
             most = indexes(run).fold(most, Added::index);
         }
     }

@@ -341,9 +341,9 @@ pub async fn run(
 ///
 /// # Errors
 ///
-/// `config` leaves the DLQ with no backend, or writes to files alone and can't
-/// open them: the first dead letter would hold the pipeline for ever.
-pub fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> crate::Result<Dlq> {
+/// `config` leaves the DLQ with no backend, or none of its backends starts: the
+/// first dead letter would hold the pipeline for ever.
+pub async fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> crate::Result<Dlq> {
     let (dlq_config, kafka) = dead_letter_backends(config);
     let refused = |e| crate::Error::Config(format!("dlq: {e}"));
     dlq_config.validate().map_err(refused)?;
@@ -354,6 +354,8 @@ pub fn with_dead_letter_queue(engine: &BatchEngine, config: &Config) -> crate::R
         CancellationToken::new(),
     )
     .map_err(refused)?;
+    // scalo starts a DLQ with no backend running, and says so only on a write.
+    dlq.write_confirmed(Vec::new()).await.map_err(refused)?;
     if !dlq_config.enabled {
         warn!(
             "dlq.enabled is false: a record that fails to parse, transform or serialise, \
@@ -579,9 +581,8 @@ where
         move |out: &WorkBatch<R::Token>, pieces: &BlockPieces<'_>| {
             let transform_metrics = Arc::clone(&transform_metrics);
             // The engine's `Sink` bound returns an OWNED future (it cannot borrow
-            // `out`), so clone the records into the async block. This is cheap:
-            // `Record` is `Bytes` (refcount bump) + `Arc<str>` key -- N refcount
-            // bumps, NOT N payload copies. Zero-copy on the wire is preserved.
+            // `out`), so clone the records into the async block. A clone shares
+            // the record's payload and key.
             let (records, dropped) = split_dropped(&out.records);
             if dropped > 0 {
                 // Records the program aborted: the block releases `Dropped`.
@@ -1022,7 +1023,6 @@ fn deserialize_at(payload: &[u8], scale: Scale) -> crate::Result<Value> {
         .map_err(|e| crate::Error::Serialisation(format!("payload is not JSON: {e}")))
 }
 
-/// Serialise a VRL Value to JSON.
 #[doc(hidden)]
 pub fn serialize_event(value: &Value) -> crate::Result<Vec<u8>> {
     sonic_rs::to_vec(value).map_err(|e| crate::Error::Serialisation(format!("JSON serialise: {e}")))
@@ -1072,7 +1072,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dlq_on_files_alone_starts_only_where_it_can_write() {
+    async fn a_dlq_starts_only_where_a_backend_does() {
         use crate::config::Transport::{Bus, Direct};
         use scalo::dlq::DlqMode;
         use scalo::worker::WorkerPoolConfig;
@@ -1097,7 +1097,27 @@ mod tests {
         };
         let off = |config: &mut Config| config.dlq.enabled = false;
         let no_file = |config: &mut Config| config.dlq.file.enabled = false;
-        let edits: [(&str, _, Edit<'_>, bool); 6] = [
+        let topic_only = |config: &mut Config| {
+            config.source.transport = Bus;
+            config.source.brokers = vec!["127.0.0.1:9".to_string()];
+            config.source.allow_insecure_transport = true;
+            config.dlq.mode = DlqMode::KafkaOnly;
+        };
+        let refused_producer = |config: &mut Config| {
+            topic_only(config);
+            config.source.librdkafka_options.insert(
+                "max.in.flight.requests.per.connection".to_string(),
+                "10".to_string(),
+            );
+        };
+        let edits: [(&str, _, Edit<'_>, bool); 8] = [
+            ("kafka_only", taken.clone(), Some(&topic_only), true),
+            (
+                "a producer librdkafka refuses",
+                taken.clone(),
+                Some(&refused_producer),
+                false,
+            ),
             ("writable", dir.path().join("dlq"), None, true),
             ("a live file that will not open", shut, None, false),
             ("not a directory", taken.clone(), None, false),
@@ -1118,7 +1138,7 @@ mod tests {
                 edit(&mut config);
             }
             config.dlq.file.path = path;
-            let started = with_dead_letter_queue(&engine, &config);
+            let started = with_dead_letter_queue(&engine, &config).await;
             assert_eq!(started.is_ok(), starts, "{label}");
         }
         #[cfg(unix)]
