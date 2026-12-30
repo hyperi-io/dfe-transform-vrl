@@ -122,23 +122,10 @@ impl Config {
 /// Refuse an enabled DLQ that no backend can serve: it would hold the first
 /// record that fails, and everything behind it, for ever.
 fn validate_dlq(config: &Config) -> Result<()> {
-    let dlq = &config.dlq;
-    let broker = !(config.source.transport.is_direct() && config.sink.transport.is_direct());
-    let kafka = dlq.kafka.enabled && broker;
-    let served = match dlq.mode {
-        DlqMode::KafkaOnly => kafka,
-        DlqMode::FileOnly => dlq.file.enabled,
-        DlqMode::Cascade | DlqMode::FanOut => kafka || dlq.file.enabled,
-    };
-    if dlq.enabled && !served {
-        return Err(crate::Error::Validation(
-            "dlq has nowhere to write: enable the backend dlq.mode names, or set \
-             dlq.enabled to false to drop such records. The Kafka backend needs a \
-             transport on the bus"
-                .into(),
-        ));
-    }
-    if dlq.enabled && kafka && dlq.mode != DlqMode::FileOnly {
+    let dlq = crate::pipeline::dead_letter_config(config);
+    dlq.validate()
+        .map_err(|e| crate::Error::Validation(format!("dlq: {e}")))?;
+    if dlq.enabled && dlq.kafka.enabled && dlq.mode != DlqMode::FileOnly {
         return refuse_a_dlq_topic_we_read(config);
     }
     Ok(())
@@ -635,6 +622,7 @@ mod tests {
     #[test]
     fn an_enabled_dlq_needs_a_backend_its_mode_can_use() {
         use crate::config::Transport::{Bus, Direct};
+        use scalo::io::RotatedNaming::{Numbered, Stamped};
 
         // Mode, a transport on the bus, Kafka enabled, files enabled, accepted.
         let cases = [
@@ -658,7 +646,18 @@ mod tests {
         // One transport on the bus is enough for the Kafka backend.
         let one_sided = [(Direct, Bus), (Bus, Direct)]
             .map(|sides| (DlqMode::KafkaOnly, sides, true, false, true));
-        for case in both.into_iter().chain(one_sided) {
+        // Numbered names with the default gzip, which the files refuse.
+        let numbered = [
+            (DlqMode::FileOnly, (Direct, Direct), true, true, false),
+            (DlqMode::Cascade, (Direct, Direct), true, true, false),
+            (DlqMode::Cascade, (Bus, Bus), true, true, true),
+            (DlqMode::KafkaOnly, (Bus, Bus), true, true, true),
+        ];
+        let stamped = both.into_iter().chain(one_sided);
+        for (case, naming) in stamped
+            .map(|case| (case, Stamped))
+            .chain(numbered.map(|case| (case, Numbered)))
+        {
             let (mode, (source, sink), kafka, file, accepted) = case;
             let mut config = minimal_config();
             config.source.transport = source;
@@ -668,7 +667,8 @@ mod tests {
             config.dlq.mode = mode;
             config.dlq.kafka.enabled = kafka;
             config.dlq.file.enabled = file;
-            assert_eq!(config.validate().is_ok(), accepted, "{case:?}");
+            config.dlq.file.write.naming = naming;
+            assert_eq!(config.validate().is_ok(), accepted, "{case:?} {naming:?}");
 
             config.dlq.enabled = false;
             assert!(

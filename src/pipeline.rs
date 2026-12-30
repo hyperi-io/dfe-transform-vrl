@@ -375,7 +375,7 @@ pub(crate) const SERVICE: &str = "dfe-transform-vrl";
 /// With both sides direct there is no broker, so there is no Kafka backend and
 /// no Kafka client, and dead letters go to the files.
 fn dead_letter_backends(config: &Config) -> (DlqConfig, Option<KafkaConfig>) {
-    let mut dlq = config.dlq.clone();
+    let dlq = dead_letter_config(config);
     let kafka = if !config.sink.transport.is_direct() {
         Some(producer_config(config))
     } else if config.source.transport.is_direct() {
@@ -395,8 +395,16 @@ fn dead_letter_backends(config: &Config) -> (DlqConfig, Option<KafkaConfig>) {
             &config.pipeline.name,
         ))
     };
-    dlq.kafka.enabled &= kafka.is_some();
     (dlq, kafka)
+}
+
+/// The DLQ config start-up runs, with no Kafka backend where neither side has a
+/// broker.
+pub(crate) fn dead_letter_config(config: &Config) -> DlqConfig {
+    let mut dlq = config.dlq.clone();
+    dlq.kafka.enabled &=
+        !(config.source.transport.is_direct() && config.sink.transport.is_direct());
+    dlq
 }
 
 /// Start the direct transport's Push listener, armed from its first request.
