@@ -10,10 +10,8 @@
 //! The Kafka named by `KAFKA_BROKERS` (`.env` is read) is used, else
 //! the run's shared Kafka container.
 //!
-//! This test is the only thing that exercises `pipeline::run` (which
-//! constructs `KafkaTransport` directly and drives the governed engine), so it
-//! accounts for a significant chunk of pipeline.rs coverage. The governor is
-//! `None` here (self-regulation off) so the path is the whole-batch loop.
+//! The governor is `None` here (self-regulation off), so the path is the
+//! whole-batch loop.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -26,7 +24,7 @@ use dfe_transform_vrl::metrics::TransformMetrics;
 use dfe_transform_vrl::pipeline;
 use scalo::memory::{MemoryGuard, MemoryGuardConfig};
 use scalo::transport::kafka::{KafkaAdmin, KafkaConfig, KafkaProfile, KafkaTransport};
-use scalo::transport::{TransportBase, TransportSender};
+use scalo::transport::{TransportBase, TransportReceiver, TransportSender};
 use scalo::worker::engine::BatchProcessingConfig;
 use scalo::worker::{AdaptiveWorkerPool, BatchEngine, WorkerPoolConfig};
 use tokio_util::sync::CancellationToken;
@@ -34,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use super::common::{self, ensure_kafka_or_skip};
 
 /// Build a Config that points at the test's Kafka broker, exercising
-/// pipeline::run() end-to-end.
+/// `pipeline::run()` end-to-end.
 fn build_test_config(
     kf: &common::KafkaTestConfig,
     source_topic: &str,
@@ -48,8 +46,7 @@ fn build_test_config(
         password: kf
             .sasl_password
             .clone()
-            .map(scalo::SensitiveString::from)
-            .unwrap_or_default(),
+            .map_or_default(scalo::SensitiveString::from),
     };
     let tls = dfe_transform_vrl::config::TlsConfig {
         enabled: kf.security_protocol.contains("SSL"),
@@ -76,7 +73,7 @@ fn build_test_config(
     config
 }
 
-/// Build a producer KafkaConfig matching the test broker, used to seed events.
+/// Build a producer `KafkaConfig` matching the test broker, used to seed events.
 fn seed_producer_config(kf: &common::KafkaTestConfig, topic: &str) -> KafkaConfig {
     let mut config = KafkaConfig {
         profile: KafkaProfile::DevTest,
@@ -98,7 +95,7 @@ fn seed_producer_config(kf: &common::KafkaTestConfig, topic: &str) -> KafkaConfi
 #[tokio::test]
 #[ignore = "requires a live Kafka broker or Docker. \
     Run explicitly with `cargo nextest run -- --ignored`. \
-    NEVER run by default in CI -- that's the silent-internal-broker-touch bug."]
+    The broker it reaches can be one somebody else owns."]
 async fn test_pipeline_run_end_to_end_with_live_kafka() {
     let env = ensure_kafka_or_skip!("pipeline-run-end-to-end");
     let kf = env.config();
@@ -174,7 +171,7 @@ async fn test_pipeline_run_end_to_end_with_live_kafka() {
     let pipeline_metrics = Arc::clone(&metrics);
     let pipeline_shutdown = shutdown.clone();
     let pipeline_handle = tokio::spawn(async move {
-        pipeline::run(
+        Box::pin(pipeline::run(
             &pipeline_config,
             program,
             pipeline_metrics,
@@ -185,7 +182,7 @@ async fn test_pipeline_run_end_to_end_with_live_kafka() {
             None,
             None,
             Arc::new(MemoryGuard::new(MemoryGuardConfig::default())),
-        )
+        ))
         .await
     });
 
@@ -204,7 +201,6 @@ async fn test_pipeline_run_end_to_end_with_live_kafka() {
             .expect("verifier create timed out")
             .expect("verifier create failed");
 
-    use scalo::transport::TransportReceiver;
     let mut records = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while records.len() < 3 && tokio::time::Instant::now() < deadline {

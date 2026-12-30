@@ -27,7 +27,9 @@ A single Rust binary that runs VRL transforms over records in the DFE data path 
 | Path | Holds |
 |---|---|
 | `src/pipeline.rs` | The `process` closure and sink handed to scalo's batch engine |
-| `src/engine/` | `compiler.rs` builds one program from the transform files, `runner.rs` runs it per event, `budget.rs` holds the compile memory floor, `bounded.rs` and `bounded/` limit what one call can use, `grippo/` holds the stdlib functions rebuilt on grippo |
+| `src/engine/` | Compiles the transform files into one program and runs it per event |
+| `src/engine/bounded/` | The limits on what one call can use |
+| `src/engine/grippo/` | The stdlib functions rebuilt on grippo |
 | `src/config/` | `Config` and its validation |
 | `src/enrichment/` | Table loading (CSV, JSON, YAML, MMDB, STIX, SQLite), refresh, the custom VRL functions |
 | `src/deployment.rs` | `contract()` -- the single source the Dockerfile and the released chart are generated from |
@@ -71,7 +73,7 @@ One more: the push trigger in `.github/workflows/ci.yml` has `paths-ignore: docs
 | Call a bare `cargo nextest run` a pass | Pass `--features enrichment-mmdb,enrichment-sqlite` | `default = []`, so the MMDB and SQLite tests are not compiled in and the run passes without having tested them |
 | Set `sasl.enabled` with an empty username or password | Supply both, or neither | librdkafka's SCRAM check is a NULL check that an empty string passes, so the pod would authenticate against nothing. `validate` rejects it at startup |
 | Add a serialise path that redacts by field name | Keep the password a `scalo::SensitiveString` | Redaction is by type on every path -- `Debug`, the `config-check` dump, the emitted schema. scalo's `load_typed` exposes it for its env round trip, and a `Serialize` path of your own has to do the same or a file-sourced password reaches the broker as the literal `***REDACTED***` |
-| Size the container from steady state when the program is large | Leave headroom for the compile | Compilation scales with the VRL. `engine::budget` stops startup below the floor, where the kernel would kill the compile |
+| Size the container from steady state when the program is large | Leave headroom for the compile | Compilation scales with the VRL. `engine::budget` stops startup below [the floor](docs/internals.md#scaling-and-failure), where the kernel would kill the compile with nothing in the log |
 | Pick the optimisation tier with `publish-target` | Use `build.skip_optimize` in `.hyperi-ci.yaml`, or the `skip-optimize` dispatch input for one run | hyperi-ci ignores `publish-target`. A build that ships gets PGO and BOLT from `scripts/pgo-workload.sh` unless optimisation is skipped, and a stable release that skips it is refused unless the dispatch passes `release-unoptimized: true` |
 
 ### Where this sits

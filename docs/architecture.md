@@ -178,6 +178,8 @@ The Push port opens when `config.source.transport` is `direct` or `grpc`. A prog
 
 **Compile once.** The program is immutable for the process lifetime. The set of tables and functions is fixed when it compiles, and a roll is the one way to change either. The rows of any table but an MMDB one can [reload](internals.md#interfaces).
 
+**JSON is the one format.** There is no format setting. A record in any other format, MessagePack included, is a [dead letter](internals.md#dead-letters) and isn't redelivered.
+
 **scalo owns the loop.** The batch engine, governor and Kafka transport are scalo's, so this crate has no batch loop of its own.
 
 ## Diagram map

@@ -76,7 +76,7 @@ fn schema_of(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, Strin
 }
 
 // =========================================================================
-// Bug 2 -- non-key condition fields must filter, not be discarded
+// non-key condition fields must filter, not be discarded
 // =========================================================================
 
 #[test]
@@ -103,7 +103,7 @@ fn a_condition_that_does_match_every_field_returns_the_row() {
 }
 
 // =========================================================================
-// Bug 3 -- a miss errors, an ambiguous match errors
+// a miss errors, an ambiguous match errors
 // =========================================================================
 
 #[test]
@@ -134,7 +134,6 @@ fn an_ambiguous_match_errors() {
 
 #[test]
 fn a_miss_is_recoverable_with_the_infallible_form() {
-    // The replacement for the old null return: handle it explicitly.
     let dir = tempfile::tempdir().unwrap();
     let event = run(
         r#".user = get_enrichment_table_record("users", {"id": "99"}) ?? {"name": "unknown"}"#,
@@ -198,7 +197,7 @@ fn duplicate_key_values_are_all_kept() {
 }
 
 // =========================================================================
-// Bug 4 -- select, case_sensitive and wildcard
+// select, case_sensitive and wildcard
 // =========================================================================
 
 #[test]
@@ -290,7 +289,7 @@ fn wildcard_reaches_rows_the_key_index_would_hide() {
 }
 
 // =========================================================================
-// Bug 5 -- the merge idiom from the CSV enrichment guide
+// the merge idiom from the CSV enrichment guide
 // =========================================================================
 
 #[test]
@@ -308,7 +307,7 @@ fn the_merge_idiom_compiles_and_runs() {
 }
 
 // =========================================================================
-// Bug 6 -- compile-time table validation
+// compile-time table validation
 // =========================================================================
 
 #[test]
@@ -357,7 +356,7 @@ fn find_records_validates_the_table_name_too() {
 }
 
 // =========================================================================
-// Bug 8 -- a condition on a column the table does not have
+// a condition on a column the table does not have
 // =========================================================================
 
 #[test]
@@ -489,7 +488,7 @@ fn no_registry_is_a_compile_error() {
 }
 
 // =========================================================================
-// Bug 7 -- schema coercion and date-range conditions
+// schema coercion and date-range conditions
 // =========================================================================
 
 #[test]
@@ -602,7 +601,7 @@ fn a_zone_less_date_or_timestamp_cell_reads_as_utc() {
 }
 
 // =========================================================================
-// Bug 1 -- MMDB lookups
+// MMDB lookups
 // =========================================================================
 
 #[cfg(feature = "enrichment-mmdb")]

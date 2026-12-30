@@ -17,6 +17,8 @@ quality:
       - "default,enrichment-mmdb,enrichment-sqlite"
       # The instr bench's required features, so clippy compiles it.
       - "default,jemalloc"
+      # The release's PGO workload driver.
+      - "default,pgo-driver"
 
 test:
   enabled: true

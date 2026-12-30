@@ -214,7 +214,6 @@ impl TransformMetrics {
         .increment(1);
     }
 
-    /// Record a produce error.
     #[inline]
     pub fn record_produce_error(&self) {
         metrics::counter!(

@@ -31,18 +31,15 @@ mod filebeat_kafka;
 #[path = "e2e/held_acks.rs"]
 mod held_acks;
 
-#[allow(clippy::all, clippy::pedantic, clippy::nursery)]
 #[path = "e2e/kafka.rs"]
 mod kafka;
 
 #[path = "e2e/kafka_tls.rs"]
 mod kafka_tls;
 
-#[allow(clippy::all, clippy::pedantic, clippy::nursery)]
 #[path = "e2e/connectivity.rs"]
 mod connectivity;
 
-#[allow(clippy::all, clippy::pedantic, clippy::nursery)]
 #[path = "e2e/cli_service.rs"]
 mod cli_service;
 

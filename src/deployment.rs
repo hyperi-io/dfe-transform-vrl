@@ -447,11 +447,7 @@ mod tests {
         );
     }
 
-    /// GH issue #10 regression: config mount path must follow the
-    /// `/etc/<component-name>/config.yaml` convention used by every other
-    /// DFE component (loader, receiver, fetcher, archiver). The previous
-    /// path `/etc/dfe/config.yaml` forced dfe-docker compose authors to
-    /// special-case this one service.
+    /// Every DFE component mounts its config at `/etc/<component-name>/config.yaml`.
     #[test]
     fn test_contract_config_mount_path_follows_dfe_convention() {
         let c = contract();
@@ -473,7 +469,7 @@ mod tests {
         assert_eq!(
             config_arg_value, "/etc/dfe-transform-vrl/config.yaml",
             "--config arg must match config_mount_path; drift between the two \
-             will surface as 'config file not found' (GH#9) at startup"
+             will surface as 'config file not found' at startup"
         );
     }
 
