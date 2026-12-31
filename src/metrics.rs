@@ -142,22 +142,38 @@ impl TransformMetrics {
                 "serialise_duration_seconds",
                 "Serialisation time per batch, summed over its records",
             ),
-            records_format: manager.counter("records_format_total", "Records received by format"),
+            records_format: manager.counter_with_labels(
+                "records_format_total",
+                "Records received by format",
+                &["format"],
+                "custom",
+            ),
             abort_total: manager.counter("abort_total", "Events dropped by VRL abort"),
             batch_size: manager.histogram("batch_size", "Events per transform batch"),
-            enrichment_table_rows: manager
-                .gauge("enrichment_table_rows", "Rows loaded per enrichment table"),
-            enrichment_reload_total: manager.counter(
+            enrichment_table_rows: manager.gauge_with_labels(
+                "enrichment_table_rows",
+                "Rows loaded per enrichment table",
+                &["table"],
+                "custom",
+            ),
+            enrichment_reload_total: manager.counter_with_labels(
                 "enrichment_reload_total",
                 "Enrichment table reload attempts",
+                &["table", "result"],
+                "custom",
             ),
-            enrichment_reload_duration: manager.histogram(
+            enrichment_reload_duration: manager.histogram_with_labels(
                 "enrichment_reload_duration_seconds",
                 "Enrichment table reload latency",
+                &["table"],
+                "custom",
+                None,
             ),
-            enrichment_last_reload_timestamp: manager.gauge(
+            enrichment_last_reload_timestamp: manager.gauge_with_labels(
                 "enrichment_table_last_reload_timestamp",
                 "Unix timestamp of last successful enrichment table reload",
+                &["table"],
+                "custom",
             ),
             not_json: not_json_log(),
             over_limit: over_limit_log(),
@@ -678,6 +694,16 @@ mod tests {
         assert!(m.sink.is_some());
         assert!(m.backpressure.is_some());
         assert!(m.enrichment.is_some());
+
+        let served = manager.render();
+        for labelled in ["enrichment_", "records_format_total"] {
+            assert!(
+                !served
+                    .lines()
+                    .any(|line| line.starts_with(labelled) && !line.contains('{')),
+                "a {labelled} series with no labels is served before anything set it"
+            );
+        }
 
         // Layer 3 histograms/counters/gauges must be usable
         m.execute_duration.record(0.01);
