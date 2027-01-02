@@ -466,8 +466,8 @@ fn sink_grpc_config(config: &Config) -> GrpcConfig {
 /// The sink transport cannot be created from `config.sink`.
 pub async fn build_sender(config: &Config) -> crate::Result<AnySender> {
     if config.sink.transport.is_direct() {
-        let transport = GrpcTransport::new(&sink_grpc_config(config))
-            .await
+        let transport = GrpcTransport::builder(&sink_grpc_config(config))
+            .start_sender()
             .map_err(|e| crate::Error::Kafka(format!("failed to create gRPC sink: {e}")))?;
         info!(endpoint = %config.sink.endpoint, "gRPC sink initialised");
         return Ok(AnySender::Grpc(transport));
