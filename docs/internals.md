@@ -232,7 +232,7 @@ The wrapper bounds the buffers it holds. A name in brackets is the librdkafka ke
 
 The 512 MiB limit is sized for one worker thread, which the default 500m CPU gives. Records under 64 KiB run in parallel. Measure your program's peak before you add cores. A program whose output is much larger than its input needs more again.
 
-Those buffers, the compiled program and the enrichment tables share the pod's limit. A full producer queue comes back as backpressure and the loop retries that block before reading another. A single fetch can go past the prefetch threshold. Under memory pressure scalo's governor pauses the assigned partitions without leaving the consumer group. On the direct transport the listener answers `UNAVAILABLE`.
+Those buffers, the compiled program and the enrichment tables share the pod's limit. A full producer queue comes back as backpressure and the loop retries that block before reading another. The consumer fetches from Kafka in small blocks, and a key in `source.librdkafka_options` replaces any of those settings bar `message.max.bytes`. The consumer's always equals its `fetch.max.bytes`, and yours reaches only a dead-letter producer built from the source's settings. A single fetch can go past the prefetch threshold. Under memory pressure scalo's governor pauses the assigned partitions without leaving the consumer group. On the direct transport the listener answers `UNAVAILABLE`.
 
 Before the program compiles, `engine::budget` reads the container limit. It stops a start below the floor for the program's size, naming that size, the limit and the floor. Without it the kernel kills the process mid-compile, an exit-137 loop with nothing in the log. Enrichment tables load at startup too and this check doesn't count them.
 

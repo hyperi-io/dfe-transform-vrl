@@ -24,7 +24,7 @@
           "events"
         ],
         "group_id": "dfe-transform-vrl",
-        "max_buffer_bytes": 67108864,
+        "max_buffer_bytes": 16777216,
         "sasl": {
           "enabled": false,
           "mechanism": "scram_sha_512",
@@ -209,11 +209,11 @@
           "default": "dfe-transform-vrl"
         },
         "max_buffer_bytes": {
-          "description": "Bytes of fetched records librdkafka holds ahead of the pipeline, set\nas `queued.max.messages.kbytes`. One fetch can overshoot it by up to\n`max.partition.fetch.bytes`.",
+          "description": "Bytes of fetched records librdkafka holds ahead of the pipeline, set\nas `queued.max.messages.kbytes`. One fetch can overshoot it.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "default": 67108864
+          "default": 16777216
         },
         "sasl": {
           "$ref": "#/$defs/SaslConfig",

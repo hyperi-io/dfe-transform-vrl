@@ -18,6 +18,10 @@ use scalo::transport::kafka::{KafkaConfig, KafkaProfile};
 
 use crate::config;
 
+/// The most one fetch asks for. A larger record still arrives.
+const FETCH_BYTES: i32 = 1_048_576;
+const MESSAGE_MAX: &str = "message.max.bytes";
+
 /// Build a `KafkaConfig` for the consumer from our source config.
 pub fn build_consumer_config(source: &config::SourceConfig) -> KafkaConfig {
     // Consumer profile: a non-empty group + topics is the consumer shape.
@@ -35,12 +39,15 @@ pub fn build_consumer_config(source: &config::SourceConfig) -> KafkaConfig {
 
     apply_sasl_tls(&mut kafka_config, &source.sasl, &source.tls);
 
-    // Fetch sizes come from scalo's sizing surface, which overwrites the
-    // named fetch fields, so the buffer cap is the prefetch queue itself.
-    kafka_config.librdkafka_overrides.insert(
-        "queued.max.messages.kbytes".to_string(),
-        prefetch_queue_kib(source.max_buffer_bytes).to_string(),
-    );
+    // Fetch from Kafka in small blocks.
+    kafka_config.sizing.consumer.fetch_max_bytes = Some(FETCH_BYTES);
+    kafka_config.sizing.consumer_librdkafka.extend([
+        (
+            "queued.max.messages.kbytes".to_string(),
+            prefetch_queue_kib(source.max_buffer_bytes).to_string(),
+        ),
+        ("fetch.queue.backoff.ms".to_string(), "50".to_string()),
+    ]);
 
     // Always written: scalo sets 5000 when the key is absent, so 0 must be sent to turn statistics off.
     kafka_config.librdkafka_overrides.insert(
@@ -53,6 +60,12 @@ pub fn build_consumer_config(source: &config::SourceConfig) -> KafkaConfig {
             .librdkafka_overrides
             .insert(k.clone(), v.clone());
     }
+    // librdkafka refuses a client whose `message.max.bytes` is over its `fetch.max.bytes`.
+    let fetch = source.librdkafka_options.get("fetch.max.bytes");
+    kafka_config.librdkafka_overrides.insert(
+        MESSAGE_MAX.to_string(),
+        fetch.cloned().unwrap_or_else(|| FETCH_BYTES.to_string()),
+    );
 
     kafka_config
 }
@@ -273,31 +286,88 @@ mod tests {
         );
     }
 
-    /// `max_buffer_bytes` bounds librdkafka's prefetch queue. The override
-    /// layer is the one the transport applies last, so the queue cap must be
-    /// there, and fetch sizing is left to scalo's sizing surface.
-    #[test]
-    fn max_buffer_bytes_caps_the_consumer_prefetch_queue() {
-        for (bytes, kib) in [
-            (67_108_864_u64, "65536"),
-            (16_777_216, "16384"),
-            (1023, "1"),
-        ] {
+    /// The fetch settings the consumer runs with, and a client librdkafka builds from them.
+    #[tokio::test]
+    async fn the_consumer_fetches_in_small_blocks_unless_an_option_says_otherwise() {
+        const KEYS: [&str; 4] = [
+            "fetch.max.bytes",
+            MESSAGE_MAX,
+            "queued.max.messages.kbytes",
+            "fetch.queue.backoff.ms",
+        ];
+        // `max_buffer_bytes`, the operator's options, and the value of each key.
+        type Case = (
+            u64,
+            &'static [(&'static str, &'static str)],
+            [&'static str; 4],
+        );
+        let default = SourceConfig::default().max_buffer_bytes;
+        let cases: [Case; 11] = [
+            (default, &[], ["1048576", "1048576", "16384", "50"]),
+            (33_554_432, &[], ["1048576", "1048576", "32768", "50"]),
+            (1023, &[], ["1048576", "1048576", "1", "50"]),
+            (
+                default,
+                &[("fetch.max.bytes", "2097152")],
+                ["2097152", "2097152", "16384", "50"],
+            ),
+            (
+                default,
+                &[("fetch.max.bytes", "262144")],
+                ["262144", "262144", "16384", "50"],
+            ),
+            (
+                default,
+                &[("message.max.bytes", "8388608")],
+                ["1048576", "1048576", "16384", "50"],
+            ),
+            (
+                default,
+                &[
+                    ("fetch.max.bytes", "8388608"),
+                    ("message.max.bytes", "4194304"),
+                ],
+                ["8388608", "8388608", "16384", "50"],
+            ),
+            (
+                default,
+                &[
+                    ("fetch.max.bytes", "262144"),
+                    ("message.max.bytes", "8388608"),
+                ],
+                ["262144", "262144", "16384", "50"],
+            ),
+            (
+                default,
+                &[("fetch.max.bytes", "0x40000")],
+                ["0x40000", "0x40000", "16384", "50"],
+            ),
+            (
+                default,
+                &[("queued.max.messages.kbytes", "2048")],
+                ["1048576", "1048576", "2048", "50"],
+            ),
+            (
+                default,
+                &[("fetch.queue.backoff.ms", "1000")],
+                ["1048576", "1048576", "16384", "1000"],
+            ),
+        ];
+        for (bytes, options, want) in cases {
             let mut source = default_source();
+            source.brokers = vec!["127.0.0.1:1".into()];
             source.max_buffer_bytes = bytes;
+            source.librdkafka_options = options
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
             let config = build_consumer_config(&source);
-            assert_eq!(
-                config
-                    .librdkafka_overrides
-                    .get("queued.max.messages.kbytes")
-                    .map(String::as_str),
-                Some(kib),
-                "max_buffer_bytes {bytes}"
-            );
-            assert!(
-                !config.librdkafka_overrides.contains_key("fetch.max.bytes"),
-                "fetch sizing stays with the sizing surface"
-            );
+            let mut runs = config.sizing.resolved_consumer_map();
+            runs.extend(config.librdkafka_overrides.clone());
+            let runs = KEYS.map(|key| runs.get(key).map_or("", String::as_str));
+            assert_eq!(runs, want, "{bytes} {options:?}");
+            let built = KafkaTransport::receiver(&config).await;
+            assert!(built.is_ok(), "{options:?}: {:?}", built.err());
         }
     }
 
@@ -317,23 +387,6 @@ mod tests {
                 Some(interval.to_string().as_str()),
             );
         }
-    }
-
-    /// An operator's own `queued.max.messages.kbytes` wins over the derived cap.
-    #[test]
-    fn a_librdkafka_option_overrides_the_derived_queue_cap() {
-        let mut source = default_source();
-        source
-            .librdkafka_options
-            .insert("queued.max.messages.kbytes".into(), "2048".into());
-        let config = build_consumer_config(&source);
-        assert_eq!(
-            config
-                .librdkafka_overrides
-                .get("queued.max.messages.kbytes")
-                .map(String::as_str),
-            Some("2048")
-        );
     }
 
     /// `/readyz` reads scalo's health registry, so each Kafka transport this
