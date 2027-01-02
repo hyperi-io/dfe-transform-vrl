@@ -527,8 +527,7 @@ pub struct SourceConfig {
     pub topics: Vec<String>,
     pub group_id: String,
     /// Bytes of fetched records librdkafka holds ahead of the pipeline, set
-    /// as `queued.max.messages.kbytes`. One fetch can overshoot it by up to
-    /// `max.partition.fetch.bytes`.
+    /// as `queued.max.messages.kbytes`. One fetch can overshoot it.
     pub max_buffer_bytes: u64,
     pub sasl: SaslConfig,
     pub tls: TlsConfig,
@@ -558,7 +557,7 @@ impl Default for SourceConfig {
             brokers: vec!["localhost:9092".to_string()],
             topics: vec!["events".to_string()],
             group_id: "dfe-transform-vrl".to_string(),
-            max_buffer_bytes: 67_108_864, // 64 MiB
+            max_buffer_bytes: 16_777_216, // 16 MiB
             sasl: SaslConfig::default(),
             tls: TlsConfig::default(),
             auto_offset_reset: "latest".to_string(),

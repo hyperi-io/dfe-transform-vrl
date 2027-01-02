@@ -161,7 +161,7 @@ The source, on either transport:
 | `source.auto_offset_reset` | `latest` |
 | `source.session_timeout_ms` | `30000` |
 | `source.statistics_interval_ms` | `5000` |
-| `source.max_buffer_bytes` | `67108864` (64 MiB) |
+| `source.max_buffer_bytes` | `16777216` (16 MiB) |
 | `source.librdkafka_options` | `{}` |
 | `source.acknowledgements.enabled` | `true` |
 

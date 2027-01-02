@@ -32,7 +32,7 @@ pipeline:
 #   topics:
 #     - "raw_events_land"
 #   group_id: "dfe-transform-vrl-my-pipeline"
-#   max_buffer_bytes: 67108864         # 64 MiB consumer buffer
+#   max_buffer_bytes: 16777216         # 16 MiB consumer buffer
 #   auto_offset_reset: "latest"        # latest, earliest
 #   session_timeout_ms: 30000
 #   # For a secured broker, uncomment sasl and tls.
